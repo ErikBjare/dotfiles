@@ -79,7 +79,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "gptme-util memory match --prompt - --format hook-json 2>/dev/null || true",
+            "command": "$HOME/.local/share/gptme-hooks/bin/gptme-util memory match --prompt - --format hook-json 2>/dev/null || true",
             "timeout": 10
           }
         ]
@@ -92,6 +92,15 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.local/share/gptme-hooks/bin/gptme-util hooks run 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -102,6 +111,16 @@
             "type": "command",
             "command": "\"$HOME/.claude/scripts/tmux-agent-status.sh\" blocked",
             "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.local/share/gptme-hooks/bin/gptme-util hooks run 2>/dev/null || true",
+            "timeout": 10
           }
         ]
       }
@@ -155,6 +174,7 @@
     }
   },
   "skipDangerousModePermissionPrompt": true,
+  "switchModelsOnFlag": false,
   "teammateMode": "tmux",
   "defaultMode": "bypassPermissions"
 }
