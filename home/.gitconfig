@@ -33,7 +33,12 @@
 	autoSetupRemote = true
 
 [rebase]
-	autoStash = true
+	# Off on purpose: an autostash in a checkout shared by several agent
+	# sessions can swallow another session's uncommitted work.
+	autoStash = false
+
+[merge]
+	autoStash = false
 
 [color]
 	ui = true
