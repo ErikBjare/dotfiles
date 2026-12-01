@@ -17,6 +17,7 @@ import tempfile
 import termios
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +51,9 @@ def pane(**kw):
     )
     base["@vtabs"] = ""
     base["@agent-state"] = kw.pop("state", "")
+    base["@agent-state-since"] = kw.pop("since", "")
+    base["@agent-seen"] = kw.pop("seen", "")
+    base["window_width"] = kw.pop("window_width", "120")
     base.update(kw)
     return base
 
@@ -84,7 +88,9 @@ class LayoutTests(unittest.TestCase):
                 pane(pane_id="%2", pane_active="0", pane_title="agent", state="blocked"),
             ]
         )
-        self.assertEqual(info, {"label": "agent", "state": "blocked", "extra": 1})
+        self.assertEqual(
+            info, {"label": "agent", "state": "blocked", "since": "", "extra": 1}
+        )
         self.assertIsNone(vtabs.window_info([pane(sidebar=True)]))
 
     def test_build_wraps_full_titles_and_marks_current(self):
@@ -174,11 +180,101 @@ class LayoutTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class AgeAndSeenTests(unittest.TestCase):
+    def test_age_format(self):
+        now = 100_000
+        cases = [("", ""), ("x", ""), (0, "now"), (59, "now"), (120, "2m"),
+                 (3599, "59m"), (3700, "1h"), (90_000, "1d"), (-5, "now")]
+        for ago, want in cases:
+            since = str(now - ago) if isinstance(ago, int) else ago
+            self.assertEqual(vtabs.age(since, now), want, ago)
+
+    def test_row_shows_age_before_glyph(self):
+        panes = [pane(pane_title="✳ Fix the thing", state="done", since="880")]
+        rows = text(vtabs.build(panes, panes[0], 32, 20, now=1000))
+        self.assertEqual(rows[1], "▌1 Fix the thing           2m +")
+        # No state, no age column: the label keeps the full width.
+        panes = [pane(pane_title="✳ Fix the thing")]
+        self.assertEqual(text(vtabs.build(panes, panes[0], 32, 20))[1], "▌1 Fix the thing")
+
+    def test_seen_done_dims_and_loses_to_unseen(self):
+        seen = pane(pane_id="%1", state="done", since="5", seen="5")
+        fresh = pane(pane_id="%2", pane_active="0", state="done", since="9", seen="5")
+        self.assertEqual(vtabs.state_of(seen), "seen")
+        self.assertEqual(vtabs.state_of(fresh), "done")
+        self.assertEqual(vtabs.window_info([seen])["state"], "seen")
+        info = vtabs.window_info([seen, fresh])
+        self.assertEqual((info["state"], info["since"]), ("done", "9"))
+        # Seen beats nothing but idle; the glyph stays "+", only dimmer.
+        self.assertEqual(vtabs.rollup(["idle", "seen"]), "seen")
+        self.assertEqual(vtabs.BADGES["seen"][0], vtabs.BADGES["done"][0])
+
+    def test_latest_window_picks_newest_attention(self):
+        panes = [
+            pane(window_id="@1", pane_id="%1", state="done", since="50", seen="50"),
+            pane(window_id="@2", pane_id="%2", window_index="2", state="blocked", since="40"),
+            pane(window_id="@3", pane_id="%3", window_index="3", state="done", since="30"),
+            pane(window_id="@4", pane_id="%4", window_index="4", state="working", since="90"),
+        ]
+        self.assertEqual(vtabs.latest_window(panes), "$0:@2")
+        panes[2]["@agent-state-since"] = "60"
+        self.assertEqual(vtabs.latest_window(panes), "$0:@3")
+        self.assertIsNone(vtabs.latest_window(panes[:1] + panes[3:]))
+
+    def test_remote_titles_unwrapped(self):
+        for title, want in [
+            ("[box:plan] ✳ Architecture and sync (/home/u/proj)", "Architecture and sync"),
+            ('0:1:claude - "✳ Review the docs" ', "Review the docs"),
+            ("[x:y] plain title", "plain title"),
+        ]:
+            got = vtabs.pane_label(pane(pane_current_command="ssh", pane_title=title))
+            self.assertEqual(got, want)
+        # Only ssh-like panes: a local title in brackets is left alone.
+        self.assertEqual(vtabs.pane_label(pane(pane_title="[wip] thing")), "[wip] thing")
+
+
+class ResizeTests(unittest.TestCase):
+    def setUp(self):
+        self.width = 32
+        patcher = unittest.mock.patch.object(vtabs, "width", lambda: self.width)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.r = vtabs.Resize()
+
+    def see(self, cols, now, win="120"):
+        return self.r.seen(pane(pane_width=str(cols), window_width=win), now)
+
+    def test_drag_applies_once_settled(self):
+        self.assertIsNone(self.see(32, 0))
+        self.assertIsNone(self.see(36, 1))  # dragging
+        self.assertIsNone(self.see(44, 1.2))  # still dragging, moved off 32
+        self.assertAlmostEqual(self.r.timeout(1.3), 0.3)
+        self.assertEqual(self.see(44, 1.7), 44)
+        self.assertIsNone(self.r.timeout(1.7))
+
+    def test_window_resize_and_fit_are_not_drags(self):
+        self.see(32, 0)
+        self.assertIsNone(self.see(40, 1, win="160"))  # window grew
+        self.assertIsNone(self.see(32, 2, win="160"))  # fit() restored it
+        self.assertIsNone(self.see(32, 3, win="160"))
+
+    def test_too_narrow_for_configured_width_is_not_spread(self):
+        self.see(32, 0)
+        self.width = 55  # dragged elsewhere; fit() could only reach 40 here
+        self.assertIsNone(self.see(40, 1))
+        self.assertIsNone(self.see(40, 2))
+
+
 class ServerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.sock = os.path.join(self.tmp, "s")
+        # The remembered width file goes here, not into the real state dir;
+        # set before the server starts so sidebars inherit it.
+        env = unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp})
+        env.start()
+        self.addCleanup(env.stop)
         conf = Path(self.tmp, "vtabs.conf")
         conf.write_text(CONF.read_text().replace("~/.tmux/vtabs.py", str(SCRIPT)))
         Path(self.tmp, "main.conf").write_text(

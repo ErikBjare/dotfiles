@@ -1,6 +1,10 @@
 """Run with python3 -m unittest discover -s tests. No live tmux affected."""
 
 import importlib.util
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,7 +78,9 @@ class InstallTests(unittest.TestCase):
 class ReporterTests(unittest.TestCase):
     def run_reports(self, states):
         calls = []
-        with patch.object(module, "tmux", lambda *args: calls.append(args)):
+        with patch.object(module, "tmux", lambda *args: calls.append(args)), patch.object(
+            module.time, "time", lambda: 1000
+        ):
             report = module.reporter("%3")
             for state in states:
                 report(state)
@@ -84,15 +90,98 @@ class ReporterTests(unittest.TestCase):
         # README: `tmux set-option -pu -t %PANE @agent-state` happens between
         # these reports, outside the watcher; the repeat must not be dropped.
         sets = self.run_reports(["working", "working"])
-        self.assertEqual(
-            sets, [("set-option", "-p", "-t", "%3", "@agent-state", "working")] * 2
-        )
+        self.assertEqual(sets, [module.set_state("%3", "working", 1000)] * 2)
 
     def test_repeated_prompt_clears_are_collapsed(self):
         sets = self.run_reports(["clear", "clear", "done", "clear", "clear"])
-        unset = ("set-option", "-pu", "-t", "%3", "@agent-state")
-        done = ("set-option", "-p", "-t", "%3", "@agent-state", "done")
+        unset = (
+            "set-option", "-pu", "-t", "%3", "@agent-state", ";",
+            "set-option", "-pu", "-t", "%3", "@agent-state-since",
+        )  # fmt: skip
+        done = module.set_state("%3", "done", 1000)
         self.assertEqual(sets, [unset, done, unset])
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class SinceTests(unittest.TestCase):
+    """@agent-state-since marks the last change, through a real tmux server,
+    for both writers: agent-status.py and the Claude Code hook script."""
+
+    HOOK = PATH.parents[1] / ".claude/scripts/tmux-agent-status.sh"
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.sock = os.path.join(tmp, "s")
+        self.tmux("new-session", "-d", "sleep 600")
+        self.addCleanup(self.tmux, "kill-server")
+        self.pane = self.tmux("display", "-p", "#{pane_id}")
+
+    def tmux(self, *args):
+        return subprocess.run(
+            ["tmux", "-S", self.sock, *args], capture_output=True, text=True
+        ).stdout.strip()
+
+    def read(self):
+        return self.tmux("display", "-p", "-t", self.pane, "#{@agent-state} #{@agent-state-since}")
+
+    def test_python_writer(self):
+        for state, now, expect in [
+            ("working", 100, "working 100"),
+            ("working", 200, "working 100"),  # repeat keeps the start
+            ("done", 300, "done 300"),
+        ]:
+            self.tmux(*module.set_state(self.pane, state, now))
+            self.assertEqual(self.read(), expect)
+        # Upgraded pane: state set before since existed gets stamped.
+        self.tmux("set-option", "-pu", "-t", self.pane, "@agent-state-since")
+        self.tmux(*module.set_state(self.pane, "done", 400))
+        self.assertEqual(self.read(), "done 400")
+
+    def test_hook_script(self):
+        env = {**os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane}
+
+        def hook(state):
+            subprocess.run(["sh", str(self.HOOK), state], env=env, input="", check=True)
+            return self.read().split(" ")
+
+        state, since = hook("working")
+        self.assertEqual(state, "working")
+        self.assertTrue(since.isdigit())
+        self.tmux("set-option", "-p", "-t", self.pane, "@agent-state-since", "5")
+        self.assertEqual(hook("working"), ["working", "5"])
+        self.assertNotEqual(hook("done"), ["done", "5"])
+        self.assertEqual(hook("clear"), [""])
+
+    @unittest.skipUnless(shutil.which("lsof"), "lsof not installed")
+    def test_stop_with_background_work_is_waiting(self):
+        # A run_in_background shell holds its task output file open; Claude
+        # resumes by itself when it ends, so the turn is not handed back yet.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tasks = Path(tmp, f"claude-{os.getuid()}", "-proj", "sess-1", "tasks")
+        tasks.mkdir(parents=True)
+        (tasks / "finished.output").touch()  # stale, closed: must not matter
+        env = {
+            **os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane,
+            "CLAUDE_CODE_TMPDIR": tmp,
+        }  # fmt: skip
+
+        def stop():
+            subprocess.run(
+                ["sh", str(self.HOOK), "done"], env=env, check=True,
+                input='{"session_id": "sess-1", "hook_event_name": "Stop"}', text=True,
+            )  # fmt: skip
+            return self.read().split(" ")[0]
+
+        self.assertEqual(stop(), "done")
+        with open(tasks / "bg.output", "w") as out:
+            bg = subprocess.Popen(["sleep", "30"], stdout=out)
+        self.addCleanup(bg.kill)
+        self.assertEqual(stop(), "waiting")
+        bg.kill()
+        bg.wait()
+        self.assertEqual(stop(), "done")
 
 
 if __name__ == "__main__":

@@ -14,8 +14,20 @@ up/down or j/k switch windows live, 1-9 jump, Enter/Esc/Right go back,
 prefix+Tab again hides the sidebars.
 Mouse clicks are read by the running sidebar, not a new process.
 
-No daemon and no state files: the server-wide @vtabs-enabled option is the
-only state. A sidebar wakes on its window's wait-for channel ("vtabs-@N",
+Each window row ends in the age of its agent state ("2m +": finished two
+minutes ago; "5m ~": working for five), from @agent-state-since. A finished
+turn ("+") stays bright until a focused client has shown its window, then
+dims, so a bright + is output you have not seen yet. "…" (waiting) is a
+turn that ended while its own background shells/Monitors still run: it will
+resume by itself, so it does not count as wanting you. prefix+g (vtabs.py
+latest) jumps to the most recent thing that wants you: blocked, error, or an
+unseen finish. Answers "which session just dinged?".
+
+Dragging a sidebar's edge resizes every sidebar and remembers the width
+(@vtabs-width, saved to $XDG_STATE_HOME/tmux/vtabs-width for the next server).
+
+No daemon: the server-wide @vtabs-enabled option is the only state besides
+that width. A sidebar wakes on its window's wait-for channel ("vtabs-@N",
 signalled by hooks), polls once a second while visible, and sleeps otherwise.
 
     vtabs.py SOCKET toggle            show/hide sidebars in every window
@@ -24,6 +36,7 @@ signalled by hooks), polls once a second while visible, and sleeps otherwise.
     vtabs.py SOCKET refresh           wake every sidebar (windows added/closed)
     vtabs.py SOCKET tidy              close windows left with only a sidebar
     vtabs.py SOCKET fit               restore sidebar width after a resize
+    vtabs.py SOCKET latest            go to the latest blocked/error/unseen window
     vtabs.py SOCKET render            the sidebar program (runs in the pane)
 
 SOCKET is the tmux socket path, or - to take it from $TMUX.
@@ -40,7 +53,9 @@ import socket
 import subprocess
 import sys
 import termios
+import time
 import unicodedata
+from pathlib import Path
 
 SOCKET = ""
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "nu", "xonsh"}
@@ -49,15 +64,20 @@ BADGES = {
     "blocked": ("!", 221),
     "error": ("x", 196),
     "working": ("~", 229),
+    "waiting": ("…", 110),  # turn over, own background work still running
     "done": ("+", 123),
+    "seen": ("+", 242),  # done, and since shown on a focused client
     "idle": (".", 245),
 }
+# States that want the user, for `latest` (seen is a finish already looked at).
+ATTENTION = {"blocked", "error", "done"}
 PRIORITY = {state: i for i, state in enumerate(BADGES)}
 FIELDS = (
     "session_id session_name session_attached window_id window_index "
-    "window_active window_bell_flag pane_id pane_active pane_width "
-    "pane_height pane_current_command pane_current_path pane_title "
-    "pane_start_command @agent-state @vtabs"
+    "window_active window_bell_flag window_width pane_id pane_active "
+    "pane_width pane_height pane_current_command pane_current_path "
+    "pane_title pane_start_command @agent-state @agent-state-since "
+    "@agent-seen @vtabs"
 ).split()
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
@@ -90,9 +110,33 @@ def enabled():
     return option("@vtabs-enabled") == "on" and not option("@vtabs-suspended")
 
 
+MIN_WIDTH, DEFAULT_WIDTH = 12, 32
+
+
+def width_file():
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return Path(state, "tmux", "vtabs-width")
+
+
 def width():
+    """@vtabs-width, else the width last dragged to (any server), else 32."""
     value = option("@vtabs-width")
-    return int(value) if value.isdigit() and int(value) >= 12 else 32
+    if not value:
+        try:
+            value = width_file().read_text().strip()
+        except OSError:
+            value = ""
+    return int(value) if value.isdigit() and int(value) >= MIN_WIDTH else DEFAULT_WIDTH
+
+
+def save_width(cols):
+    tmux("set-option", "-g", "@vtabs-width", str(cols))
+    try:
+        path = width_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{cols}\n")
+    except OSError:
+        pass
 
 
 def snapshot():
@@ -195,16 +239,50 @@ def wrap(text, width):
 # ---------------------------------------------------------------- labels
 
 
+# A remote tmux's set-titles-string wrapped around the inner title:
+# '[sess:win] TITLE (/path)' or '0:1:claude - "TITLE"'.
+REMOTE_TITLE = (
+    re.compile(r'^\d+:\d+:\S+ - "(.*)"\s*$'),
+    re.compile(r"^\[[^\]]*\]\s+(.*?)(?:\s+\((?:/|~)[^)]*\))?$"),
+)
+
+
 def pane_label(pane):
     cmd = pane["pane_current_command"]
     where = os.path.basename(pane["pane_current_path"].rstrip("/")) or "/"
     if cmd in SHELLS:
         return where  # a shell's title is usually stale (last command)
+    title = pane["pane_title"].strip()
+    if cmd in ("ssh", "mosh-client", "et"):
+        for pattern in REMOTE_TITLE:
+            if m := pattern.match(title):
+                title = m.group(1).strip()
     # Drop status glyphs Claude Code/gptme prefix to the title ("✳ ", spinners).
-    title = re.sub(r"^[^\w@~/(\[]+", "", pane["pane_title"]).strip()
+    title = re.sub(r"^[^\w@~/(\[]+", "", title).strip()
     if title and title not in HOSTNAMES:
         return title
     return f"{cmd}:{where}"
+
+
+def state_of(pane):
+    """@agent-state, with a done pane already looked at reported as "seen"."""
+    state = pane["@agent-state"]
+    since = pane.get("@agent-state-since", "")
+    if state == "done" and since and pane.get("@agent-seen") == since:
+        return "seen"
+    return state
+
+
+def age(since, now):
+    """Compact age of an epoch: now, 2m, 3h, 4d ('' if unknown)."""
+    if not since.isdigit():
+        return ""
+    secs = max(now - int(since), 0)
+    if secs < 60:
+        return "now"
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if secs >= size:
+            return f"{secs // size}{unit}"
 
 
 def rollup(states):
@@ -221,13 +299,14 @@ def window_info(panes):
     rep = min(
         real,
         key=lambda p: (
-            PRIORITY.get(p["@agent-state"], len(PRIORITY)),
+            PRIORITY.get(state_of(p), len(PRIORITY)),
             p["pane_active"] != "1",
         ),
     )
     return {
         "label": pane_label(rep),
-        "state": rollup(p["@agent-state"] for p in real),
+        "state": rollup(state_of(p) for p in real),
+        "since": rep.get("@agent-state-since", "") if state_of(rep) else "",
         "extra": len(real) - 1,
     }
 
@@ -235,13 +314,14 @@ def window_info(panes):
 # ---------------------------------------------------------------- layout
 
 
-def build(panes, me, cols, rows, focused=False):
+def build(panes, me, cols, rows, focused=False, now=None):
     """Rows of the sidebar in pane `me`: [(segments, target, selected)].
 
     segments are (text, sgr) pairs; target is a session/window id or None.
     The selected row is the sidebar's own window. All sessions are expanded;
     if that overflows, other sessions collapse.
     """
+    now = int(time.time()) if now is None else now
     sessions = {}
     for wid, wpanes in windows(panes, per_session=True).items():
         info = window_info(wpanes)
@@ -270,7 +350,8 @@ def build(panes, me, cols, rows, focused=False):
             if not folded:
                 idx_w = max(len(w["index"]) for w in wins)
                 for win in wins:
-                    out.extend(window_rows(win, win["id"] == key(me), idx_w, cols))
+                    sel = win["id"] == key(me)
+                    out.extend(window_rows(win, sel, idx_w, cols, now))
         return out
 
     budget = rows - 1 if focused else rows
@@ -288,7 +369,7 @@ def build(panes, me, cols, rows, focused=False):
         if start + budget < total and not out[-1][2]:
             out[-1] = more
     if focused:
-        hint = " ↑↓ switch  1-9 jump  ⏎ back"
+        hint = " ↑↓ switch  1-9  g latest  ⏎ back"
         out.append(([(hint[:cols], "38;5;245")], None, False))
     return out
 
@@ -326,7 +407,10 @@ def badge_right(segments, state, cols):
     return fitted
 
 
-def window_rows(win, selected, idx_w, cols):
+AGE_W = 3  # "now", "59m", "23h", "9d"; longer ages just push the label
+
+
+def window_rows(win, selected, idx_w, cols, now=0):
     idx_sgr = "38;5;203" if win["bell"] else "38;5;245"
     text_sgr = "1;38;5;255" if selected else "38;5;252"
     if selected:
@@ -334,11 +418,15 @@ def window_rows(win, selected, idx_w, cols):
     label = win["label"]
     if win["extra"]:
         label += f" (+{win['extra']})"
-    text_w = max(cols - idx_w - 5, 4)  # "▌NN " + label + " " + glyph + " "
+    when = age(win.get("since", ""), now) if win["state"] else ""
+    when_w = max(AGE_W, cells(when)) + 1 if when else 0
+    # "▌NN " + label + " " + [age + " "] + glyph + " "
+    text_w = max(cols - idx_w - 5 - when_w, 4)
     lines = wrap(label, text_w)
     if len(lines) > 2:
         lines = [lines[0], clip(lines[1] + "…", text_w, ellipsis=True)]
     glyph, colour = BADGES.get(win["state"], (" ", 0))
+    fresh = win["state"] in ATTENTION  # blocked/error/unseen done
     out = []
     for i, line in enumerate(lines):
         idx = win["index"].rjust(idx_w) if i == 0 else " " * idx_w
@@ -346,8 +434,11 @@ def window_rows(win, selected, idx_w, cols):
             ("▌" if selected else " ", "38;5;39" if selected else ""),
             (idx, idx_sgr),
             (" " + pad(line, text_w) + " ", text_sgr),
-            (glyph if i == 0 else " ", f"1;38;5;{colour}" if colour else ""),
         ]
+        if when:
+            text = when.rjust(when_w - 1) + " " if i == 0 else " " * when_w
+            segs.append((text, "38;5;250" if fresh else "38;5;242"))
+        segs.append((glyph if i == 0 else " ", f"1;38;5;{colour}" if colour else ""))
         out.append((segs, win["id"], selected))
     return out
 
@@ -422,12 +513,18 @@ class Sidebar:
                 action = ("back",)
             elif k.isdigit():
                 action = ("jump", k.decode())
+            elif k == b"g":
+                action = ("latest",)
         order = window_order(self.panes)
         if moves and key(self.me) in order:
             i = order.index(key(self.me))
             self.go(order[(i + moves) % len(order)], stay=True)
         elif action and action[0] == "back":
             self.back()
+        elif action and action[0] == "latest":
+            target = latest_window(self.panes)
+            if target and target != key(self.me):
+                self.go(target, stay=False)
         elif action and action[0] == "jump":
             index = "10" if action[1] == "0" else action[1]
             for wid, wp in windows(self.panes, per_session=True).items():
@@ -462,6 +559,57 @@ class Sidebar:
         self.me = own_record(self.panes, self.pane)
         return self.me is not None
 
+    def mark_seen(self):
+        """Dim this window's finished turns once a focused client shows it."""
+        unseen = [
+            p for p in self.window(key(self.me))
+            if not p["sidebar"] and p["@agent-state"] == "done"
+            and p["@agent-state-since"] and p["@agent-seen"] != p["@agent-state-since"]
+        ]  # fmt: skip
+        if not unseen or not self.visible():
+            return
+        clients = tmux("list-clients", "-F", "#{session_id} #{client_flags}").stdout
+        if not any(
+            line.split(" ", 1)[0] == self.me["session_id"]
+            and "focused" in line.split(" ", 1)[-1].split(",")
+            for line in clients.splitlines()
+        ):
+            return
+        args = []
+        for p in unseen:
+            args += ["set-option", "-p", "-t", p["pane_id"], "@agent-seen", p["@agent-state-since"], ";"]
+        tmux(*args[:-1])
+        tmux("refresh-client", "-S")
+
+
+class Resize:
+    """Tells a drag of this sidebar's edge from a resize of the whole window,
+    which fit() undoes. A drag is applied to every sidebar once it settles."""
+
+    SETTLE = 0.4
+
+    def __init__(self):
+        self.last = None  # (pane_width, window_width)
+        self.pending = None  # deadline
+
+    def seen(self, me, now):
+        current = (int(me["pane_width"]), me["window_width"])
+        last, self.last = self.last, current
+        if last is None or current[1] != last[1]:
+            self.pending = None  # first sight, or the window itself resized
+        elif current[0] != last[0] and (self.pending or last[0] == width()):
+            # A drag starts from the configured width. Anything else is fit()
+            # catching up, or a window too narrow for it: never spread that.
+            self.pending = now + self.SETTLE
+        if self.pending and now >= self.pending:
+            self.pending = None
+            if current[0] >= MIN_WIDTH and current[0] != width():
+                return current[0]
+        return None
+
+    def timeout(self, now):
+        return max(self.pending - now, 0) if self.pending else None
+
 
 def render():
     pane = os.environ["TMUX_PANE"]
@@ -492,9 +640,14 @@ def render():
     signal.set_wakeup_fd(wake_w)
 
     bar = Sidebar(pane)
+    resize = Resize()
     waiter, channel, last = None, None, None
     try:
         while bar.update():
+            if (dragged := resize.seen(bar.me, time.monotonic())) is not None:
+                save_width(dragged)
+                fit()
+            bar.mark_seen()
             chan = f"vtabs-{bar.me['window_id']}"
             if waiter is None or waiter.poll() is not None or chan != channel:
                 if waiter and waiter.poll() is None:
@@ -512,9 +665,10 @@ def render():
                 out.write(frame)
                 out.flush()
                 last = frame
-            ready = select.select(
-                [0, waiter.stdout, wake_r], [], [], 1 if bar.visible() else None
-            )[0]
+            timeout = 1 if bar.visible() else None
+            if (settle := resize.timeout(time.monotonic())) is not None:
+                timeout = min(timeout or settle, settle)
+            ready = select.select([0, waiter.stdout, wake_r], [], [], timeout)[0]
             if 0 in ready:
                 try:
                     data = os.read(0, 4096)
@@ -604,6 +758,29 @@ def fit():
             tmux("resize-pane", "-t", pane["pane_id"], "-x", w)
 
 
+def latest_window(panes):
+    """The "$s:@w" target whose blocked/error/unseen-done state is newest."""
+    best, best_since = None, -1
+    for wid, wpanes in windows(panes, per_session=True).items():
+        for p in wpanes:
+            since = p.get("@agent-state-since", "")
+            if not p["sidebar"] and state_of(p) in ATTENTION and since.isdigit():
+                # A window linked into several sessions: prefer an attached one.
+                rank = (int(since), p["session_attached"] != "0")
+                if best is None or rank > best_since:
+                    best, best_since = wid, rank
+    return best
+
+
+def latest():
+    """Show the window that most recently finished or started waiting."""
+    target = latest_window(snapshot())
+    if target:
+        tmux("switch-client", "-t", target)
+    else:
+        tmux("display-message", "vtabs: nothing waiting")
+
+
 def main(argv):
     global SOCKET
     if len(argv) < 3:
@@ -618,6 +795,7 @@ def main(argv):
         "refresh": refresh,
         "tidy": tidy,
         "fit": fit,
+        "latest": latest,
         "render": render,
     }
     if command not in commands:

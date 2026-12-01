@@ -10,10 +10,11 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 SOCKET = os.environ.get("TMUX", "").split(",", 1)[0]
 
-STATES = {"idle", "working", "done", "blocked", "error", "clear"}
+STATES = {"idle", "working", "waiting", "done", "blocked", "error", "clear"}
 
 
 class Parser:
@@ -74,6 +75,23 @@ def tmux(*args):
     )
 
 
+def set_state(pane, state, now=None):
+    """tmux args setting @agent-state and, on a change, @agent-state-since.
+
+    The epoch is kept across repeats (Claude Code reports "working" after
+    every tool call), so it marks when the pane entered this state. One tmux
+    invocation: the -F format reads the old state before it is replaced.
+    Keep in sync with ~/.claude/scripts/tmux-agent-status.sh.
+    """
+    now = int(time.time()) if now is None else now
+    keep = f"#{{&&:#{{==:#{{@agent-state}},{state}}},#{{@agent-state-since}}}}"
+    since = f"#{{?{keep},#{{@agent-state-since}},{now}}}"
+    return (
+        "set-option", "-pF", "-t", pane, "@agent-state-since", since, ";",
+        "set-option", "-p", "-t", pane, "@agent-state", state,
+    )  # fmt: skip
+
+
 def reporter(pane):
     # Every agent report is applied, even a repeat: the pane option can be
     # unset externally (the README's manual clear), so our last write is not
@@ -88,10 +106,13 @@ def reporter(pane):
             if cleared:
                 return
             cleared = True
-            tmux("set-option", "-pu", "-t", pane, "@agent-state")
+            tmux(
+                "set-option", "-pu", "-t", pane, "@agent-state", ";",
+                "set-option", "-pu", "-t", pane, "@agent-state-since",
+            )  # fmt: skip
         else:
             cleared = False
-            tmux("set-option", "-p", "-t", pane, "@agent-state", state)
+            tmux(*set_state(pane, state))
         tmux("refresh-client", "-S")
 
     return report
