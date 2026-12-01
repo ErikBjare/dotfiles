@@ -270,9 +270,25 @@ def pane_label(pane):
     return f"{cmd}:{where}"
 
 
+# "waiting" (turn over, own background work still running) becomes done after
+# this long: lsof cannot tell a CI watch from a dev server that never exits,
+# and a finished turn must not stay hidden from prefix+g and the bright +.
+WAITING_MAX = 600
+
+
+def effective(pane, now=None):
+    """@agent-state, with a long "waiting" counted as "done"."""
+    state = pane["@agent-state"]
+    since = pane.get("@agent-state-since", "")
+    if state == "waiting" and since.isdigit():
+        if (time.time() if now is None else now) - int(since) > WAITING_MAX:
+            return "done"
+    return state
+
+
 def state_of(pane):
     """@agent-state, with a done pane already looked at reported as "seen"."""
-    state = pane["@agent-state"]
+    state = effective(pane)
     since = pane.get("@agent-state-since", "")
     if state == "done" and since and pane.get("@agent-seen") == since:
         return "seen"
@@ -729,7 +745,7 @@ def unseen(pane):
     by `latest`, so repeated prefix+g walks on to older ones."""
     since = pane["@agent-state-since"]
     return (
-        not pane["sidebar"] and pane["@agent-state"] in ATTENTION
+        not pane["sidebar"] and effective(pane) in ATTENTION
         and since and pane["@agent-seen"] != since
     )  # fmt: skip
 
@@ -772,10 +788,17 @@ def latest():
         tmux("display-message", "vtabs: nothing waiting")
 
 
-def adopt(target=None):
-    """After a mouse drag of a sidebar edge: its width becomes every sidebar's."""
+def adopt(target=None, mouse_x=None):
+    """After a mouse drag of a sidebar edge: its width becomes every sidebar's.
+
+    MouseDragEnd1Border fires for any border in the window, so with mouse_x
+    the drag must have ended on the sidebar's own right edge."""
     for pane in snapshot():
         if pane["sidebar"] and (target is None or pane["window_id"] == target):
+            if mouse_x is not None and mouse_x.isdigit():
+                right = tmux("display", "-p", "-t", pane["pane_id"], "#{pane_right}").stdout
+                if not right.strip().isdigit() or abs(int(mouse_x) - int(right) - 1) > 1:
+                    return  # another border
             cols = int(pane["pane_width"])
             if cols >= MIN_WIDTH and cols != width():
                 save_width(cols)

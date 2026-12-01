@@ -13,6 +13,8 @@
 # background work running: a run_in_background shell or a Monitor keeps its
 # task output file open, and Claude resumes on its own when it finishes. Only
 # background work can hold one at Stop, since no foreground command is running.
+# Work that never ends (a dev server) would hide the finish, so vtabs counts
+# a waiting older than 10 minutes as done (WAITING_MAX in vtabs.py).
 
 input=$(cat 2>/dev/null)   # the hook's JSON input
 [ -n "$TMUX" ] && [ -n "$TMUX_PANE" ] || exit 0

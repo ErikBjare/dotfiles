@@ -195,6 +195,17 @@ class AgeAndSeenTests(unittest.TestCase):
         panes = [pane(pane_title="✳ Fix the thing")]
         self.assertEqual(text(vtabs.build(panes, panes[0], 32, 20))[1], "▌1 Fix the thing")
 
+    def test_long_waiting_counts_as_done(self):
+        now = int(time.time())
+        fresh = pane(state="waiting", since=str(now - 60))
+        stale = pane(state="waiting", since=str(now - vtabs.WAITING_MAX - 5))
+        self.assertEqual((vtabs.state_of(fresh), vtabs.state_of(stale)), ("waiting", "done"))
+        self.assertFalse(vtabs.unseen(dict(fresh, sidebar=False)))
+        self.assertTrue(vtabs.unseen(dict(stale, sidebar=False)))
+        self.assertEqual(vtabs.latest_window([stale]), "$0:@1")
+        stale["@agent-seen"] = stale["@agent-state-since"]
+        self.assertEqual(vtabs.state_of(stale), "seen")
+
     def test_seen_done_dims_and_loses_to_unseen(self):
         seen = pane(pane_id="%1", state="done", since="5", seen="5")
         fresh = pane(pane_id="%2", pane_active="0", state="done", since="9", seen="5")
@@ -390,10 +401,21 @@ class ServerTests(unittest.TestCase):
         self.vtabs("latest")  # nothing left
 
     def test_conf_hooks_and_binding_parse(self):
-        hooks = self.tmux("show-hooks", "-g")
+        hooks = self.tmux("show-hooks", "-g").splitlines()
         for hook in ("session-window-changed", "client-focus-in", "client-session-changed"):
-            self.assertIn(f"{hook}", hooks)
-        self.assertIn("adopt", self.tmux("list-keys", "-T", "root", "MouseDragEnd1Border"))
+            # show-hooks lists every hook name, set or not: check the command.
+            self.assertTrue(any(h.startswith(hook) and " seen" in h for h in hooks), hook)
+        binding = self.tmux("list-keys", "-T", "root", "MouseDragEnd1Border")
+        self.assertIn("adopt #{window_id} #{mouse_x}", binding)
+
+    def test_adopt_ignores_other_borders(self):
+        self.vtabs("toggle")
+        wid = self.tmux("display", "-p", "-t", "main:1", "#{window_id}")
+        self.tmux("resize-pane", "-t", self.sidebar(), "-x", "44")
+        self.vtabs("adopt", wid, "90")  # drag ended far from the sidebar edge
+        self.assertEqual(self.panes("main:2")[0][3], "32")
+        self.vtabs("adopt", wid, "44")  # on its edge (pane_right + 1)
+        self.assertEqual(self.panes("main:2")[0][3], "44")
 
     def attach(self):
         """Attach a client through a pty; returns a send(bytes) function."""
@@ -456,6 +478,17 @@ class ServerTests(unittest.TestCase):
         # ...and prefix+Tab brings them back, focused.
         send(b"\x02\t")
         self.wait_for(lambda: self.where() == "3 side")
+
+    def test_mouse_drag_of_sidebar_edge_resizes_all(self):
+        self.vtabs("toggle")
+        send = self.attach()
+        # The sidebar is columns 0-31; its border is column 32 (SGR x=33).
+        send(b"\x1b[<0;33;10M")
+        send(b"\x1b[<32;38;10M")
+        send(b"\x1b[<32;41;10M")
+        send(b"\x1b[<0;41;10m")
+        self.wait_for(lambda: self.panes("main:2")[0][3] == "40")
+        self.assertEqual(self.tmux("show", "-gv", "@vtabs-width"), "40")
 
     def test_mouse_click_switches_window_and_leaves_no_focus_behind(self):
         self.tmux("set", "-g", "pane-border-status", "top")
