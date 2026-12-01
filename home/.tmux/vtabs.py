@@ -63,6 +63,7 @@ SOCKET is the tmux socket path, or - to take it from $TMUX.
 
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -660,8 +661,9 @@ class Sidebar:
                 target = rows[action[1]][1]
                 self.back()  # the click focused this sidebar; undo that
                 if target.startswith("remote|"):
-                    remote_select(target)
                     local = target.split("|", 4)[4]
+                    if local in self.remotes:
+                        remote_select(target, self.remotes[local]["conn"])
                     if local and local != key(self.me):
                         self.go(local, stay=False)
                 elif ":" in target:  # "$session:@window", else a session
@@ -710,24 +712,69 @@ def cache_dir():
     return Path(base, "tmux-vtabs")
 
 
-def ssh_host(argv):
-    """Destination host of an ssh command line, without user@ (None if none)."""
-    args = iter(argv[1:])
-    for arg in args:
+# ssh flags/options that would break or bother a background poll: no command
+# (-N), backgrounding (-f), tty requests (-t mangles output), port/stdio
+# forwards (-L -R -D -W -w would re-bind on every poll), control socket and
+# log options (ours win). Everything else (-p -l -i -J -F -o ...) is kept, so
+# a poll connects as the pane's own ssh does.
+SSH_DROP_FLAGS = set("NfnTtGVsq")
+SSH_DROP_VALUE_OPTS = set("LRDWwOSEQe")
+
+
+def ssh_target(argv):
+    """(host, connection args) of an ssh command line, or None.
+
+    host is the bare name for display; the args are the pane's own options
+    (minus SSH_DROP_*) and its destination as typed, user@ included."""
+    args, keep, dest, i = argv[1:], [], None, 0
+    while i < len(args):
+        arg = args[i]
         if arg == "--":
-            arg = next(args, "")
-        elif arg.startswith("-"):
-            if len(arg) == 2 and arg[1] in SSH_VALUE_OPTS:
-                next(args, None)
+            dest = args[i + 1] if i + 1 < len(args) else None
+            break
+        if arg.startswith("-") and len(arg) > 1:
+            if arg[1] in SSH_VALUE_OPTS:
+                value = arg[2:] or (args[i + 1] if i + 1 < len(args) else "")
+                i += 1 if arg[2:] else 2
+                if arg[1] not in SSH_DROP_VALUE_OPTS:
+                    keep += [f"-{arg[1]}", value]
+                continue
+            flags = "".join(ch for ch in arg[1:] if ch not in SSH_DROP_FLAGS)
+            if flags:
+                keep.append(f"-{flags}")
+            i += 1
             continue
-        host = arg.rsplit("@", 1)[-1]
-        return host if re.fullmatch(r"[\w.:-]+", host) else None
-    return None
+        dest = arg
+        break
+    if not dest:
+        return None
+    host = dest.rsplit("@", 1)[-1]
+    if not re.fullmatch(r"[\w.:-]+", host):
+        return None
+    return host, tuple(keep + ["--", dest])
+
+
+def ssh_command(conn, remote_cmd):
+    """argv running remote_cmd over the pane's connection, through our own
+    ControlMaster. Our -o options come first: ssh keeps the first value."""
+    directory = cache_dir()
+    return [
+        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+        "-o", "ControlMaster=auto", "-o", "ControlPersist=120",
+        "-o", f"ControlPath={directory}/ssh-%C",
+        *conn, remote_cmd,
+    ]  # fmt: skip
+
+
+def conn_key(host, conn):
+    """Cache key: the host plus a hash of how it is reached (user, port...)."""
+    digest = hashlib.sha1("\0".join(conn).encode()).hexdigest()[:8]
+    return f"{host}-{digest}"
 
 
 def ssh_children(panes):
-    """{pane_pid: host} for local panes running ssh: the host comes from the
-    ssh process (a child of the pane's shell), not the title."""
+    """{pane_pid: (host, conn)} for local panes running ssh: read from the ssh
+    process (a child of the pane's shell), not the title."""
     pids = {p["pane_pid"] for p in panes if p["pane_current_command"] in SSH_COMMANDS}
     if not pids:
         return {}
@@ -740,16 +787,16 @@ def ssh_children(panes):
         _, _, command = rest.strip().partition(" ")
         argv = command.split()
         if argv and os.path.basename(argv[0]) == "ssh" and ppid in pids:
-            if host := ssh_host(argv):
-                found[ppid] = host
+            if target := ssh_target(argv):
+                found[ppid] = target
     # The pane may run ssh directly (pane_pid is ssh itself).
     for p in panes:
         if p["pane_pid"] in pids and p["pane_pid"] not in found:
             argv = subprocess.run(
                 ["ps", "-o", "command=", "-p", p["pane_pid"]], capture_output=True, text=True
             ).stdout.split()
-            if argv and os.path.basename(argv[0]) == "ssh" and (host := ssh_host(argv)):
-                found[p["pane_pid"]] = host
+            if argv and os.path.basename(argv[0]) == "ssh" and (target := ssh_target(argv)):
+                found[p["pane_pid"]] = target
     return found
 
 
@@ -760,9 +807,9 @@ def remote_session(title):
     return None
 
 
-def load_remote(host, now):
+def load_remote(host, now, ckey=None):
     """The host's cached panes (marked remote), or None if missing or stale."""
-    path = cache_dir() / f"remote-{host}.tsv"
+    path = cache_dir() / f"remote-{ckey or host}.tsv"
     try:
         if now - path.stat().st_mtime > REMOTE_STALE:
             return None
@@ -806,68 +853,64 @@ class Remotes:
     def poll(self):
         """Start polls that are due, collect finished ones. Never blocks."""
         now = time.monotonic()
-        for host, (proc, tmp) in list(self.running.items()):
+        for ckey, (proc, tmp) in list(self.running.items()):
             if proc.poll() is None:
-                if now - self.last[host] > 20:
+                if now - self.last[ckey] > 20:
                     proc.kill()
                 continue
-            del self.running[host]
-            if proc.returncode == 0:
-                os.replace(tmp, tmp.with_suffix(".tsv"))
-                self.failed.discard(host)
-            else:
-                tmp.unlink(missing_ok=True)
-                self.failed.add(host)
-        for host in set(self.hosts.values()):
-            if host in self.running or now - self.last.get(host, -1e9) < REMOTE_EVERY:
+            del self.running[ckey]
+            try:
+                if proc.returncode == 0:
+                    # Per-process temp names: sidebars of other clients or
+                    # servers may poll the same host at the same time.
+                    os.replace(tmp, cache_dir() / f"remote-{ckey}.tsv")
+                    self.failed.discard(ckey)
+                else:
+                    tmp.unlink(missing_ok=True)
+                    self.failed.add(ckey)
+            except OSError:
+                pass
+        targets = {conn_key(*t): t for t in self.hosts.values()}
+        for ckey, (host, conn) in targets.items():
+            if ckey in self.running or now - self.last.get(ckey, -1e9) < REMOTE_EVERY:
                 continue
-            self.last[host] = now
-            directory = cache_dir()
-            directory.mkdir(parents=True, exist_ok=True)
-            tmp = directory / f"remote-{host}.part"
+            self.last[ckey] = now
+            cache_dir().mkdir(parents=True, exist_ok=True)
+            tmp = cache_dir() / f"remote-{ckey}.{os.getpid()}.part"
             fmt = SEP.join("#{%s}" % f for f in FIELDS)
             with open(tmp, "w") as out:
                 proc = subprocess.Popen(
-                    [
-                        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-                        "-o", "ControlMaster=auto", "-o", "ControlPersist=120",
-                        "-o", f"ControlPath={directory}/ssh-%C",
-                        host, "tmux list-panes -a -F " + shlex.quote(fmt),
-                    ],
+                    ssh_command(conn, "tmux list-panes -a -F " + shlex.quote(fmt)),
                     stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )  # fmt: skip
-            self.running[host] = (proc, tmp)
+            self.running[ckey] = (proc, tmp)
 
     def view(self, panes, now):
-        """{local "$s:@w": {host, session, panes}} for build()."""
+        """{local "$s:@w": {host, conn, session, panes, failed}} for build()."""
         out = {}
         for p in panes:
-            host = self.hosts.get(p["pane_pid"])
-            if host and not p["sidebar"]:
-                remote = load_remote(host, now)
+            target = self.hosts.get(p["pane_pid"])
+            if target and not p["sidebar"]:
+                host, conn = target
+                ckey = conn_key(host, conn)
+                remote = load_remote(host, now, ckey)
                 session = remote_session(p["pane_title"])
                 if session is None and remote:  # the one attached session
                     attached = {r["session_name"] for r in remote if r["session_attached"] != "0"}
                     session = attached.pop() if len(attached) == 1 else None
                 out[key(p)] = {
-                    "host": host, "session": session, "panes": remote,
-                    "failed": host in self.failed,
+                    "host": host, "conn": conn, "session": session, "panes": remote,
+                    "failed": ckey in self.failed,
                 }  # fmt: skip
         return out
 
 
-def remote_select(target):
-    """Select a remote window (from a remote_target) on its host."""
-    _, host, session, wid, _ = target.split("|", 4)
-    directory = cache_dir()
+def remote_select(target, conn):
+    """Select a remote window (from a remote_target) over the pane's connection."""
+    _, _, session, wid, _ = target.split("|", 4)
     subprocess.Popen(
-        [
-            "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-            "-o", "ControlMaster=auto", "-o", "ControlPersist=120",
-            "-o", f"ControlPath={directory}/ssh-%C",
-            host, f"tmux select-window -t {shlex.quote(session + ':' + wid)}",
-        ],
+        ssh_command(conn, f"tmux select-window -t {shlex.quote(session + ':' + wid)}"),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )  # fmt: skip

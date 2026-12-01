@@ -323,15 +323,26 @@ def remote_pane(**kw):
 
 
 class RemoteTests(unittest.TestCase):
-    def test_ssh_host(self):
-        for argv, host in [
-            ("ssh erb-main3", "erb-main3"),
-            ("ssh -t bob tmux attach", "bob"),
-            ("ssh -p 2222 -i key user@box.example -- tmux", "box.example"),
-            ("ssh -o ControlMaster=no -J jump host", "host"),
+    def test_ssh_target_keeps_how_the_pane_connects(self):
+        for argv, want in [
+            ("ssh erb-main3", ("erb-main3", ("--", "erb-main3"))),
+            ("ssh -t bob tmux attach", ("bob", ("--", "bob"))),
+            ("ssh -p 2222 -i key user@box.example -- tmux",
+             ("box.example", ("-p", "2222", "-i", "key", "--", "user@box.example"))),
+            ("ssh -o ControlMaster=no -J jump host",
+             ("host", ("-o", "ControlMaster=no", "-J", "jump", "--", "host"))),
+            ("ssh -L 8080:localhost:80 -N -At -p2200 me@h",
+             ("h", ("-A", "-p", "2200", "--", "me@h"))),  # forwards, -N, -t dropped
             ("ssh -v", None),
-        ]:
-            self.assertEqual(vtabs.ssh_host(argv.split()), host, argv)
+        ]:  # fmt: skip
+            self.assertEqual(vtabs.ssh_target(argv.split()), want, argv)
+        # Same host, different user or port: separate caches.
+        a = vtabs.conn_key("h", ("--", "me@h"))
+        self.assertNotEqual(a, vtabs.conn_key("h", ("--", "you@h")))
+        self.assertTrue(a.startswith("h-"))
+        cmd = vtabs.ssh_command(("-p", "2222", "--", "u@h"), "tmux ls")
+        self.assertEqual(cmd[-5:], ["-p", "2222", "--", "u@h", "tmux ls"])
+        self.assertLess(cmd.index("BatchMode=yes"), cmd.index("-p"))  # ours win
 
     def test_remote_session_from_title(self):
         for title, session in [
@@ -372,19 +383,29 @@ class RemoteTests(unittest.TestCase):
 
     def test_rediscovers_hosts_when_an_ssh_pane_changes_title(self):
         calls = []
-        fake = lambda panes: calls.append(1) or {"10": f"host{len(calls)}"}  # noqa: E731
+        fake = lambda panes: calls.append(1) or {"10": (f"host{len(calls)}", ())}  # noqa: E731
         with unittest.mock.patch.object(vtabs, "ssh_children", fake):
             r = vtabs.Remotes()
             a = [pane(pane_pid="10", pane_current_command="ssh", pane_title="[s:1] on a")]
             r.discover(a)
             r.discover(a)  # unchanged: no ps
-            self.assertEqual((len(calls), r.hosts["10"]), (1, "host1"))
+            self.assertEqual((len(calls), r.hosts["10"][0]), (1, "host1"))
             # Same shell pid, `exit` then `ssh b`: the title changes.
             r.discover([dict(a[0], pane_title="[t:1] on b")])
-            self.assertEqual((len(calls), r.hosts["10"]), (2, "host2"))
+            self.assertEqual((len(calls), r.hosts["10"][0]), (2, "host2"))
             r.found_at -= vtabs.REDISCOVER + 1  # and re-checked periodically
             r.discover([dict(a[0], pane_title="[t:1] on b")])
             self.assertEqual(len(calls), 3)
+
+    def test_poll_survives_a_lost_temp_file(self):
+        # Another sidebar's poll of the same host moved or removed our file.
+        done = unittest.mock.Mock(**{"poll.return_value": 0, "returncode": 0})
+        r = vtabs.Remotes()
+        r.running = {"h-1": (done, Path("/nonexistent/remote-h-1.1.part"))}
+        r.last = {"h-1": time.monotonic()}
+        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tempfile.mkdtemp()}):
+            r.poll()  # must not raise
+        self.assertEqual(r.running, {})
 
     def test_rows_point_back_at_their_own_local_window(self):
         rp = [remote_pane(session_name="w2", window_id="@5", pane_title="✳ T")]

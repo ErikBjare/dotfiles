@@ -21,6 +21,7 @@ The AW query takes ~0.4s over a multi-day session, so it is refreshed in a detac
 background process at most every EYE_TTL seconds and renders read the cached value.
 """
 
+import hashlib
 import json
 import os
 import socket
@@ -306,7 +307,10 @@ def export_tmux(data: dict) -> None:
     }
     glob = {"@cc-7d": whole(seven.get("used_percentage")), "@cc-7d-reset": whole(seven.get("resets_at"))}
     glob = {k: v for k, v in glob.items() if v}
-    path = os.path.join(CACHE_DIR, f"tmux-{pane.lstrip('%')}.json")
+    # Pane ids restart at %0 on every server: key on the server (socket, pid) too.
+    server = ",".join(os.environ["TMUX"].split(",")[:2])
+    tag = hashlib.sha1(server.encode()).hexdigest()[:8]
+    path = os.path.join(CACHE_DIR, f"tmux-{tag}-{pane.lstrip('%')}.json")
     try:
         with open(path) as f:
             if json.load(f) == [vals, glob]:
