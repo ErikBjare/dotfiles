@@ -500,8 +500,9 @@ def remote_rows(info, selected, idx_w, cols, now):
     then one summary row for the host's other sessions."""
     host, session, panes = info["host"], info["session"], info["panes"]
     out = []
-    if panes is None:
-        segs = [(" " * (idx_w + 2) + f"↳ {host}: no answer", "38;5;242")]
+    if panes is None:  # no fresh poll: still connecting, or failing
+        status = "no answer" if info.get("failed") else "…"
+        segs = [(" " * (idx_w + 2) + f"↳ {host}: {status}", "38;5;242")]
         return [(segs, None, selected)]
     grouped = windows(panes, per_session=True)
     others = {}
@@ -784,6 +785,7 @@ class Remotes:
         self.hosts = {}  # pane_pid -> host, refreshed when ssh panes change
         self.pids = frozenset()
         self.running = {}  # host -> (Popen, tmp path)
+        self.failed = set()  # hosts whose last poll failed
         self.last = {}  # host -> monotonic time of the last poll start
 
     def discover(self, panes):
@@ -802,8 +804,10 @@ class Remotes:
             del self.running[host]
             if proc.returncode == 0:
                 os.replace(tmp, tmp.with_suffix(".tsv"))
+                self.failed.discard(host)
             else:
                 tmp.unlink(missing_ok=True)
+                self.failed.add(host)
         for host in set(self.hosts.values()):
             if host in self.running or now - self.last.get(host, -1e9) < REMOTE_EVERY:
                 continue
@@ -836,7 +840,10 @@ class Remotes:
                 if session is None and remote:  # the one attached session
                     attached = {r["session_name"] for r in remote if r["session_attached"] != "0"}
                     session = attached.pop() if len(attached) == 1 else None
-                out[key(p)] = {"host": host, "session": session, "panes": remote}
+                out[key(p)] = {
+                    "host": host, "session": session, "panes": remote,
+                    "failed": host in self.failed,
+                }  # fmt: skip
         return out
 
 

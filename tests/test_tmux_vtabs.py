@@ -366,6 +366,8 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(rows[2][1], "remote|box|work|@5")
         # No answer from the host.
         remotes[key(local)]["panes"] = None
+        self.assertIn("box: …", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
+        remotes[key(local)]["failed"] = True
         self.assertIn("box: no answer", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
 
     def test_spinner_inference_is_remote_only(self):
