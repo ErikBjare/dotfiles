@@ -937,6 +937,7 @@ class Widget:
         self.proc = None
         self.sig = None
         self.started = 0.0
+        self.wid = ""
 
     def command(self):
         cmd = option("@vtabs-widget")
@@ -947,21 +948,28 @@ class Widget:
             return f"python3 {shlex.quote(str(bundled))}" if bundled.exists() else None
         return cmd
 
-    def path(self):
-        return cache_dir() / f"widget-{os.getuid()}.txt"
+    def path(self, wid):
+        """Per tmux server and window: line 2 is about the window shown."""
+        server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
+        return cache_dir() / f"widget-{server}-{wid.lstrip('@')}.txt"
 
-    def maybe_run(self, state, sig):
+    def maybe_run(self, state, sig, wid):
         now = time.monotonic()
         if self.proc and self.proc.poll() is None:
             if now - self.started > 20:
-                self.proc.kill()
+                # The command runs under sh in its own session: kill the group,
+                # not just the shell, or a pipeline's children outlive it.
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
             return
         if self.proc:  # finished: publish (stdin is closed: no communicate())
             proc, self.proc = self.proc, None  # reset first: never retried
             out = proc.stdout.read()
             proc.stdout.close()
             if proc.returncode == 0:
-                path = self.path()
+                path = self.path(self.wid)
                 # Per-process temp name: sidebars of other clients or servers
                 # may publish at the same moment.
                 tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
@@ -979,7 +987,7 @@ class Widget:
         if not cmd:
             return
         cache_dir().mkdir(parents=True, exist_ok=True)
-        self.sig, self.started = sig, now
+        self.sig, self.started, self.wid = sig, now, wid
         self.proc = subprocess.Popen(
             cmd, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True,
@@ -990,11 +998,11 @@ class Widget:
         except OSError:
             pass
 
-    def lines(self, cols):
+    def lines(self, cols, wid):
         if self.command() is None:
             return []
         try:
-            text = self.path().read_text(errors="replace")
+            text = self.path(wid).read_text(errors="replace")
         except OSError:
             return []
         return [sgr_segments(" " + line, cols) for line in text.splitlines()[:6]]
@@ -1028,14 +1036,16 @@ def widget_state(panes, me, remotes, now):
         if not info:
             continue
         first = wpanes[0]
-        rep = next((p for p in wpanes if not p["sidebar"] and p.get("@cc-model")), None)
+        # A live session only: @cc-* outlive Claude until SessionEnd clears them.
+        rep = next((p for p in wpanes if not p["sidebar"] and p.get("@cc-model")
+                    and p.get("@agent-state")), None)  # fmt: skip
         wins.append({
             "target": wid, "session": first["session_name"], "index": first["window_index"],
             "label": info["label"], "state": info["state"], "since": info["since"],
             "current": wid == key(me), "host": None,
             "claude": rep and {
-                "model": rep["@cc-model"], "context_pct": rep["@cc-ctx"],
-                "cost_usd": rep["@cc-cost"], "cache_expires_at": rep["@cc-cache-exp"],
+                "model": rep.get("@cc-model", ""), "context_pct": rep.get("@cc-ctx", ""),
+                "cost_usd": rep.get("@cc-cost", ""), "cache_expires_at": rep.get("@cc-cache-exp", ""),
             },
         })  # fmt: skip
         if wid in remotes and remotes[wid]["panes"]:
@@ -1102,8 +1112,8 @@ def render():
                 if bar.visible():
                     state = widget_state(bar.panes, bar.me, bar.remotes, now)
                     sig = json.dumps([state["windows"], state["width"]], sort_keys=True)
-                    widget.maybe_run(state, sig)
-                bar.widget = widget.lines(bar.size()[0] - 1)
+                    widget.maybe_run(state, sig, bar.me["window_id"])
+                bar.widget = widget.lines(bar.size()[0] - 1, bar.me["window_id"])
             except Exception:
                 bar.remotes, bar.widget = {}, []
             chan = f"vtabs-{bar.me['window_id']}"

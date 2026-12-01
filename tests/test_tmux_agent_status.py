@@ -192,6 +192,9 @@ class SinceTests(unittest.TestCase):
         got = self.tmux("display", "-p", "-t", self.pane,
                         "#{@cc-ctx} #{@cc-cost} #{@cc-cache-exp} #{@cc-7d} #{@cc-7d-reset}")  # fmt: skip
         self.assertEqual(got, "27 7.46 1796167832 65 1796371200")
+        # SessionEnd clears them, so a shell left in the pane shows no Claude line.
+        subprocess.run(["sh", str(self.HOOK), "clear"], env=env, input="", check=True)
+        self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@cc-model}#{@cc-ctx}"), "")
 
     @unittest.skipUnless(shutil.which("lsof"), "lsof not installed")
     def test_stop_with_background_work_is_waiting(self):

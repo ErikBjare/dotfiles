@@ -419,6 +419,18 @@ class RemoteTests(unittest.TestCase):
             state = vtabs.widget_state([one, two], one, {key(one): info, key(two): info}, 0)
         self.assertEqual(sum(1 for w in state["windows"] if w["host"]), 1)
 
+    def test_widget_claude_only_for_live_sessions(self):
+        live = pane(pane_id="%1", state="working", **{"@cc-model": "Opus", "@cc-ctx": "5"})
+        ended = pane(window_id="@2", pane_id="%2", window_index="2", pane_active="0",
+                     **{"@cc-model": "Opus"})  # fmt: skip
+        with unittest.mock.patch.object(vtabs, "option", lambda name: ""):
+            state = vtabs.widget_state([live, ended], live, {}, 0)
+        self.assertEqual([bool(w["claude"]) for w in state["windows"]], [True, False])
+
+    def test_widget_output_is_per_window(self):
+        w = vtabs.Widget()
+        self.assertNotEqual(w.path("@1"), w.path("@2"))
+
     def test_rows_point_back_at_their_own_local_window(self):
         rp = [remote_pane(session_name="w2", window_id="@5", pane_title="✳ T")]
         one = pane(window_id="@1", pane_id="%1", pane_title="[w1:1] x")
