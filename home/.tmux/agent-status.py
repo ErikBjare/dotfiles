@@ -117,6 +117,16 @@ def reporter(pane):
             if state in ("done", "blocked", "error") and os.path.exists(VTABS):
                 # Finished while watched: vtabs marks it seen at once (dim +).
                 tmux("run-shell", "-b", 'python3 "$HOME/.tmux/vtabs.py" #{q:socket_path} seen')
+            elif state == "waiting" and os.path.exists(VTABS):
+                # Same timer as the Claude Code hook: vtabs.py expire.
+                since = tmux("display", "-p", "-t", pane, "#{@agent-state-since}").stdout.strip()
+                raw = tmux("show-options", "-gqv", "@vtabs-waiting-max").stdout.strip()
+                if since.isdigit():
+                    tmux(
+                        "run-shell", "-b",
+                        f"sleep {raw if raw.isdigit() else 600} && python3 \"$HOME/.tmux/vtabs.py\""
+                        f" #{{q:socket_path}} expire {pane} {since}",
+                    )  # fmt: skip
         tmux("refresh-client", "-S")
 
     return report

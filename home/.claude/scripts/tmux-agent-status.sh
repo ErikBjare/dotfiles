@@ -51,25 +51,23 @@ case "$1" in
 esac 2>/dev/null
 # Finished while you watch: vtabs marks it seen at once (dim +).
 # Finished or blocked while you watch: vtabs marks it seen at once (dim +).
-case "$1" in done | blocked | error)
-    [ -f "$HOME/.tmux/vtabs.py" ] &&
-        tmux run-shell -b 'python3 ~/.tmux/vtabs.py #{q:socket_path} seen' 2>/dev/null ;;
-esac
-# A waiting turn whose background work never ends (a dev server) becomes done
-# after @vtabs-waiting-max seconds (default 600; vtabs.py reads the same), so
-# the status bar, seen hooks and prefix+g all see the finish. Only if it is
-# still the same waiting turn (same state and since) when the timer fires.
-if [ "$1" = waiting ]; then
-    since=$(tmux display -p -t "$TMUX_PANE" '#{@agent-state-since}' 2>/dev/null)
-    max=$(tmux show-options -gqv @vtabs-waiting-max 2>/dev/null)
-    case "$max" in '' | *[!0-9]*) max=600 ;; esac
-    (
-        sleep "$max"
-        tmux if-shell -F -t "$TMUX_PANE" \
-            "#{&&:#{==:#{@agent-state},waiting},#{==:#{@agent-state-since},$since}}" \
-            "set-option -p -t $TMUX_PANE @agent-state done"
-        tmux refresh-client -S
-    ) </dev/null >/dev/null 2>&1 &
+# A waiting turn whose background work never ends (a dev server) must still
+# surface: vtabs.py expire turns it into done after @vtabs-waiting-max seconds
+# (default 600) if it is still the same turn, then marks it seen like a direct
+# finish. The sleep runs under tmux (run-shell -b), not this hook.
+vtabs=${VTABS:-$HOME/.tmux/vtabs.py}
+if [ -f "$vtabs" ]; then
+    case "$1" in
+    done | blocked | error)
+        tmux run-shell -b "python3 '$vtabs' #{q:socket_path} seen" 2>/dev/null ;;
+    waiting)
+        since=$(tmux display -p -t "$TMUX_PANE" '#{@agent-state-since}' 2>/dev/null)
+        max=$(tmux show-options -gqv @vtabs-waiting-max 2>/dev/null)
+        case "$max" in '' | *[!0-9]*) max=600 ;; esac
+        case "$since" in '' | *[!0-9]*) ;; *)
+            tmux run-shell -b "sleep $max && python3 '$vtabs' #{q:socket_path} expire $TMUX_PANE $since" 2>/dev/null ;;
+        esac ;;
+    esac
 fi
 tmux refresh-client -S 2>/dev/null
 exit 0

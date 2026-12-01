@@ -206,6 +206,20 @@ class AgeAndSeenTests(unittest.TestCase):
         stale["@agent-seen"] = stale["@agent-state-since"]
         self.assertEqual(vtabs.state_of(stale), "seen")
 
+    def test_expire_rearms_when_the_limit_was_raised(self):
+        calls = []
+        fake = lambda *a, check=False: calls.append(a) or subprocess.CompletedProcess(a, 0, "1800", "")  # noqa: E731
+        since = str(int(time.time()) - 700)  # past the default 600, not 1800
+        with unittest.mock.patch.object(vtabs, "tmux", fake), \
+                unittest.mock.patch.object(vtabs, "SOCKET", "/s"):
+            vtabs.expire("%3", since)
+        self.assertEqual([c[0] for c in calls], ["show-options", "run-shell"])
+        self.assertRegex(calls[1][2], rf"^sleep 1\d\d\d && python3 .* expire %3 {since}$")
+        calls.clear()
+        with unittest.mock.patch.object(vtabs, "tmux", fake):
+            vtabs.expire("%3; kill-server", since)  # not a pane id: ignored
+        self.assertEqual(calls, [])
+
     def test_seen_done_dims_and_loses_to_unseen(self):
         seen = pane(pane_id="%1", state="done", since="5", seen="5")
         fresh = pane(pane_id="%2", pane_active="0", state="done", since="9", seen="5")

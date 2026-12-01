@@ -155,7 +155,8 @@ class SinceTests(unittest.TestCase):
         self.assertEqual(hook("clear"), [""])
 
     def test_waiting_turns_into_done_after_the_timer(self):
-        env = {**os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane}
+        vtabs = PATH.with_name("vtabs.py")
+        env = {**os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane, "VTABS": str(vtabs)}
         self.tmux("set-option", "-g", "@vtabs-waiting-max", "1")  # the shared setting
 
         def hook(state):
@@ -164,14 +165,14 @@ class SinceTests(unittest.TestCase):
         # Stop with a background task: fake it by reporting waiting directly.
         hook("waiting")
         since = self.read().split(" ")[1]
-        deadline = time.time() + 5
+        deadline = time.time() + 8
         while self.read().split(" ")[0] != "done" and time.time() < deadline:
             time.sleep(0.1)
         self.assertEqual(self.read(), f"done {since}")  # age still counts from Stop
         # A newer turn in between: the old timer leaves it alone.
         hook("waiting")
         hook("working")
-        time.sleep(1.5)
+        time.sleep(3)
         self.assertEqual(self.read().split(" ")[0], "working")
 
     @unittest.skipUnless(shutil.which("lsof"), "lsof not installed")

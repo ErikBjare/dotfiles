@@ -40,6 +40,7 @@ signalled by hooks), polls once a second while visible, and sleeps otherwise.
     vtabs.py SOCKET tidy              close windows left with only a sidebar
     vtabs.py SOCKET fit               restore sidebar width after a resize
     vtabs.py SOCKET latest            go to the latest blocked/error/unseen window
+    vtabs.py SOCKET expire %PANE SINCE  waiting -> done if still that turn (timer)
     vtabs.py SOCKET seen              mark finished turns on focused clients seen
     vtabs.py SOCKET adopt [@WINDOW]   take that sidebar's width for all (drag end)
     vtabs.py SOCKET render            the sidebar program (runs in the pane)
@@ -275,15 +276,17 @@ def pane_label(pane):
 # and a finished turn must not stay hidden from prefix+g and the bright +.
 # @vtabs-waiting-max overrides it; the Stop hook's timer reads the same option.
 WAITING_MAX = 600
-_waiting_max = None
+_waiting_max = (None, 0.0)  # (value, read at): sidebars are long-lived
 
 
-def waiting_max():
+def waiting_max(fresh=False):
     global _waiting_max
-    if _waiting_max is None:
-        value = option("@vtabs-waiting-max") if SOCKET else ""
-        _waiting_max = int(value) if value.isdigit() else WAITING_MAX
-    return _waiting_max
+    value, read_at = _waiting_max
+    if fresh or value is None or time.monotonic() - read_at > 30:
+        raw = option("@vtabs-waiting-max") if SOCKET else ""
+        value = int(raw) if raw.isdigit() else WAITING_MAX
+        _waiting_max = (value, time.monotonic())
+    return value
 
 
 def effective(pane, now=None):
@@ -805,6 +808,23 @@ def jump_latest(panes, current=None):
     return target
 
 
+def expire(pane, since):
+    """Timer end for a "waiting" report (scheduled by both state writers):
+    turn it into done if it is still the same waiting turn, and mark it seen
+    if it is being watched, like a direct finish. A raised limit re-arms."""
+    if not re.fullmatch(r"%\d+", pane) or not since.isdigit():
+        return
+    left = int(since) + waiting_max(fresh=True) - time.time()
+    if left > 1:
+        script = shlex.quote(os.path.abspath(__file__))
+        tmux("run-shell", "-b", f"sleep {int(left) + 1} && python3 {script} {shlex.quote(SOCKET)} expire {pane} {since}")
+        return
+    same = f"#{{&&:#{{==:#{{@agent-state}},waiting}},#{{==:#{{@agent-state-since}},{since}}}}}"
+    tmux("if-shell", "-F", "-t", pane, same, f"set-option -p -t {pane} @agent-state done")
+    seen()
+    tmux("refresh-client", "-S")
+
+
 def latest():
     """Show the window that most recently finished or started waiting."""
     current = tmux("display", "-p", "#{session_id}:#{window_id}").stdout.strip()
@@ -848,6 +868,7 @@ def main(argv):
         "tidy": tidy,
         "fit": fit,
         "latest": latest,
+        "expire": expire,
         "seen": seen,
         "adopt": adopt,
         "render": render,
