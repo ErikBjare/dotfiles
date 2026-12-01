@@ -53,7 +53,6 @@ def pane(**kw):
     base["@agent-state"] = kw.pop("state", "")
     base["@agent-state-since"] = kw.pop("since", "")
     base["@agent-seen"] = kw.pop("seen", "")
-    base["window_width"] = kw.pop("window_width", "120")
     base.update(kw)
     return base
 
@@ -225,6 +224,8 @@ class AgeAndSeenTests(unittest.TestCase):
             ("[box:plan] ✳ Architecture and sync (/home/u/proj)", "Architecture and sync"),
             ('0:1:claude - "✳ Review the docs" ', "Review the docs"),
             ("[x:y] plain title", "plain title"),
+            # Only the outer wrapper: the inner title keeps its own [tag].
+            ('0:1:claude - "[draft] Fix login"', "[draft] Fix login"),
         ]:
             got = vtabs.pane_label(pane(pane_current_command="ssh", pane_title=title))
             self.assertEqual(got, want)
@@ -232,36 +233,39 @@ class AgeAndSeenTests(unittest.TestCase):
         self.assertEqual(vtabs.pane_label(pane(pane_title="[wip] thing")), "[wip] thing")
 
 
-class ResizeTests(unittest.TestCase):
-    def setUp(self):
-        self.width = 32
-        patcher = unittest.mock.patch.object(vtabs, "width", lambda: self.width)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.r = vtabs.Resize()
+class SeenTests(unittest.TestCase):
+    def run_mark(self, panes, shown=None, clients=""):
+        calls = []
 
-    def see(self, cols, now, win="120"):
-        return self.r.seen(pane(pane_width=str(cols), window_width=win), now)
+        def fake(*args, check=False):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, clients, "")
 
-    def test_drag_applies_once_settled(self):
-        self.assertIsNone(self.see(32, 0))
-        self.assertIsNone(self.see(36, 1))  # dragging
-        self.assertIsNone(self.see(44, 1.2))  # still dragging, moved off 32
-        self.assertAlmostEqual(self.r.timeout(1.3), 0.3)
-        self.assertEqual(self.see(44, 1.7), 44)
-        self.assertIsNone(self.r.timeout(1.7))
+        with unittest.mock.patch.object(vtabs, "tmux", fake):
+            vtabs.mark_seen(panes, shown)
+        return calls
 
-    def test_window_resize_and_fit_are_not_drags(self):
-        self.see(32, 0)
-        self.assertIsNone(self.see(40, 1, win="160"))  # window grew
-        self.assertIsNone(self.see(32, 2, win="160"))  # fit() restored it
-        self.assertIsNone(self.see(32, 3, win="160"))
+    def test_marks_only_unseen_done_in_shown_windows(self):
+        panes = [
+            pane(window_id="@1", pane_id="%1", state="done", since="9"),
+            pane(window_id="@1", pane_id="%2", state="done", since="9", seen="9"),
+            pane(window_id="@1", pane_id="%3", state="working", since="9"),
+            pane(window_id="@2", pane_id="%4", state="done", since="7"),
+        ]
+        (call,) = self.run_mark(panes, {"@1"})
+        self.assertEqual(
+            call,
+            ("set-option", "-p", "-t", "%1", "@agent-seen", "9", ";", "refresh-client", "-S"),
+        )
+        # Nothing unseen: tmux is not asked anything.
+        self.assertEqual(self.run_mark(panes[1:3]), [])
 
-    def test_too_narrow_for_configured_width_is_not_spread(self):
-        self.see(32, 0)
-        self.width = 55  # dragged elsewhere; fit() could only reach 40 here
-        self.assertIsNone(self.see(40, 1))
-        self.assertIsNone(self.see(40, 2))
+    def test_needs_a_focused_client(self):
+        panes = [pane(window_id="@1", pane_id="%1", state="done", since="9")]
+        calls = self.run_mark(panes, clients="attached,UTF-8\t@1\n")
+        self.assertEqual([c[0] for c in calls], ["list-clients"])
+        calls = self.run_mark(panes, clients="attached,focused,UTF-8\t@1\n")
+        self.assertEqual([c[0] for c in calls], ["list-clients", "set-option"])
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
@@ -351,6 +355,39 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(waiter.wait(timeout=3), 0)
+
+    def test_drag_end_adopts_width_everywhere_and_remembers_it(self):
+        self.vtabs("toggle")
+        self.wait_for(lambda: self.panes("main:2")[0][1] == "side")
+        wid = self.tmux("display", "-p", "-t", "main:1", "#{window_id}")
+        self.tmux("resize-pane", "-t", self.sidebar(), "-x", "44")
+        self.vtabs("adopt", wid)
+        self.assertEqual([self.panes(w)[0][3] for w in ("main:1", "main:2")], ["44", "44"])
+        self.assertEqual(Path(self.tmp, "tmux", "vtabs-width").read_text(), "44\n")
+        # A new server (option unset) starts sidebars at the remembered width.
+        self.tmux("set-option", "-gu", "@vtabs-width")
+        self.tmux("new-window", "-t", "main", "sleep 600")
+        self.wait_for(lambda: self.panes("main:3")[0][1:] == ["side", "0", "44"])
+
+    def test_latest_marks_its_target_seen(self):
+        now = int(time.time())
+        mains = {}
+        for window, since in (("main:1", now - 100), ("main:2", now - 50)):
+            mains[window] = self.panes(window)[-1][0]
+            self.tmux("set-option", "-p", "-t", mains[window], "@agent-state", "done")
+            self.tmux("set-option", "-p", "-t", mains[window], "@agent-state-since", str(since))
+        seen = lambda w: self.tmux("display", "-p", "-t", mains[w], "#{@agent-seen}")  # noqa: E731
+        self.vtabs("latest")  # no client to switch, but the jump counts as seen
+        self.assertEqual((seen("main:1"), seen("main:2")), ("", str(now - 50)))
+        self.vtabs("latest")  # so the next press moves on
+        self.assertEqual(seen("main:1"), str(now - 100))
+        self.vtabs("latest")  # nothing left
+
+    def test_conf_hooks_and_binding_parse(self):
+        hooks = self.tmux("show-hooks", "-g")
+        for hook in ("session-window-changed", "client-focus-in", "client-session-changed"):
+            self.assertIn(f"{hook}", hooks)
+        self.assertIn("adopt", self.tmux("list-keys", "-T", "root", "MouseDragEnd1Border"))
 
     def attach(self):
         """Attach a client through a pty; returns a send(bytes) function."""

@@ -47,5 +47,9 @@ case "$1" in
             set-option -p -t "$TMUX_PANE" @agent-state "$1" ;;
     *) exit 0 ;;
 esac 2>/dev/null
+# Finished while you watch: vtabs marks it seen at once (dim +).
+if [ "$1" = done ] && [ -f "$HOME/.tmux/vtabs.py" ]; then
+    tmux run-shell -b 'python3 ~/.tmux/vtabs.py #{q:socket_path} seen' 2>/dev/null
+fi
 tmux refresh-client -S 2>/dev/null
 exit 0

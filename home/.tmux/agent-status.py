@@ -14,6 +14,7 @@ import time
 
 SOCKET = os.environ.get("TMUX", "").split(",", 1)[0]
 
+VTABS = os.path.expanduser("~/.tmux/vtabs.py")
 STATES = {"idle", "working", "waiting", "done", "blocked", "error", "clear"}
 
 
@@ -113,6 +114,9 @@ def reporter(pane):
         else:
             cleared = False
             tmux(*set_state(pane, state))
+            if state == "done" and os.path.exists(VTABS):
+                # Finished while watched: vtabs marks it seen at once (dim +).
+                tmux("run-shell", "-b", f"python3 {VTABS} #{{q:socket_path}} seen")
         tmux("refresh-client", "-S")
 
     return report

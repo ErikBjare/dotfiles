@@ -17,14 +17,17 @@ Mouse clicks are read by the running sidebar, not a new process.
 Each window row ends in the age of its agent state ("2m +": finished two
 minutes ago; "5m ~": working for five), from @agent-state-since. A finished
 turn ("+") stays bright until a focused client has shown its window, then
-dims, so a bright + is output you have not seen yet. "…" (waiting) is a
+dims, so a bright + is output you have not seen yet (vtabs.py seen, run by
+hooks whether or not sidebars are shown). "…" (waiting) is a
 turn that ended while its own background shells/Monitors still run: it will
 resume by itself, so it does not count as wanting you. prefix+g (vtabs.py
 latest) jumps to the most recent thing that wants you: blocked, error, or an
 unseen finish. Answers "which session just dinged?".
 
-Dragging a sidebar's edge resizes every sidebar and remembers the width
-(@vtabs-width, saved to $XDG_STATE_HOME/tmux/vtabs-width for the next server).
+Dragging a sidebar's edge with the mouse resizes every sidebar and remembers
+the width (@vtabs-width, saved to $XDG_STATE_HOME/tmux/vtabs-width for the next
+server). Only a mouse drag counts (MouseDragEnd1Border runs vtabs.py adopt):
+layout commands such as select-layout also change the sidebar's width.
 
 No daemon: the server-wide @vtabs-enabled option is the only state besides
 that width. A sidebar wakes on its window's wait-for channel ("vtabs-@N",
@@ -37,6 +40,8 @@ signalled by hooks), polls once a second while visible, and sleeps otherwise.
     vtabs.py SOCKET tidy              close windows left with only a sidebar
     vtabs.py SOCKET fit               restore sidebar width after a resize
     vtabs.py SOCKET latest            go to the latest blocked/error/unseen window
+    vtabs.py SOCKET seen              mark finished turns on focused clients seen
+    vtabs.py SOCKET adopt [@WINDOW]   take that sidebar's width for all (drag end)
     vtabs.py SOCKET render            the sidebar program (runs in the pane)
 
 SOCKET is the tmux socket path, or - to take it from $TMUX.
@@ -74,7 +79,7 @@ ATTENTION = {"blocked", "error", "done"}
 PRIORITY = {state: i for i, state in enumerate(BADGES)}
 FIELDS = (
     "session_id session_name session_attached window_id window_index "
-    "window_active window_bell_flag window_width pane_id pane_active "
+    "window_active window_bell_flag pane_id pane_active "
     "pane_width pane_height pane_current_command pane_current_path "
     "pane_title pane_start_command @agent-state @agent-state-since "
     "@agent-seen @vtabs"
@@ -257,6 +262,7 @@ def pane_label(pane):
         for pattern in REMOTE_TITLE:
             if m := pattern.match(title):
                 title = m.group(1).strip()
+                break  # the inner title may itself start with "[tag]"
     # Drop status glyphs Claude Code/gptme prefix to the title ("✳ ", spinners).
     title = re.sub(r"^[^\w@~/(\[]+", "", title).strip()
     if title and title not in HOSTNAMES:
@@ -559,57 +565,6 @@ class Sidebar:
         self.me = own_record(self.panes, self.pane)
         return self.me is not None
 
-    def mark_seen(self):
-        """Dim this window's finished turns once a focused client shows it."""
-        unseen = [
-            p for p in self.window(key(self.me))
-            if not p["sidebar"] and p["@agent-state"] == "done"
-            and p["@agent-state-since"] and p["@agent-seen"] != p["@agent-state-since"]
-        ]  # fmt: skip
-        if not unseen or not self.visible():
-            return
-        clients = tmux("list-clients", "-F", "#{session_id} #{client_flags}").stdout
-        if not any(
-            line.split(" ", 1)[0] == self.me["session_id"]
-            and "focused" in line.split(" ", 1)[-1].split(",")
-            for line in clients.splitlines()
-        ):
-            return
-        args = []
-        for p in unseen:
-            args += ["set-option", "-p", "-t", p["pane_id"], "@agent-seen", p["@agent-state-since"], ";"]
-        tmux(*args[:-1])
-        tmux("refresh-client", "-S")
-
-
-class Resize:
-    """Tells a drag of this sidebar's edge from a resize of the whole window,
-    which fit() undoes. A drag is applied to every sidebar once it settles."""
-
-    SETTLE = 0.4
-
-    def __init__(self):
-        self.last = None  # (pane_width, window_width)
-        self.pending = None  # deadline
-
-    def seen(self, me, now):
-        current = (int(me["pane_width"]), me["window_width"])
-        last, self.last = self.last, current
-        if last is None or current[1] != last[1]:
-            self.pending = None  # first sight, or the window itself resized
-        elif current[0] != last[0] and (self.pending or last[0] == width()):
-            # A drag starts from the configured width. Anything else is fit()
-            # catching up, or a window too narrow for it: never spread that.
-            self.pending = now + self.SETTLE
-        if self.pending and now >= self.pending:
-            self.pending = None
-            if current[0] >= MIN_WIDTH and current[0] != width():
-                return current[0]
-        return None
-
-    def timeout(self, now):
-        return max(self.pending - now, 0) if self.pending else None
-
 
 def render():
     pane = os.environ["TMUX_PANE"]
@@ -640,14 +595,11 @@ def render():
     signal.set_wakeup_fd(wake_w)
 
     bar = Sidebar(pane)
-    resize = Resize()
     waiter, channel, last = None, None, None
     try:
         while bar.update():
-            if (dragged := resize.seen(bar.me, time.monotonic())) is not None:
-                save_width(dragged)
-                fit()
-            bar.mark_seen()
+            if bar.visible():
+                mark_seen(bar.panes)  # e.g. a turn finishing while watched
             chan = f"vtabs-{bar.me['window_id']}"
             if waiter is None or waiter.poll() is not None or chan != channel:
                 if waiter and waiter.poll() is None:
@@ -665,10 +617,9 @@ def render():
                 out.write(frame)
                 out.flush()
                 last = frame
-            timeout = 1 if bar.visible() else None
-            if (settle := resize.timeout(time.monotonic())) is not None:
-                timeout = min(timeout or settle, settle)
-            ready = select.select([0, waiter.stdout, wake_r], [], [], timeout)[0]
+            ready = select.select(
+                [0, waiter.stdout, wake_r], [], [], 1 if bar.visible() else None
+            )[0]
             if 0 in ready:
                 try:
                     data = os.read(0, 4096)
@@ -772,13 +723,61 @@ def latest_window(panes):
     return best
 
 
+def unseen(pane):
+    since = pane["@agent-state-since"]
+    return (
+        not pane["sidebar"] and pane["@agent-state"] == "done"
+        and since and pane["@agent-seen"] != since
+    )  # fmt: skip
+
+
+def mark_seen(panes, windows_shown=None):
+    """Mark finished turns seen in windows shown on a focused client (or in
+    `windows_shown`), which dims their "+". Asks tmux for clients only when
+    something is unseen."""
+    todo = [p for p in panes if unseen(p)]
+    if not todo:
+        return
+    if windows_shown is None:
+        out = tmux("list-clients", "-F", "#{client_flags}" + SEP + "#{window_id}").stdout
+        windows_shown = {
+            wid for flags, _, wid in (line.partition(SEP) for line in out.splitlines())
+            if "focused" in flags.split(",")
+        }  # fmt: skip
+    args = []
+    for p in todo:
+        if p["window_id"] in windows_shown:
+            args += ["set-option", "-p", "-t", p["pane_id"], "@agent-seen", p["@agent-state-since"], ";"]
+    if args:
+        tmux(*args, "refresh-client", "-S")
+
+
+def seen():
+    mark_seen(snapshot())
+
+
 def latest():
     """Show the window that most recently finished or started waiting."""
-    target = latest_window(snapshot())
+    panes = snapshot()
+    target = latest_window(panes)
     if target:
         tmux("switch-client", "-t", target)
+        # Seen by jumping there, even without focus reports: the next press
+        # moves on to the next newest instead of landing here again.
+        mark_seen(panes, {target.split(":", 1)[1]})
     else:
         tmux("display-message", "vtabs: nothing waiting")
+
+
+def adopt(target=None):
+    """After a mouse drag of a sidebar edge: its width becomes every sidebar's."""
+    for pane in snapshot():
+        if pane["sidebar"] and (target is None or pane["window_id"] == target):
+            cols = int(pane["pane_width"])
+            if cols >= MIN_WIDTH and cols != width():
+                save_width(cols)
+                fit()
+            return
 
 
 def main(argv):
@@ -796,6 +795,8 @@ def main(argv):
         "tidy": tidy,
         "fit": fit,
         "latest": latest,
+        "seen": seen,
+        "adopt": adopt,
         "render": render,
     }
     if command not in commands:
