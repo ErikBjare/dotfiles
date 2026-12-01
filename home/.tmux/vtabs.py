@@ -75,6 +75,7 @@ import subprocess
 import sys
 import termios
 import time
+import traceback
 import unicodedata
 from pathlib import Path
 
@@ -1116,6 +1117,11 @@ def render():
                 bar.widget = widget.lines(bar.size()[0] - 1, bar.me["window_id"])
             except Exception:
                 bar.remotes, bar.widget = {}, []
+                try:  # the guard keeps the sidebar up; keep the error findable
+                    cache_dir().mkdir(parents=True, exist_ok=True)
+                    (cache_dir() / "sidebar-error.log").write_text(traceback.format_exc())
+                except OSError:
+                    pass
             chan = f"vtabs-{bar.me['window_id']}"
             if waiter is None or waiter.poll() is not None or chan != channel:
                 if waiter and waiter.poll() is None:
