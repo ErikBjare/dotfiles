@@ -334,6 +334,8 @@ class RemoteTests(unittest.TestCase):
             ("ssh -L 8080:localhost:80 -N -At -p2200 me@h",
              ("h", ("-A", "-p", "2200", "--", "me@h"))),  # forwards, -N, -t dropped
             ("ssh -v", None),
+            ("ssh -Atp 2222 host", ("host", ("-A", "-p", "2222", "--", "host"))),
+            ("ssh -vL 8080:localhost:80 host", ("host", ("-v", "--", "host"))),
         ]:  # fmt: skip
             self.assertEqual(vtabs.ssh_target(argv.split()), want, argv)
         # Same host, different user or port: separate caches.
@@ -343,6 +345,7 @@ class RemoteTests(unittest.TestCase):
         cmd = vtabs.ssh_command(("-p", "2222", "--", "u@h"), "tmux ls")
         self.assertEqual(cmd[-5:], ["-p", "2222", "--", "u@h", "tmux ls"])
         self.assertLess(cmd.index("BatchMode=yes"), cmd.index("-p"))  # ours win
+        self.assertIn("RemoteCommand=none", cmd)  # auto-attach Host entries
 
     def test_remote_session_from_title(self):
         for title, session in [
@@ -406,6 +409,14 @@ class RemoteTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tempfile.mkdtemp()}):
             r.poll()  # must not raise
         self.assertEqual(r.running, {})
+
+    def test_widget_state_lists_a_shared_remote_window_once(self):
+        rp = [remote_pane(session_name="w", window_id="@5", pane_title="✳ T", state="working")]
+        one = pane(window_id="@1", pane_id="%1")
+        two = pane(window_id="@2", pane_id="%2", window_index="2", pane_active="0")
+        info = {"host": "box", "conn": ("--", "box"), "session": "w", "panes": rp}
+        state = vtabs.widget_state([one, two], one, {key(one): info, key(two): info}, 0)
+        self.assertEqual(sum(1 for w in state["windows"] if w["host"]), 1)
 
     def test_rows_point_back_at_their_own_local_window(self):
         rp = [remote_pane(session_name="w2", window_id="@5", pane_title="✳ T")]

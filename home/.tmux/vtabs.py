@@ -733,16 +733,20 @@ def ssh_target(argv):
             dest = args[i + 1] if i + 1 < len(args) else None
             break
         if arg.startswith("-") and len(arg) > 1:
-            if arg[1] in SSH_VALUE_OPTS:
-                value = arg[2:] or (args[i + 1] if i + 1 < len(args) else "")
-                i += 1 if arg[2:] else 2
-                if arg[1] not in SSH_DROP_VALUE_OPTS:
-                    keep += [f"-{arg[1]}", value]
-                continue
-            flags = "".join(ch for ch in arg[1:] if ch not in SSH_DROP_FLAGS)
-            if flags:
-                keep.append(f"-{flags}")
+            # getopt: flags cluster until a value option, whose value is the
+            # rest of the argument or else the next one (-Atp 2222, -vL x).
             i += 1
+            for j, ch in enumerate(arg[1:], 1):
+                if ch in SSH_VALUE_OPTS:
+                    value = arg[j + 1 :]
+                    if not value:
+                        value = args[i] if i < len(args) else ""
+                        i += 1
+                    if ch not in SSH_DROP_VALUE_OPTS:
+                        keep += [f"-{ch}", value]
+                    break
+                if ch not in SSH_DROP_FLAGS:
+                    keep.append(f"-{ch}")
             continue
         dest = arg
         break
@@ -760,6 +764,9 @@ def ssh_command(conn, remote_cmd):
     directory = cache_dir()
     return [
         "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+        # A Host entry that auto-attaches (RemoteCommand tmux new -A ...)
+        # would refuse a command-line command.
+        "-o", "RemoteCommand=none", "-o", "RequestTTY=no",
         "-o", "ControlMaster=auto", "-o", "ControlPersist=120",
         "-o", f"ControlPath={directory}/ssh-%C",
         *conn, remote_cmd,
@@ -950,14 +957,19 @@ class Widget:
                 self.proc.kill()
             return
         if self.proc:  # finished: publish (stdin is closed: no communicate())
-            out = self.proc.stdout.read()
-            self.proc.stdout.close()
-            if self.proc.returncode == 0:
+            proc, self.proc = self.proc, None  # reset first: never retried
+            out = proc.stdout.read()
+            proc.stdout.close()
+            if proc.returncode == 0:
                 path = self.path()
-                tmp = path.with_suffix(".part")
-                tmp.write_bytes(out)
-                os.replace(tmp, path)
-            self.proc = None
+                # Per-process temp name: sidebars of other clients or servers
+                # may publish at the same moment.
+                tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
+                try:
+                    tmp.write_bytes(out)
+                    os.replace(tmp, path)
+                except OSError:
+                    tmp.unlink(missing_ok=True)
             return
         every = option("@vtabs-widget-interval")
         every = int(every) if every.isdigit() else WIDGET_EVERY
@@ -1010,13 +1022,13 @@ def sgr_segments(line, cols):
 
 def widget_state(panes, me, remotes, now):
     """What the widget command gets on stdin."""
-    wins = []
+    wins, seen_remote = [], set()
     for wid, wpanes in windows(panes, per_session=True).items():
         info = window_info(wpanes)
         if not info:
             continue
         first = wpanes[0]
-        rep = next((p for p in wpanes if not p["sidebar"] and p["@cc-model"]), None)
+        rep = next((p for p in wpanes if not p["sidebar"] and p.get("@cc-model")), None)
         wins.append({
             "target": wid, "session": first["session_name"], "index": first["window_index"],
             "label": info["label"], "state": info["state"], "since": info["since"],
@@ -1029,7 +1041,10 @@ def widget_state(panes, me, remotes, now):
         if wid in remotes and remotes[wid]["panes"]:
             for rwid, rpanes in windows(remotes[wid]["panes"], per_session=True).items():
                 rinfo = window_info(rpanes)
-                if rinfo:
+                # Two local windows on one host share its panes: list once.
+                once = (remotes[wid]["host"], remotes[wid]["conn"], rwid)
+                if rinfo and once not in seen_remote:
+                    seen_remote.add(once)
                     wins.append({
                         "target": remote_target(remotes[wid]["host"], rpanes[0], wid),
                         "session": rpanes[0]["session_name"], "index": rpanes[0]["window_index"],
