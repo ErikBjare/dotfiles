@@ -114,7 +114,7 @@ def reporter(pane):
         else:
             cleared = False
             tmux(*set_state(pane, state))
-            if state == "done" and os.path.exists(VTABS):
+            if state in ("done", "blocked", "error") and os.path.exists(VTABS):
                 # Finished while watched: vtabs marks it seen at once (dim +).
                 tmux("run-shell", "-b", 'python3 "$HOME/.tmux/vtabs.py" #{q:socket_path} seen')
         tmux("refresh-client", "-S")

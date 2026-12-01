@@ -218,6 +218,19 @@ class AgeAndSeenTests(unittest.TestCase):
         self.assertEqual(vtabs.rollup(["idle", "seen"]), "seen")
         self.assertEqual(vtabs.BADGES["seen"][0], vtabs.BADGES["done"][0])
 
+    def test_jump_latest_skips_the_current_window(self):
+        panes = [
+            pane(window_id="@1", pane_id="%1", state="blocked", since="90"),
+            pane(window_id="@2", pane_id="%2", window_index="2", state="done", since="50"),
+        ]
+        calls = []
+        fake = lambda *a, check=False: calls.append(a) or subprocess.CompletedProcess(a, 0, "", "")  # noqa: E731
+        with unittest.mock.patch.object(vtabs, "tmux", fake):
+            target = vtabs.jump_latest(panes, "$0:@1")
+        self.assertEqual(target, "$0:@2")
+        marked = [c[c.index("-t") + 1] for c in calls if c[0] == "set-option"]
+        self.assertEqual(marked, ["%1", "%2"])  # current marked, then the target
+
     def test_latest_window_picks_newest_attention(self):
         panes = [
             pane(window_id="@1", pane_id="%1", state="done", since="50", seen="50"),

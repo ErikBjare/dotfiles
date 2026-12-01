@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -152,6 +153,26 @@ class SinceTests(unittest.TestCase):
         self.assertEqual(hook("working"), ["working", "5"])
         self.assertNotEqual(hook("done"), ["done", "5"])
         self.assertEqual(hook("clear"), [""])
+
+    def test_waiting_turns_into_done_after_the_timer(self):
+        env = {**os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane,
+               "VTABS_WAITING_MAX": "1"}  # fmt: skip
+
+        def hook(state):
+            subprocess.run(["sh", str(self.HOOK), state], env=env, input="", check=True)
+
+        # Stop with a background task: fake it by reporting waiting directly.
+        hook("waiting")
+        since = self.read().split(" ")[1]
+        deadline = time.time() + 5
+        while self.read().split(" ")[0] != "done" and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(self.read(), f"done {since}")  # age still counts from Stop
+        # A newer turn in between: the old timer leaves it alone.
+        hook("waiting")
+        hook("working")
+        time.sleep(1.5)
+        self.assertEqual(self.read().split(" ")[0], "working")
 
     @unittest.skipUnless(shutil.which("lsof"), "lsof not installed")
     def test_stop_with_background_work_is_waiting(self):

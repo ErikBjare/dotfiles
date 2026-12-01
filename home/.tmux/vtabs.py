@@ -544,7 +544,7 @@ class Sidebar:
         elif action and action[0] == "back":
             self.back()
         elif action and action[0] == "latest":
-            target = latest_window(self.panes)
+            target = jump_latest(self.panes, key(self.me))
             if target and target != key(self.me):
                 self.go(target, stay=False)
         elif action and action[0] == "jump":
@@ -775,15 +775,31 @@ def seen():
     mark_seen(snapshot())
 
 
+def jump_latest(panes, current=None):
+    """Pick the latest unseen window and mark it seen (the jump counts as
+    seeing it, focus reports or not), so the next press moves on to the next
+    newest. If that is the `current` window, it is marked and skipped."""
+    target = latest_window(panes)
+    if target and target == current:
+        wid = target.split(":", 1)[1]
+        mark_seen(panes, {wid})
+        panes = [
+            dict(p, **{"@agent-seen": p["@agent-state-since"]})
+            if p["window_id"] == wid and unseen(p) else p
+            for p in panes
+        ]  # fmt: skip
+        target = latest_window(panes)
+    if target:
+        mark_seen(panes, {target.split(":", 1)[1]})
+    return target
+
+
 def latest():
     """Show the window that most recently finished or started waiting."""
-    panes = snapshot()
-    target = latest_window(panes)
+    current = tmux("display", "-p", "#{session_id}:#{window_id}").stdout.strip()
+    target = jump_latest(snapshot(), current or None)
     if target:
         tmux("switch-client", "-t", target)
-        # Seen by jumping there, even without focus reports: the next press
-        # moves on to the next newest instead of landing here again.
-        mark_seen(panes, {target.split(":", 1)[1]})
     else:
         tmux("display-message", "vtabs: nothing waiting")
 
