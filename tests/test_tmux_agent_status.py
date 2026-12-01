@@ -155,8 +155,8 @@ class SinceTests(unittest.TestCase):
         self.assertEqual(hook("clear"), [""])
 
     def test_waiting_turns_into_done_after_the_timer(self):
-        env = {**os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane,
-               "VTABS_WAITING_MAX": "1"}  # fmt: skip
+        env = {**os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane}
+        self.tmux("set-option", "-g", "@vtabs-waiting-max", "1")  # the shared setting
 
         def hook(state):
             subprocess.run(["sh", str(self.HOOK), state], env=env, input="", check=True)

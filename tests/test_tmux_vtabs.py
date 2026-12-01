@@ -198,7 +198,7 @@ class AgeAndSeenTests(unittest.TestCase):
     def test_long_waiting_counts_as_done(self):
         now = int(time.time())
         fresh = pane(state="waiting", since=str(now - 60))
-        stale = pane(state="waiting", since=str(now - vtabs.WAITING_MAX - 5))
+        stale = pane(state="waiting", since=str(now - vtabs.waiting_max() - 5))
         self.assertEqual((vtabs.state_of(fresh), vtabs.state_of(stale)), ("waiting", "done"))
         self.assertFalse(vtabs.unseen(dict(fresh, sidebar=False)))
         self.assertTrue(vtabs.unseen(dict(stale, sidebar=False)))

@@ -273,7 +273,17 @@ def pane_label(pane):
 # "waiting" (turn over, own background work still running) becomes done after
 # this long: lsof cannot tell a CI watch from a dev server that never exits,
 # and a finished turn must not stay hidden from prefix+g and the bright +.
+# @vtabs-waiting-max overrides it; the Stop hook's timer reads the same option.
 WAITING_MAX = 600
+_waiting_max = None
+
+
+def waiting_max():
+    global _waiting_max
+    if _waiting_max is None:
+        value = option("@vtabs-waiting-max") if SOCKET else ""
+        _waiting_max = int(value) if value.isdigit() else WAITING_MAX
+    return _waiting_max
 
 
 def effective(pane, now=None):
@@ -281,7 +291,7 @@ def effective(pane, now=None):
     state = pane["@agent-state"]
     since = pane.get("@agent-state-since", "")
     if state == "waiting" and since.isdigit():
-        if (time.time() if now is None else now) - int(since) > WAITING_MAX:
+        if (time.time() if now is None else now) - int(since) > waiting_max():
             return "done"
     return state
 
@@ -546,6 +556,7 @@ class Sidebar:
         elif action and action[0] == "latest":
             target = jump_latest(self.panes, key(self.me))
             if target and target != key(self.me):
+                self.back()  # leave this window's focus on its own pane
                 self.go(target, stay=False)
         elif action and action[0] == "jump":
             index = "10" if action[1] == "0" else action[1]

@@ -56,13 +56,15 @@ case "$1" in done | blocked | error)
         tmux run-shell -b 'python3 ~/.tmux/vtabs.py #{q:socket_path} seen' 2>/dev/null ;;
 esac
 # A waiting turn whose background work never ends (a dev server) becomes done
-# after VTABS_WAITING_MAX seconds (default 600, as WAITING_MAX in vtabs.py), so
+# after @vtabs-waiting-max seconds (default 600; vtabs.py reads the same), so
 # the status bar, seen hooks and prefix+g all see the finish. Only if it is
 # still the same waiting turn (same state and since) when the timer fires.
 if [ "$1" = waiting ]; then
     since=$(tmux display -p -t "$TMUX_PANE" '#{@agent-state-since}' 2>/dev/null)
+    max=$(tmux show-options -gqv @vtabs-waiting-max 2>/dev/null)
+    case "$max" in '' | *[!0-9]*) max=600 ;; esac
     (
-        sleep "${VTABS_WAITING_MAX:-600}"
+        sleep "$max"
         tmux if-shell -F -t "$TMUX_PANE" \
             "#{&&:#{==:#{@agent-state},waiting},#{==:#{@agent-state-since},$since}}" \
             "set-option -p -t $TMUX_PANE @agent-state done"
