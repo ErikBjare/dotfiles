@@ -7,6 +7,8 @@ Line 2: session name │ 👁 eye time · turns · steps ($/step) · tool-call s
 Reads the status JSON on stdin. Turn/step/tool counts come from tailing the transcript
 incrementally (offset cached per session), so renders stay cheap on long sessions.
 Debug: the last input is saved to /tmp/claude-statusline-input.json.
+Inside tmux it also publishes a few numbers as tmux options for the vtabs sidebar
+widget (export_tmux).
 
 gptme-tui (`[tui] statusline = "python3 ~/.claude/scripts/statusline.py"` in
 ~/.config/gptme/config.toml) sends the same fields where they map, plus a "gptme" block
@@ -282,6 +284,46 @@ def eye_time(session_id: str, session_name: str, duration_ms: float) -> float | 
     return cached.get("secs") if cached.get("name") == session_name else None
 
 
+def export_tmux(data: dict) -> None:
+    """Publish this session's numbers as tmux options for the vtabs sidebar
+    widget: per pane @cc-model/@cc-ctx/@cc-cost/@cc-cache-exp, server-wide
+    @cc-7d/@cc-7d-reset. Calls tmux only when a value changed."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane or not os.environ.get("TMUX"):
+        return
+    ctx = data.get("context_window") or {}
+    pc = data.get("prompt_cache") or {}
+    seven = ((data.get("rate_limits") or {}).get("seven_day")) or {}
+    vals = {
+        "@cc-model": (data.get("model") or {}).get("display_name") or "",
+        "@cc-ctx": ctx.get("used_percentage"),
+        "@cc-cost": (data.get("cost") or {}).get("total_cost_usd"),
+        "@cc-cache-exp": pc.get("expires_at") if pc.get("warm") else 0,
+    }
+    vals = {k: "" if v is None else (f"{v:.2f}" if isinstance(v, float) else str(v)) for k, v in vals.items()}
+    glob = {"@cc-7d": seven.get("used_percentage"), "@cc-7d-reset": seven.get("resets_at")}
+    glob = {k: str(v) for k, v in glob.items() if v is not None}
+    path = os.path.join(CACHE_DIR, f"tmux-{pane.lstrip('%')}.json")
+    try:
+        with open(path) as f:
+            if json.load(f) == [vals, glob]:
+                return
+    except Exception:
+        pass
+    args = []
+    for k, v in vals.items():
+        args += ["set-option", "-p", "-t", pane, k, v, ";"]
+    for k, v in glob.items():
+        args += ["set-option", "-g", k, v, ";"]
+    try:
+        subprocess.run(["tmux", *args[:-1]], capture_output=True, timeout=2)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump([vals, glob], f)
+    except Exception:
+        pass
+
+
 def main() -> None:
     if len(sys.argv) == 5 and sys.argv[1] == "--eye":
         eye_time_query(sys.argv[2], float(sys.argv[3]), sys.argv[4])
@@ -292,6 +334,8 @@ def main() -> None:
     except Exception:
         data = {}
     gptme = data.get("gptme") if isinstance(data, dict) else None
+    if isinstance(data, dict) and not gptme:
+        export_tmux(data)
     try:
         debug = "/tmp/gptme-statusline-input.json" if gptme else "/tmp/claude-statusline-input.json"
         with open(debug, "w") as f:

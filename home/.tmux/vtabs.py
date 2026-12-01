@@ -29,8 +29,21 @@ the width (@vtabs-width, saved to $XDG_STATE_HOME/tmux/vtabs-width for the next
 server). Only a mouse drag counts (MouseDragEnd1Border runs vtabs.py adopt):
 layout commands such as select-layout also change the sidebar's width.
 
+Remote tmux: a window running `ssh HOST` (attached to tmux there) lists the
+remote session it shows, nested under it, with that host's agent states. The
+visible sidebar polls each such host every REMOTE_EVERY seconds in the
+background over its own ssh ControlMaster (~30 ms a poll); results are shared
+through a cache file, so hidden sidebars are current when shown. Clicking a
+remote row selects that window on the remote and shows the local window.
+
+Bottom widget: the output of @vtabs-widget (a command; default vtabs-widget.py
+next to this file, "none" disables) fills otherwise empty rows. It gets the
+sidebar's state as JSON on stdin and prints lines (SGR colours allowed), like
+Claude Code's statusline. Only the visible sidebar runs it, in the background,
+when the state changed or @vtabs-widget-interval seconds (default 30) passed.
+
 No daemon: the server-wide @vtabs-enabled option is the only state besides
-that width. A sidebar wakes on its window's wait-for channel ("vtabs-@N",
+that width and the caches. A sidebar wakes on its window's wait-for channel ("vtabs-@N",
 signalled by hooks), polls once a second while visible, and sleeps otherwise.
 
     vtabs.py SOCKET toggle            show/hide sidebars in every window
@@ -50,6 +63,7 @@ SOCKET is the tmux socket path, or - to take it from $TMUX.
 
 import fcntl
 import fnmatch
+import json
 import os
 import re
 import select
@@ -80,10 +94,10 @@ ATTENTION = {"blocked", "error", "done"}
 PRIORITY = {state: i for i, state in enumerate(BADGES)}
 FIELDS = (
     "session_id session_name session_attached window_id window_index "
-    "window_active window_bell_flag pane_id pane_active "
+    "window_active window_bell_flag pane_id pane_pid pane_active "
     "pane_width pane_height pane_current_command pane_current_path "
     "pane_title pane_start_command @agent-state @agent-state-since "
-    "@agent-seen @vtabs"
+    "@agent-seen @vtabs @cc-ctx @cc-cost @cc-cache-exp @cc-model"
 ).split()
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
@@ -246,9 +260,9 @@ def wrap(text, width):
 
 
 # A remote tmux's set-titles-string wrapped around the inner title:
-# '[sess:win] TITLE (/path)' or '0:1:claude - "TITLE"'.
+# '[sess:win] TITLE (/path)' or 'sess:1:claude - "TITLE"'.
 REMOTE_TITLE = (
-    re.compile(r'^\d+:\d+:\S+ - "(.*)"\s*$'),
+    re.compile(r'^[^:\s"]+:\d+:\S+ - "(.*)"\s*$'),
     re.compile(r"^\[[^\]]*\]\s+(.*?)(?:\s+\((?:/|~)[^)]*\))?$"),
 )
 
@@ -300,12 +314,20 @@ def effective(pane, now=None):
 
 
 def state_of(pane):
-    """@agent-state, with a done pane already looked at reported as "seen"."""
+    """@agent-state, with a done pane already looked at reported as "seen".
+
+    A Claude Code pane that reports nothing (e.g. on a host without these
+    hooks) counts as working while its title shows the braille spinner."""
     state = effective(pane)
+    if not state and pane.get("remote") and SPINNER.match(pane["pane_title"]):
+        return "working"
     since = pane.get("@agent-state-since", "")
     if state == "done" and since and pane.get("@agent-seen") == since:
         return "seen"
     return state
+
+
+SPINNER = re.compile("[\u2800-\u28ff]")
 
 
 def age(since, now):
@@ -349,13 +371,16 @@ def window_info(panes):
 # ---------------------------------------------------------------- layout
 
 
-def build(panes, me, cols, rows, focused=False, now=None):
+def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=None):
     """Rows of the sidebar in pane `me`: [(segments, target, selected)].
 
-    segments are (text, sgr) pairs; target is a session/window id or None.
-    The selected row is the sidebar's own window. All sessions are expanded;
-    if that overflows, other sessions collapse.
+    segments are (text, sgr) pairs; target is a session/window id, a remote
+    window target (see remote_target) or None. The selected row is the
+    sidebar's own window. All sessions are expanded; if that overflows, other
+    sessions collapse. `remotes` maps a local "$s:@w" to remote_rows() input;
+    `widget` is a list of segment lines shown at the bottom if they fit.
     """
+    remotes = remotes or {}
     now = int(time.time()) if now is None else now
     sessions = {}
     for wid, wpanes in windows(panes, per_session=True).items():
@@ -386,7 +411,12 @@ def build(panes, me, cols, rows, focused=False, now=None):
                 idx_w = max(len(w["index"]) for w in wins)
                 for win in wins:
                     sel = win["id"] == key(me)
+                    if win["id"] in remotes and not win["state"]:
+                        # The ssh window shows the remote session's state.
+                        win.update(remote_state(remotes[win["id"]]))
                     out.extend(window_rows(win, sel, idx_w, cols, now))
+                    if win["id"] in remotes:
+                        out.extend(remote_rows(remotes[win["id"]], sel, idx_w, cols, now))
         return out
 
     budget = rows - 1 if focused else rows
@@ -403,6 +433,13 @@ def build(panes, me, cols, rows, focused=False, now=None):
             out[0] = more
         if start + budget < total and not out[-1][2]:
             out[-1] = more
+    if widget and not focused:
+        # Only into rows that would otherwise be empty: first lines first.
+        room = budget - len(out) - 1  # one blank line above it
+        lines = widget[: max(room, 0)]
+        if lines:
+            out += [([], None, False)] * (budget - len(out) - len(lines))
+            out += [(line, None, False) for line in lines]
     if focused:
         hint = " ↑↓ switch  1-9  g latest  ⏎ back"
         out.append(([(hint[:cols], "38;5;245")], None, False))
@@ -443,6 +480,49 @@ def badge_right(segments, state, cols):
 
 
 AGE_W = 3  # "now", "59m", "23h", "9d"; longer ages just push the label
+
+
+def remote_state(info):
+    """Rolled-up state and newest since of the remote session shown."""
+    panes = [p for p in info["panes"] or [] if p["session_name"] == info["session"]]
+    real = [p for p in panes if not p["sidebar"]]
+    state = rollup(state_of(p) for p in real)
+    since = max((p["@agent-state-since"] for p in real if state_of(p) == state), default="")
+    return {"state": state, "since": since}
+
+
+def remote_target(host, pane):
+    return f"remote|{host}|{pane['session_name']}|{pane['window_id']}"
+
+
+def remote_rows(info, selected, idx_w, cols, now):
+    """Rows nested under a local ssh window: the remote session it shows,
+    then one summary row for the host's other sessions."""
+    host, session, panes = info["host"], info["session"], info["panes"]
+    out = []
+    if panes is None:
+        segs = [(" " * (idx_w + 2) + f"↳ {host}: no answer", "38;5;242")]
+        return [(segs, None, selected)]
+    grouped = windows(panes, per_session=True)
+    others = {}
+    for wid, wpanes in grouped.items():
+        win = window_info(wpanes)
+        if not win:
+            continue
+        first = wpanes[0]
+        if first["session_name"] != session:
+            others.setdefault(first["session_name"], []).append(win["state"])
+            continue
+        win.update(id=remote_target(host, first), index="↳" + first["window_index"], bell=False)
+        for segs, _, _ in window_rows(win, False, idx_w + 2, cols, now):
+            segs[1] = (segs[1][0], "38;5;242")  # dim nested index
+            out.append((segs, win["id"], False))
+    if others:
+        names = " ".join(others)
+        state = rollup(st for states in others.values() for st in states)
+        head = [(" " * (idx_w + 1) + f"↳ +{len(others)} on {host}: {names}", "38;5;242")]
+        out.append((badge_right(head, state, cols), None, False))
+    return out
 
 
 def window_rows(win, selected, idx_w, cols, now=0):
@@ -510,6 +590,8 @@ class Sidebar:
         self.pane = pane
         self.panes = []
         self.me = None
+        self.remotes = {}
+        self.widget = []
 
     def window(self, wid):
         return windows(self.panes, per_session=True).get(wid, [])
@@ -568,11 +650,19 @@ class Sidebar:
                 if first["session_id"] == self.me["session_id"] and first["window_index"] == index:
                     self.go(wid, stay=True)
         elif action and action[0] == "click":
-            rows = build(self.panes, self.me, *self.size(), focused=self.focused())
+            rows = build(
+                self.panes, self.me, *self.size(), self.focused(), None, self.remotes, self.widget
+            )
             if 0 <= action[1] < len(rows) and rows[action[1]][1]:
                 target = rows[action[1]][1]
                 self.back()  # the click focused this sidebar; undo that
-                if ":" in target:  # "$session:@window", else a session
+                if target.startswith("remote|"):
+                    remote_select(target)
+                    local = next((k for k, r in self.remotes.items()
+                                  if target.split("|")[1] == r["host"]), None)  # fmt: skip
+                    if local and local != key(self.me):
+                        self.go(local, stay=False)
+                elif ":" in target:  # "$session:@window", else a session
                     if target != key(self.me):
                         self.go(target, stay=False)
                 else:
@@ -594,6 +684,303 @@ class Sidebar:
             return False  # server gone
         self.me = own_record(self.panes, self.pane)
         return self.me is not None
+
+
+# ---------------------------------------------------------------- remote
+
+
+REMOTE_EVERY = 5  # seconds between polls of one host, while a sidebar is visible
+REMOTE_STALE = 60  # older results count as no answer
+SSH_COMMANDS = {"ssh", "mosh-client", "autossh"}
+# ssh options that take a value (the destination is the first other argument).
+SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
+# The remote session a local ssh pane shows, from the title a remote tmux sets
+# (set-titles-string): '[sess:win] ...' or 'sess:1:win - "..."'.
+REMOTE_SESSION = (
+    re.compile(r"^\[([^\]:]+):[^\]]*\]"),
+    re.compile(r'^([^:\s"]+):\d+:\S+ - "'),
+)
+
+
+def cache_dir():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return Path(base, "tmux-vtabs")
+
+
+def ssh_host(argv):
+    """Destination host of an ssh command line, without user@ (None if none)."""
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == "--":
+            arg = next(args, "")
+        elif arg.startswith("-"):
+            if len(arg) == 2 and arg[1] in SSH_VALUE_OPTS:
+                next(args, None)
+            continue
+        host = arg.rsplit("@", 1)[-1]
+        return host if re.fullmatch(r"[\w.:-]+", host) else None
+    return None
+
+
+def ssh_children(panes):
+    """{pane_pid: host} for local panes running ssh: the host comes from the
+    ssh process (a child of the pane's shell), not the title."""
+    pids = {p["pane_pid"] for p in panes if p["pane_current_command"] in SSH_COMMANDS}
+    if not pids:
+        return {}
+    out = subprocess.run(
+        ["ps", "-ax", "-o", "ppid=,pid=,command="], capture_output=True, text=True
+    ).stdout
+    found = {}
+    for line in out.splitlines():
+        ppid, _, rest = line.strip().partition(" ")
+        _, _, command = rest.strip().partition(" ")
+        argv = command.split()
+        if argv and os.path.basename(argv[0]) == "ssh" and ppid in pids:
+            if host := ssh_host(argv):
+                found[ppid] = host
+    # The pane may run ssh directly (pane_pid is ssh itself).
+    for p in panes:
+        if p["pane_pid"] in pids and p["pane_pid"] not in found:
+            argv = subprocess.run(
+                ["ps", "-o", "command=", "-p", p["pane_pid"]], capture_output=True, text=True
+            ).stdout.split()
+            if argv and os.path.basename(argv[0]) == "ssh" and (host := ssh_host(argv)):
+                found[p["pane_pid"]] = host
+    return found
+
+
+def remote_session(title):
+    for pattern in REMOTE_SESSION:
+        if m := pattern.match(title.strip()):
+            return m.group(1)
+    return None
+
+
+def load_remote(host, now):
+    """The host's cached panes (marked remote), or None if missing or stale."""
+    path = cache_dir() / f"remote-{host}.tsv"
+    try:
+        if now - path.stat().st_mtime > REMOTE_STALE:
+            return None
+        text = path.read_text()
+    except OSError:
+        return None
+    panes = []
+    for line in text.splitlines():
+        values = line.split(SEP)
+        if len(values) == len(FIELDS):
+            pane = dict(zip(FIELDS, values))
+            pane["sidebar"] = is_sidebar(pane)
+            pane["remote"] = host
+            panes.append(pane)
+    return panes
+
+
+class Remotes:
+    """Background polls of the hosts that local ssh panes are attached to."""
+
+    def __init__(self):
+        self.hosts = {}  # pane_pid -> host, refreshed when ssh panes change
+        self.pids = frozenset()
+        self.running = {}  # host -> (Popen, tmp path)
+        self.last = {}  # host -> monotonic time of the last poll start
+
+    def discover(self, panes):
+        pids = frozenset(p["pane_pid"] for p in panes if p["pane_current_command"] in SSH_COMMANDS)
+        if pids != self.pids:
+            self.pids, self.hosts = pids, ssh_children(panes)
+
+    def poll(self):
+        """Start polls that are due, collect finished ones. Never blocks."""
+        now = time.monotonic()
+        for host, (proc, tmp) in list(self.running.items()):
+            if proc.poll() is None:
+                if now - self.last[host] > 20:
+                    proc.kill()
+                continue
+            del self.running[host]
+            if proc.returncode == 0:
+                os.replace(tmp, tmp.with_suffix(".tsv"))
+            else:
+                tmp.unlink(missing_ok=True)
+        for host in set(self.hosts.values()):
+            if host in self.running or now - self.last.get(host, -1e9) < REMOTE_EVERY:
+                continue
+            self.last[host] = now
+            directory = cache_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            tmp = directory / f"remote-{host}.part"
+            fmt = SEP.join("#{%s}" % f for f in FIELDS)
+            with open(tmp, "w") as out:
+                proc = subprocess.Popen(
+                    [
+                        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                        "-o", "ControlMaster=auto", "-o", "ControlPersist=120",
+                        "-o", f"ControlPath={directory}/ssh-%C",
+                        host, "tmux list-panes -a -F " + shlex.quote(fmt),
+                    ],
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )  # fmt: skip
+            self.running[host] = (proc, tmp)
+
+    def view(self, panes, now):
+        """{local "$s:@w": {host, session, panes}} for build()."""
+        out = {}
+        for p in panes:
+            host = self.hosts.get(p["pane_pid"])
+            if host and not p["sidebar"]:
+                remote = load_remote(host, now)
+                session = remote_session(p["pane_title"])
+                if session is None and remote:  # the one attached session
+                    attached = {r["session_name"] for r in remote if r["session_attached"] != "0"}
+                    session = attached.pop() if len(attached) == 1 else None
+                out[key(p)] = {"host": host, "session": session, "panes": remote}
+        return out
+
+
+def remote_select(target):
+    """Select a remote window (from a remote_target) on its host."""
+    _, host, session, wid = target.split("|", 3)
+    directory = cache_dir()
+    subprocess.Popen(
+        [
+            "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+            "-o", "ControlMaster=auto", "-o", "ControlPersist=120",
+            "-o", f"ControlPath={directory}/ssh-%C",
+            host, f"tmux select-window -t {shlex.quote(session + ':' + wid)}",
+        ],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )  # fmt: skip
+
+
+# ---------------------------------------------------------------- widget
+
+
+WIDGET_EVERY = 30
+
+
+class Widget:
+    """Runs @vtabs-widget in the background; its lines are shared by all
+    sidebars through a cache file, so only the visible one runs it."""
+
+    def __init__(self):
+        self.proc = None
+        self.sig = None
+        self.started = 0.0
+
+    def command(self):
+        cmd = option("@vtabs-widget")
+        if cmd == "none":
+            return None
+        if not cmd:
+            bundled = Path(__file__).with_name("vtabs-widget.py")
+            return f"python3 {shlex.quote(str(bundled))}" if bundled.exists() else None
+        return cmd
+
+    def path(self):
+        return cache_dir() / f"widget-{os.getuid()}.txt"
+
+    def maybe_run(self, state, sig):
+        now = time.monotonic()
+        if self.proc and self.proc.poll() is None:
+            if now - self.started > 20:
+                self.proc.kill()
+            return
+        if self.proc:  # finished: publish (stdin is closed: no communicate())
+            out = self.proc.stdout.read()
+            self.proc.stdout.close()
+            if self.proc.returncode == 0:
+                path = self.path()
+                tmp = path.with_suffix(".part")
+                tmp.write_bytes(out)
+                os.replace(tmp, path)
+            self.proc = None
+            return
+        every = option("@vtabs-widget-interval")
+        every = int(every) if every.isdigit() else WIDGET_EVERY
+        if sig == self.sig and now - self.started < every:
+            return
+        cmd = self.command()
+        if not cmd:
+            return
+        cache_dir().mkdir(parents=True, exist_ok=True)
+        self.sig, self.started = sig, now
+        self.proc = subprocess.Popen(
+            cmd, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )  # fmt: skip
+        try:
+            self.proc.stdin.write(json.dumps(state).encode())
+            self.proc.stdin.close()
+        except OSError:
+            pass
+
+    def lines(self, cols):
+        if self.command() is None:
+            return []
+        try:
+            text = self.path().read_text(errors="replace")
+        except OSError:
+            return []
+        return [sgr_segments(" " + line, cols) for line in text.splitlines()[:6]]
+
+
+SGR = re.compile(r"\x1b\[([0-9;]*)m")
+
+
+def sgr_segments(line, cols):
+    """A line with SGR colour codes as (text, sgr) segments, clipped to cols."""
+    segs, sgr, pos, used = [], "", 0, 0
+    for m in list(SGR.finditer(line)) + [None]:
+        text = line[pos : m.start() if m else len(line)]
+        text = re.sub(r"[\x00-\x1f\x7f]", "", text)  # no other controls
+        if text and used < cols:
+            text = clip(text, cols - used)
+            segs.append((text, sgr))
+            used += cells(text)
+        if m:
+            codes = m.group(1)
+            sgr = "" if codes in ("", "0") else codes.removeprefix("0;")
+            pos = m.end()
+    return segs
+
+
+def widget_state(panes, me, remotes, now):
+    """What the widget command gets on stdin."""
+    wins = []
+    for wid, wpanes in windows(panes, per_session=True).items():
+        info = window_info(wpanes)
+        if not info:
+            continue
+        first = wpanes[0]
+        rep = next((p for p in wpanes if not p["sidebar"] and p["@cc-model"]), None)
+        wins.append({
+            "target": wid, "session": first["session_name"], "index": first["window_index"],
+            "label": info["label"], "state": info["state"], "since": info["since"],
+            "current": wid == key(me), "host": None,
+            "claude": rep and {
+                "model": rep["@cc-model"], "context_pct": rep["@cc-ctx"],
+                "cost_usd": rep["@cc-cost"], "cache_expires_at": rep["@cc-cache-exp"],
+            },
+        })  # fmt: skip
+        if wid in remotes and remotes[wid]["panes"]:
+            for rwid, rpanes in windows(remotes[wid]["panes"], per_session=True).items():
+                rinfo = window_info(rpanes)
+                if rinfo:
+                    wins.append({
+                        "target": remote_target(remotes[wid]["host"], rpanes[0]),
+                        "session": rpanes[0]["session_name"], "index": rpanes[0]["window_index"],
+                        "label": rinfo["label"], "state": rinfo["state"], "since": rinfo["since"],
+                        "current": False, "host": remotes[wid]["host"], "claude": None,
+                    })  # fmt: skip
+    return {
+        "now": now, "width": int(me["pane_width"]),
+        "limits": {"seven_day_pct": option("@cc-7d"), "seven_day_resets_at": option("@cc-7d-reset")},
+        "windows": wins,
+    }  # fmt: skip
 
 
 def render():
@@ -625,11 +1012,25 @@ def render():
     signal.set_wakeup_fd(wake_w)
 
     bar = Sidebar(pane)
+    remotes, widget = Remotes(), Widget()
     waiter, channel, last = None, None, None
     try:
         while bar.update():
+            now = int(time.time())
             if bar.visible():
                 mark_seen(bar.panes)  # e.g. a turn finishing while watched
+            try:  # extras: a failure here must never take the sidebar down
+                remotes.discover(bar.panes)
+                if bar.visible():
+                    remotes.poll()
+                bar.remotes = remotes.view(bar.panes, now)
+                if bar.visible():
+                    state = widget_state(bar.panes, bar.me, bar.remotes, now)
+                    sig = json.dumps([state["windows"], state["width"]], sort_keys=True)
+                    widget.maybe_run(state, sig)
+                bar.widget = widget.lines(bar.size()[0] - 1)
+            except Exception:
+                bar.remotes, bar.widget = {}, []
             chan = f"vtabs-{bar.me['window_id']}"
             if waiter is None or waiter.poll() is not None or chan != channel:
                 if waiter and waiter.poll() is None:
@@ -642,7 +1043,10 @@ def render():
                     stderr=subprocess.DEVNULL,
                 )
             focused = bar.focused()
-            frame = paint(build(bar.panes, bar.me, *bar.size(), focused), bar.size()[0], focused)
+            rows = build(
+                bar.panes, bar.me, *bar.size(), focused, now, bar.remotes, bar.widget
+            )
+            frame = paint(rows, bar.size()[0], focused)
             if frame != last:
                 out.write(frame)
                 out.flush()

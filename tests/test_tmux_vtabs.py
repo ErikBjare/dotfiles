@@ -6,6 +6,7 @@ client through a pty. No live tmux is touched.
 """
 
 import fcntl
+import json
 import os
 import pty
 import select
@@ -312,6 +313,120 @@ class SeenTests(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["list-clients", "set-option"])
 
 
+WIDGET = ROOT / "home/.tmux/vtabs-widget.py"
+
+
+def remote_pane(**kw):
+    p = pane(**kw)
+    p["remote"] = "box"
+    return p
+
+
+class RemoteTests(unittest.TestCase):
+    def test_ssh_host(self):
+        for argv, host in [
+            ("ssh erb-main3", "erb-main3"),
+            ("ssh -t bob tmux attach", "bob"),
+            ("ssh -p 2222 -i key user@box.example -- tmux", "box.example"),
+            ("ssh -o ControlMaster=no -J jump host", "host"),
+            ("ssh -v", None),
+        ]:
+            self.assertEqual(vtabs.ssh_host(argv.split()), host, argv)
+
+    def test_remote_session_from_title(self):
+        for title, session in [
+            ("[bob-operator:erbot] ✳ Bob operator loop (/home/u)", "bob-operator"),
+            ('bob-cost:0:claude - "✳ Bob cost page"', "bob-cost"),
+            ('0:1:claude - "✳ Readings"', "0"),
+            ("✳ local title", None),
+        ]:
+            self.assertEqual(vtabs.remote_session(title), session, title)
+
+    def test_remote_rows_nest_attached_session_and_summarise_others(self):
+        local = pane(pane_current_command="ssh", pane_title="[work:1] x")
+        rpanes = [
+            remote_pane(session_name="work", window_id="@5", window_index="1",
+                        pane_title="✳ Remote task", state="done", since="900"),
+            remote_pane(session_name="work", window_id="@6", window_index="2", pane_id="%9",
+                        pane_title="⠂ Busy one", pane_current_command="claude"),
+            remote_pane(session_name="other", window_id="@7", window_index="1", pane_id="%8",
+                        state="blocked", since="950"),
+        ]  # fmt: skip
+        remotes = {key(local): {"host": "box", "session": "work", "panes": rpanes}}
+        rows = vtabs.build([local], local, 40, 20, now=1000, remotes=remotes)
+        lines = text(rows)
+        self.assertIn("↳1 Remote task", lines[2])
+        self.assertTrue(lines[2].endswith("1m +"))
+        self.assertIn("↳2 Busy one", lines[3])  # inferred working from the spinner
+        self.assertTrue(lines[3].endswith("~"))
+        self.assertIn("+1 on box: other", lines[4])
+        self.assertTrue(lines[4].endswith("!"))
+        # The local ssh window shows the attached remote session's state.
+        self.assertTrue(lines[1].endswith("~"))
+        self.assertEqual(rows[2][1], "remote|box|work|@5")
+        # No answer from the host.
+        remotes[key(local)]["panes"] = None
+        self.assertIn("box: no answer", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
+
+    def test_spinner_inference_is_remote_only(self):
+        self.assertEqual(vtabs.state_of(pane(pane_title="⠂ x")), "")
+        self.assertEqual(vtabs.state_of(remote_pane(pane_title="⠂ x")), "working")
+        self.assertEqual(vtabs.state_of(remote_pane(pane_title="✳ x")), "")
+
+
+def key(p):
+    return vtabs.key(p)
+
+
+class WidgetTests(unittest.TestCase):
+    def test_sgr_segments(self):
+        segs = vtabs.sgr_segments("a\x1b[1;38;5;80mbc\x1b[0md\x07e", 4)
+        self.assertEqual(segs, [("a", ""), ("bc", "1;38;5;80"), ("d", "")])
+
+    def test_widget_fills_empty_rows_only(self):
+        panes = [pane(pane_title="✳ One")]
+        widget = [[("w1", "")], [("w2", "")]]
+        rows = text(vtabs.build(panes, panes[0], 32, 8, widget=widget))
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(rows[-2:], ["w1", "w2"])
+        self.assertEqual(rows[2:6], [""] * 4)
+        # Not enough room: first lines first, never pushing windows out.
+        rows = text(vtabs.build(panes, panes[0], 32, 4, widget=widget))
+        self.assertEqual(rows[1:], ["▌1 One", "", "w1"])
+        self.assertNotIn("w1", text(vtabs.build(panes, panes[0], 32, 3, widget=widget)))
+
+    def test_default_widget_script(self):
+        now = 10_000
+        state = {
+            "now": now, "width": 40, "limits": {"seven_day_pct": "80"},
+            "windows": [
+                {"target": "$0:@1", "session": "main", "index": "1", "label": "Older finish",
+                 "state": "seen", "since": str(now - 600), "current": False, "host": None,
+                 "claude": {"model": "Opus", "context_pct": "27", "cost_usd": "1.50",
+                            "cache_expires_at": "0"}},
+                {"target": "$0:@2", "session": "main", "index": "2", "label": "Here",
+                 "state": "working", "since": str(now - 5), "current": True, "host": None,
+                 "claude": {"model": "Opus 5.5", "context_pct": "27", "cost_usd": "7.46",
+                            "cache_expires_at": str(now + 3300)}},
+                {"target": "remote|b|s|@3", "session": "s", "index": "1", "label": "Remote one",
+                 "state": "blocked", "since": str(now - 120), "current": False, "host": "b",
+                 "claude": None},
+            ],
+        }  # fmt: skip
+        env = {**os.environ, "AW_URL": "http://127.0.0.1:9", "XDG_CACHE_HOME": tempfile.mkdtemp()}
+        self.addCleanup(shutil.rmtree, env["XDG_CACHE_HOME"], True)
+        out = subprocess.run(
+            [sys.executable, str(WIDGET)], input=json.dumps(state), env=env,
+            capture_output=True, text=True, check=True,
+        ).stdout  # fmt: skip
+        plain = [vtabs.SGR.sub("", line) for line in out.splitlines()]
+        self.assertEqual(plain, [
+            "recent 2m ! Remote one · 10m + Older finish",
+            "Opus 5.5 · ctx 27% · $7.46 · cache 55m",
+            "open $8.96 · 7d 80% · ~1",
+        ])  # AW unreachable: no AW line  # fmt: skip
+
+
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class ServerTests(unittest.TestCase):
     def setUp(self):
@@ -330,10 +445,13 @@ class ServerTests(unittest.TestCase):
         )
         self.tmux(
             "-f", os.path.join(self.tmp, "main.conf"),
-            "new-session", "-d", "-s", "main", "-x", "120", "-y", "30", "sleep 600",
+            "new-session", "-d", "-s", "main", "-x", "120", "-y", "30",
+            "-c", self.tmp, "sleep 600",
         )  # fmt: skip
         self.addCleanup(self.tmux, "kill-server")
-        self.tmux("new-window", "-t", "main", "sleep 600")
+        # Labels come from the cwd: a short one keeps every row one line, so
+        # the click test's row arithmetic does not depend on the checkout path.
+        self.tmux("new-window", "-t", "main", "-c", self.tmp, "sleep 600")
         self.tmux("select-window", "-t", "main:1")
 
     def tmux(self, *args):
