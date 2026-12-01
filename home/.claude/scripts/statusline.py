@@ -294,15 +294,18 @@ def export_tmux(data: dict) -> None:
     ctx = data.get("context_window") or {}
     pc = data.get("prompt_cache") or {}
     seven = ((data.get("rate_limits") or {}).get("seven_day")) or {}
+    def whole(v: object) -> str:  # percentages and epochs may arrive as floats
+        return str(round(v)) if isinstance(v, (int, float)) else ""
+
+    usd = (data.get("cost") or {}).get("total_cost_usd")
     vals = {
         "@cc-model": (data.get("model") or {}).get("display_name") or "",
-        "@cc-ctx": ctx.get("used_percentage"),
-        "@cc-cost": (data.get("cost") or {}).get("total_cost_usd"),
-        "@cc-cache-exp": pc.get("expires_at") if pc.get("warm") else 0,
+        "@cc-ctx": whole(ctx.get("used_percentage")),
+        "@cc-cost": f"{usd:.2f}" if isinstance(usd, (int, float)) else "",
+        "@cc-cache-exp": whole(pc.get("expires_at")) if pc.get("warm") else "0",
     }
-    vals = {k: "" if v is None else (f"{v:.2f}" if isinstance(v, float) else str(v)) for k, v in vals.items()}
-    glob = {"@cc-7d": seven.get("used_percentage"), "@cc-7d-reset": seven.get("resets_at")}
-    glob = {k: str(v) for k, v in glob.items() if v is not None}
+    glob = {"@cc-7d": whole(seven.get("used_percentage")), "@cc-7d-reset": whole(seven.get("resets_at"))}
+    glob = {k: v for k, v in glob.items() if v}
     path = os.path.join(CACHE_DIR, f"tmux-{pane.lstrip('%')}.json")
     try:
         with open(path) as f:

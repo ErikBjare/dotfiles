@@ -47,6 +47,14 @@ def c(code, text, bold=False):
     return f"\x1b[{'1;' if bold else ''}38;5;{code}m{text}\x1b[0m"
 
 
+def number(value):
+    """A number from an option string ("65", "65.4"); None if empty or not one."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def ago(since, now):
     if not str(since).isdigit():
         return ""
@@ -59,7 +67,7 @@ def ago(since, now):
 
 
 def hm(secs):
-    secs = int(secs or 0)
+    secs = int(float(secs or 0))
     return f"{secs // 3600}h{secs % 3600 // 60:02d}" if secs >= 3600 else f"{secs // 60}m"
 
 
@@ -91,26 +99,25 @@ def claude(state, now):
     parts = [c(LABEL, cc["model"])]
     if cc.get("context_pct"):
         parts.append(c(DIM, f"ctx {cc['context_pct']}%"))
-    if cc.get("cost_usd"):
-        parts.append(c(DIM, f"${float(cc['cost_usd']):.2f}"))
-    exp = cc.get("cache_expires_at")
-    if str(exp).isdigit() and int(exp) > now:
-        parts.append(c(80, f"cache {hm(int(exp) - now)}"))
-    elif exp is not None and exp != "":
+    if number(cc.get("cost_usd")):
+        parts.append(c(DIM, f"${number(cc['cost_usd']):.2f}"))
+    exp = number(cc.get("cache_expires_at"))
+    if exp is not None and exp > now:
+        parts.append(c(80, f"cache {hm(exp - now)}"))
+    elif exp is not None:
         parts.append(c(111, "cache cold"))
     return c(DIM, " · ").join(parts)
 
 
 def agents(state):
     """Totals over open sessions: spend, the 7-day limit, what is running."""
-    cost = sum(float(w["claude"]["cost_usd"]) for w in state["windows"]
-               if w.get("claude") and w["claude"].get("cost_usd"))  # fmt: skip
+    cost = sum(number(w["claude"]["cost_usd"]) or 0 for w in state["windows"] if w.get("claude"))
     parts = []
     if cost:
         parts.append(c(DIM, f"open ${cost:.2f}"))
-    pct = state.get("limits", {}).get("seven_day_pct")
-    if pct:
-        parts.append(c(203 if int(pct) >= 90 else 214 if int(pct) >= 75 else DIM, f"7d {pct}%"))
+    pct = number(state.get("limits", {}).get("seven_day_pct"))
+    if pct is not None:
+        parts.append(c(203 if pct >= 90 else 214 if pct >= 75 else DIM, f"7d {pct:.0f}%"))
     for name in ("working", "waiting"):
         n = sum(1 for w in state["windows"] if w["state"] == name)
         if n:

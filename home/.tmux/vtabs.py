@@ -416,7 +416,7 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                         win.update(remote_state(remotes[win["id"]]))
                     out.extend(window_rows(win, sel, idx_w, cols, now))
                     if win["id"] in remotes:
-                        out.extend(remote_rows(remotes[win["id"]], sel, idx_w, cols, now))
+                        out.extend(remote_rows(remotes[win["id"]], sel, idx_w, cols, now, win["id"]))
         return out
 
     budget = rows - 1 if focused else rows
@@ -491,11 +491,13 @@ def remote_state(info):
     return {"state": state, "since": since}
 
 
-def remote_target(host, pane):
-    return f"remote|{host}|{pane['session_name']}|{pane['window_id']}"
+def remote_target(host, pane, local=""):
+    """Click target of a nested row: the remote window, and the local
+    "$s:@w" it sits under (two local windows may show one host)."""
+    return f"remote|{host}|{pane['session_name']}|{pane['window_id']}|{local}"
 
 
-def remote_rows(info, selected, idx_w, cols, now):
+def remote_rows(info, selected, idx_w, cols, now, local=""):
     """Rows nested under a local ssh window: the remote session it shows,
     then one summary row for the host's other sessions."""
     host, session, panes = info["host"], info["session"], info["panes"]
@@ -514,7 +516,7 @@ def remote_rows(info, selected, idx_w, cols, now):
         if first["session_name"] != session:
             others.setdefault(first["session_name"], []).append(win["state"])
             continue
-        win.update(id=remote_target(host, first), index="↳" + first["window_index"], bell=False)
+        win.update(id=remote_target(host, first, local), index="↳" + first["window_index"], bell=False)
         for segs, _, _ in window_rows(win, False, idx_w + 2, cols, now):
             segs[1] = (segs[1][0], "38;5;242")  # dim nested index
             out.append((segs, win["id"], False))
@@ -659,8 +661,7 @@ class Sidebar:
                 self.back()  # the click focused this sidebar; undo that
                 if target.startswith("remote|"):
                     remote_select(target)
-                    local = next((k for k, r in self.remotes.items()
-                                  if target.split("|")[1] == r["host"]), None)  # fmt: skip
+                    local = target.split("|", 4)[4]
                     if local and local != key(self.me):
                         self.go(local, stay=False)
                 elif ":" in target:  # "$session:@window", else a session
@@ -692,6 +693,7 @@ class Sidebar:
 
 REMOTE_EVERY = 5  # seconds between polls of one host, while a sidebar is visible
 REMOTE_STALE = 60  # older results count as no answer
+REDISCOVER = 60  # seconds between re-reading which host each ssh pane is on
 SSH_COMMANDS = {"ssh", "mosh-client", "autossh"}
 # ssh options that take a value (the destination is the first other argument).
 SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
@@ -783,15 +785,23 @@ class Remotes:
 
     def __init__(self):
         self.hosts = {}  # pane_pid -> host, refreshed when ssh panes change
-        self.pids = frozenset()
+        self.sig = None
+        self.found_at = 0.0
         self.running = {}  # host -> (Popen, tmp path)
         self.failed = set()  # hosts whose last poll failed
         self.last = {}  # host -> monotonic time of the last poll start
 
     def discover(self, panes):
-        pids = frozenset(p["pane_pid"] for p in panes if p["pane_current_command"] in SSH_COMMANDS)
-        if pids != self.pids:
-            self.pids, self.hosts = pids, ssh_children(panes)
+        """Re-resolve hosts when the ssh panes or their titles change (a pane
+        can exit `ssh a` and run `ssh b` under the same shell pid), and at
+        least every REDISCOVER seconds for changes no render saw."""
+        sig = frozenset(
+            (p["pane_pid"], p["pane_title"]) for p in panes
+            if p["pane_current_command"] in SSH_COMMANDS
+        )  # fmt: skip
+        now = time.monotonic()
+        if sig != self.sig or now - self.found_at > REDISCOVER:
+            self.sig, self.found_at, self.hosts = sig, now, ssh_children(panes)
 
     def poll(self):
         """Start polls that are due, collect finished ones. Never blocks."""
@@ -849,7 +859,7 @@ class Remotes:
 
 def remote_select(target):
     """Select a remote window (from a remote_target) on its host."""
-    _, host, session, wid = target.split("|", 3)
+    _, host, session, wid, _ = target.split("|", 4)
     directory = cache_dir()
     subprocess.Popen(
         [
@@ -978,7 +988,7 @@ def widget_state(panes, me, remotes, now):
                 rinfo = window_info(rpanes)
                 if rinfo:
                     wins.append({
-                        "target": remote_target(remotes[wid]["host"], rpanes[0]),
+                        "target": remote_target(remotes[wid]["host"], rpanes[0], wid),
                         "session": rpanes[0]["session_name"], "index": rpanes[0]["window_index"],
                         "label": rinfo["label"], "state": rinfo["state"], "since": rinfo["since"],
                         "current": False, "host": remotes[wid]["host"], "claude": None,

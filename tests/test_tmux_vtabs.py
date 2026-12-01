@@ -363,12 +363,37 @@ class RemoteTests(unittest.TestCase):
         self.assertTrue(lines[4].endswith("!"))
         # The local ssh window shows the attached remote session's state.
         self.assertTrue(lines[1].endswith("~"))
-        self.assertEqual(rows[2][1], "remote|box|work|@5")
+        self.assertEqual(rows[2][1], f"remote|box|work|@5|{key(local)}")
         # No answer from the host.
         remotes[key(local)]["panes"] = None
         self.assertIn("box: …", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
         remotes[key(local)]["failed"] = True
         self.assertIn("box: no answer", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
+
+    def test_rediscovers_hosts_when_an_ssh_pane_changes_title(self):
+        calls = []
+        fake = lambda panes: calls.append(1) or {"10": f"host{len(calls)}"}  # noqa: E731
+        with unittest.mock.patch.object(vtabs, "ssh_children", fake):
+            r = vtabs.Remotes()
+            a = [pane(pane_pid="10", pane_current_command="ssh", pane_title="[s:1] on a")]
+            r.discover(a)
+            r.discover(a)  # unchanged: no ps
+            self.assertEqual((len(calls), r.hosts["10"]), (1, "host1"))
+            # Same shell pid, `exit` then `ssh b`: the title changes.
+            r.discover([dict(a[0], pane_title="[t:1] on b")])
+            self.assertEqual((len(calls), r.hosts["10"]), (2, "host2"))
+            r.found_at -= vtabs.REDISCOVER + 1  # and re-checked periodically
+            r.discover([dict(a[0], pane_title="[t:1] on b")])
+            self.assertEqual(len(calls), 3)
+
+    def test_rows_point_back_at_their_own_local_window(self):
+        rp = [remote_pane(session_name="w2", window_id="@5", pane_title="✳ T")]
+        one = pane(window_id="@1", pane_id="%1", pane_title="[w1:1] x")
+        two = pane(window_id="@2", pane_id="%2", window_index="2", pane_active="0", pane_title="[w2:1] y")
+        remotes = {key(one): {"host": "box", "session": "w1", "panes": rp},
+                   key(two): {"host": "box", "session": "w2", "panes": rp}}  # fmt: skip
+        targets = [t for _, t, _ in vtabs.build([one, two], one, 40, 20, remotes=remotes) if t]
+        self.assertIn(f"remote|box|w2|@5|{key(two)}", targets)
 
     def test_spinner_inference_is_remote_only(self):
         self.assertEqual(vtabs.state_of(pane(pane_title="⠂ x")), "")
@@ -400,7 +425,7 @@ class WidgetTests(unittest.TestCase):
     def test_default_widget_script(self):
         now = 10_000
         state = {
-            "now": now, "width": 40, "limits": {"seven_day_pct": "80"},
+            "now": now, "width": 40, "limits": {"seven_day_pct": "80.4"},
             "windows": [
                 {"target": "$0:@1", "session": "main", "index": "1", "label": "Older finish",
                  "state": "seen", "since": str(now - 600), "current": False, "host": None,
@@ -409,7 +434,7 @@ class WidgetTests(unittest.TestCase):
                 {"target": "$0:@2", "session": "main", "index": "2", "label": "Here",
                  "state": "working", "since": str(now - 5), "current": True, "host": None,
                  "claude": {"model": "Opus 5.5", "context_pct": "27", "cost_usd": "7.46",
-                            "cache_expires_at": str(now + 3300)}},
+                            "cache_expires_at": f"{now + 3300}.25"}},
                 {"target": "remote|b|s|@3", "session": "s", "index": "1", "label": "Remote one",
                  "state": "blocked", "since": str(now - 120), "current": False, "host": "b",
                  "claude": None},
@@ -437,7 +462,12 @@ class ServerTests(unittest.TestCase):
         self.sock = os.path.join(self.tmp, "s")
         # The remembered width file goes here, not into the real state dir;
         # set before the server starts so sidebars inherit it.
-        env = unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp})
+        # Also the widget/remote caches and ActivityWatch: test sidebars must
+        # not overwrite the live sidebars' widget or query the real AW.
+        env = unittest.mock.patch.dict(os.environ, {
+            "XDG_STATE_HOME": self.tmp, "XDG_CACHE_HOME": self.tmp,
+            "AW_URL": "http://127.0.0.1:9",
+        })  # fmt: skip
         env.start()
         self.addCleanup(env.stop)
         conf = Path(self.tmp, "vtabs.conf")
