@@ -179,7 +179,6 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(len(vtabs.build(panes, panes[0], 32, 2)), 2)
 
 
-@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class AgeAndSeenTests(unittest.TestCase):
     def test_age_format(self):
         now = 100_000
@@ -265,6 +264,7 @@ class ResizeTests(unittest.TestCase):
         self.assertIsNone(self.see(40, 2))
 
 
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class ServerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
