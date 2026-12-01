@@ -415,7 +415,8 @@ class RemoteTests(unittest.TestCase):
         one = pane(window_id="@1", pane_id="%1")
         two = pane(window_id="@2", pane_id="%2", window_index="2", pane_active="0")
         info = {"host": "box", "conn": ("--", "box"), "session": "w", "panes": rp}
-        state = vtabs.widget_state([one, two], one, {key(one): info, key(two): info}, 0)
+        with unittest.mock.patch.object(vtabs, "option", lambda name: ""):  # no tmux in CI
+            state = vtabs.widget_state([one, two], one, {key(one): info, key(two): info}, 0)
         self.assertEqual(sum(1 for w in state["windows"] if w["host"]), 1)
 
     def test_rows_point_back_at_their_own_local_window(self):
