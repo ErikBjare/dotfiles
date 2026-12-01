@@ -218,6 +218,12 @@ class AgeAndSeenTests(unittest.TestCase):
         panes[2]["@agent-state-since"] = "60"
         self.assertEqual(vtabs.latest_window(panes), "$0:@3")
         self.assertIsNone(vtabs.latest_window(panes[:1] + panes[3:]))
+        # A visited blocked pane is skipped (it stays bright: state unchanged),
+        # so the walk reaches the older unseen finish.
+        panes[2]["@agent-state-since"] = "30"
+        panes[1]["@agent-seen"] = "40"
+        self.assertEqual(vtabs.state_of(panes[1]), "blocked")
+        self.assertEqual(vtabs.latest_window(panes), "$0:@3")
 
     def test_remote_titles_unwrapped(self):
         for title, want in [

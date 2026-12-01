@@ -710,12 +710,12 @@ def fit():
 
 
 def latest_window(panes):
-    """The "$s:@w" target whose blocked/error/unseen-done state is newest."""
+    """The "$s:@w" target whose unseen blocked/error/done state is newest."""
     best, best_since = None, -1
     for wid, wpanes in windows(panes, per_session=True).items():
         for p in wpanes:
             since = p.get("@agent-state-since", "")
-            if not p["sidebar"] and state_of(p) in ATTENTION and since.isdigit():
+            if unseen(p) and since.isdigit():
                 # A window linked into several sessions: prefer an attached one.
                 rank = (int(since), p["session_attached"] != "0")
                 if best is None or rank > best_since:
@@ -724,17 +724,20 @@ def latest_window(panes):
 
 
 def unseen(pane):
+    """An attention state (done/blocked/error) not yet shown. Only done dims
+    when seen (state_of); a seen blocked/error stays bright but is skipped
+    by `latest`, so repeated prefix+g walks on to older ones."""
     since = pane["@agent-state-since"]
     return (
-        not pane["sidebar"] and pane["@agent-state"] == "done"
+        not pane["sidebar"] and pane["@agent-state"] in ATTENTION
         and since and pane["@agent-seen"] != since
     )  # fmt: skip
 
 
 def mark_seen(panes, windows_shown=None):
-    """Mark finished turns seen in windows shown on a focused client (or in
-    `windows_shown`), which dims their "+". Asks tmux for clients only when
-    something is unseen."""
+    """Mark attention states seen in windows shown on a focused client (or in
+    `windows_shown`): a "+" dims, and `latest` skips them. Asks tmux for
+    clients only when something is unseen."""
     todo = [p for p in panes if unseen(p)]
     if not todo:
         return
