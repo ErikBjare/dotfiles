@@ -104,7 +104,7 @@ FIELDS = (
     "pane_width pane_height pane_current_command pane_current_path "
     "pane_title pane_start_command @agent-state @agent-state-since "
     "@agent-seen @vtabs @cc-ctx @cc-cost @cc-cache-exp @cc-model "
-    "history_size history_bytes cursor_y @vtabs-ssh @vtabs-ssh-lost"
+    "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost"
 ).split()
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
@@ -1019,7 +1019,7 @@ class Remotes:
         # the shell redraws its prompt, which is not the pane being used.
         size = f"{p.get('pane_width', '')}x{p.get('pane_height', '')}"
         screen = re.sub(r"[^\w.: -]", "_", " ".join(
-            p.get(f, "") for f in ("pane_current_command", "history_size", "history_bytes", "cursor_y")
+            p.get(f, "") for f in ("pane_current_command", "history_size", "history_bytes", "cursor_y", "cursor_x")
         ))  # fmt: skip
         old = p.get("@vtabs-ssh-lost", "")
         first, since, settled, seen_size, seen_screen = (old.split(" ", 4) + [""] * 4)[:5]
