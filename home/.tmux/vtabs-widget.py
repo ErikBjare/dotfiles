@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Default bottom widget for the vtabs sidebar (see vtabs.py, @vtabs-widget).
 
-Reads the sidebar state as JSON on stdin, prints up to four dim lines:
+Reads the sidebar state as JSON on stdin, prints up to two dim lines of
+global numbers (per-session ones are in Claude Code's own statusline):
 
-    recent   2m + Bob cost page · 9m + Gptmail erbot · 14m ! Goldfish
-    claude   Opus 5.5 · ctx 27% · $7.46 · cache 54m      (this window)
-    agents   open $41.20 · 7d 65% · ~4 …1
-    aw       8h45 active · work 6h41 · agents 4h35       (ActivityWatch, today)
+    7d 65% · 9 sessions $41 · 2 working · 1 waiting   (open Claude sessions)
+    8h45 active · work 6h41 · agents 4h35             (ActivityWatch, today)
 
 Replace it with any command: `set -g @vtabs-widget 'my-command'` gets the same
 JSON ({now, width, limits, windows: [{target, session, index, label, state,
@@ -31,15 +30,7 @@ from pathlib import Path
 AW_URL = os.environ.get("AW_URL", "http://localhost:5600")
 AW_TTL = 60
 DAY_STARTS = 4  # hour; matches aw-webui's default "start of day"
-GLYPHS = {
-    "blocked": ("!", 221),
-    "error": ("x", 196),
-    "working": ("~", 229),
-    "waiting": ("…", 110),
-    "done": ("+", 123),
-    "seen": ("+", 242),
-    "idle": (".", 245),
-}
+COLOURS = {"working": 229, "waiting": 110}
 DIM, LABEL = 242, 246
 
 
@@ -55,74 +46,26 @@ def number(value):
         return None
 
 
-def ago(since, now):
-    if not str(since).isdigit():
-        return ""
-    secs = max(now - int(since), 0)
-    if secs < 60:
-        return "now"
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if secs >= size:
-            return f"{secs // size}{unit}"
-
-
 def hm(secs):
     secs = int(float(secs or 0))
     return f"{secs // 3600}h{secs % 3600 // 60:02d}" if secs >= 3600 else f"{secs // 60}m"
 
 
-def short(label, n=16):
-    return label if len(label) <= n else label[: n - 1] + "…"
-
-
-def recent(state, now):
-    """The newest finished/blocked/waiting windows: where the last dings were."""
-    wins = [
-        w for w in state["windows"]
-        if w["state"] in ("done", "seen", "blocked", "error", "waiting")
-        and str(w["since"]).isdigit() and not w["current"]
-    ]  # fmt: skip
-    wins.sort(key=lambda w: -int(w["since"]))
-    parts = []
-    for w in wins[:3]:
-        glyph, colour = GLYPHS[w["state"]]
-        parts.append(c(DIM, ago(w["since"], now) + " ") + c(colour, glyph) + " " + c(LABEL, short(w["label"])))
-    return c(DIM, "recent ") + c(DIM, " · ").join(parts) if parts else ""
-
-
-def claude(state, now):
-    """This window's Claude Code session, from the statusline's tmux export."""
-    cur = next((w for w in state["windows"] if w["current"] and w.get("claude")), None)
-    if not cur:
-        return ""
-    cc = cur["claude"]
-    parts = [c(LABEL, cc["model"])]
-    if cc.get("context_pct"):
-        parts.append(c(DIM, f"ctx {cc['context_pct']}%"))
-    if number(cc.get("cost_usd")):
-        parts.append(c(DIM, f"${number(cc['cost_usd']):.2f}"))
-    exp = number(cc.get("cache_expires_at"))
-    if exp is not None and exp > now:
-        parts.append(c(80, f"cache {hm(exp - now)}"))
-    elif exp is not None:
-        parts.append(c(111, "cache cold"))
-    return c(DIM, " · ").join(parts)
-
-
 def agents(state):
-    """Totals over open sessions: spend, the 7-day limit, what is running."""
-    cost = sum(number(w["claude"]["cost_usd"]) or 0 for w in state["windows"] if w.get("claude"))
+    """Totals over open Claude sessions: the 7-day limit, their spend, what runs."""
+    sessions = [w for w in state["windows"] if w.get("claude")]
     parts = []
-    if cost:
-        parts.append(c(DIM, f"open ${cost:.2f}"))
     pct = number(state.get("limits", {}).get("seven_day_pct"))
     if pct is not None:
         parts.append(c(203 if pct >= 90 else 214 if pct >= 75 else DIM, f"7d {pct:.0f}%"))
+    if sessions:
+        cost = sum(number(w["claude"].get("cost_usd")) or 0 for w in sessions)
+        noun = "session" if len(sessions) == 1 else "sessions"
+        parts.append(c(DIM, f"{len(sessions)} {noun}" + (f" ${cost:.0f}" if cost else "")))
     for name in ("working", "waiting"):
         n = sum(1 for w in state["windows"] if w["state"] == name)
         if n:
-            glyph, colour = GLYPHS[name]
-            parts.append(c(colour, f"{glyph}{n}"))
+            parts.append(c(COLOURS[name], f"{n} {name}"))
     return c(DIM, " · ").join(parts)
 
 
@@ -185,7 +128,7 @@ def main():
     except ValueError:
         return
     now = int(state.get("now") or time.time())
-    for line in (recent(state, now), claude(state, now), agents(state), aw(now)):
+    for line in (agents(state), aw(now)):
         if line:
             print(line)
 

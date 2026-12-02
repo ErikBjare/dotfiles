@@ -529,11 +529,7 @@ class WidgetTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         ).stdout  # fmt: skip
         plain = [vtabs.SGR.sub("", line) for line in out.splitlines()]
-        self.assertEqual(plain, [
-            "recent 2m ! Remote one · 10m + Older finish",
-            "Opus 5.5 · ctx 27% · $7.46 · cache 55m",
-            "open $8.96 · 7d 80% · ~1",
-        ])  # AW unreachable: no AW line  # fmt: skip
+        self.assertEqual(plain, ["7d 80% · 2 sessions $9 · 1 working"])  # AW unreachable: no AW line  # fmt: skip
 
 
 class InputTests(unittest.TestCase):
