@@ -1,6 +1,7 @@
 """Run with python3 -m unittest discover -s tests. No live tmux affected."""
 
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -174,6 +175,36 @@ class SinceTests(unittest.TestCase):
         hook("working")
         time.sleep(3)
         self.assertEqual(self.read().split(" ")[0], "working")
+
+    def test_statusline_exports_whole_numbers(self):
+        script = PATH.parents[1] / ".claude/scripts/statusline.py"
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        data = {
+            "model": {"display_name": "Opus"}, "context_window": {"used_percentage": 26.6},
+            "cost": {"total_cost_usd": 7.4584},
+            "prompt_cache": {"warm": True, "caching_observed": True, "expires_at": 1796167832.25},
+            "rate_limits": {"seven_day": {"used_percentage": 65.4, "resets_at": 1796371200}},
+        }  # fmt: skip
+        env = {**os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane, "TMPDIR": tmp + "/"}
+        subprocess.run(["python3", str(script)], input=json.dumps(data), env=env,
+                       capture_output=True, text=True, check=True)  # fmt: skip
+        got = self.tmux("display", "-p", "-t", self.pane,
+                        "#{@cc-ctx} #{@cc-cost} #{@cc-cache-exp} #{@cc-7d} #{@cc-7d-reset}")  # fmt: skip
+        self.assertEqual(got, "27 7.46 1796167832 65 1796371200")
+        # No cache info yet: empty, not "0" (which the widget shows as cold).
+        data["prompt_cache"] = {}
+        data["cost"]["total_cost_usd"] = 8.0  # a change, so the export runs again
+        subprocess.run(["python3", str(script)], input=json.dumps(data), env=env,
+                       capture_output=True, text=True, check=True)  # fmt: skip
+        self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@cc-cache-exp}"), "")
+        # SessionEnd clears them, so a shell left in the pane shows no Claude line.
+        subprocess.run(["sh", str(self.HOOK), "clear"], env=env, input="", check=True)
+        self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@cc-model}#{@cc-ctx}"), "")
+        # A new session in the same pane with the same values exports again.
+        subprocess.run(["python3", str(script)], input=json.dumps(data), env=env,
+                       capture_output=True, text=True, check=True)  # fmt: skip
+        self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@cc-model}"), "Opus")
 
     @unittest.skipUnless(shutil.which("lsof"), "lsof not installed")
     def test_stop_with_background_work_is_waiting(self):

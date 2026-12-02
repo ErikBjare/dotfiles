@@ -7,6 +7,8 @@ Line 2: session name │ 👁 eye time · turns · steps ($/step) · tool-call s
 Reads the status JSON on stdin. Turn/step/tool counts come from tailing the transcript
 incrementally (offset cached per session), so renders stay cheap on long sessions.
 Debug: the last input is saved to /tmp/claude-statusline-input.json.
+Inside tmux it also publishes a few numbers as tmux options for the vtabs sidebar
+widget (export_tmux).
 
 gptme-tui (`[tui] statusline = "python3 ~/.claude/scripts/statusline.py"` in
 ~/.config/gptme/config.toml) sends the same fields where they map, plus a "gptme" block
@@ -19,6 +21,7 @@ The AW query takes ~0.4s over a multi-day session, so it is refreshed in a detac
 background process at most every EYE_TTL seconds and renders read the cached value.
 """
 
+import hashlib
 import json
 import os
 import socket
@@ -282,6 +285,54 @@ def eye_time(session_id: str, session_name: str, duration_ms: float) -> float | 
     return cached.get("secs") if cached.get("name") == session_name else None
 
 
+def export_tmux(data: dict) -> None:
+    """Publish this session's numbers as tmux options for the vtabs sidebar
+    widget: per pane @cc-model/@cc-ctx/@cc-cost/@cc-cache-exp, server-wide
+    @cc-7d/@cc-7d-reset. Calls tmux only when a value changed."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane or not os.environ.get("TMUX"):
+        return
+    ctx = data.get("context_window") or {}
+    pc = data.get("prompt_cache") or {}
+    seven = ((data.get("rate_limits") or {}).get("seven_day")) or {}
+    def whole(v: object) -> str:  # percentages and epochs may arrive as floats
+        return str(round(v)) if isinstance(v, (int, float)) else ""
+
+    usd = (data.get("cost") or {}).get("total_cost_usd")
+    vals = {
+        "@cc-model": (data.get("model") or {}).get("display_name") or "",
+        "@cc-ctx": whole(ctx.get("used_percentage")),
+        "@cc-cost": f"{usd:.2f}" if isinstance(usd, (int, float)) else "",
+        # "" = no cache info yet (as cache_info shows nothing); "0" = cold.
+        "@cc-cache-exp": (whole(pc.get("expires_at")) if pc.get("warm") else "0")
+        if pc.get("caching_observed") else "",
+    }
+    glob = {"@cc-7d": whole(seven.get("used_percentage")), "@cc-7d-reset": whole(seven.get("resets_at"))}
+    glob = {k: v for k, v in glob.items() if v}
+    # Pane ids restart at %0 on every server: key on the server (socket, pid) too.
+    server = ",".join(os.environ["TMUX"].split(",")[:2])
+    tag = hashlib.sha1(server.encode()).hexdigest()[:8]
+    path = os.path.join(CACHE_DIR, f"tmux-{tag}-{pane.lstrip('%')}.json")
+    try:
+        with open(path) as f:
+            if json.load(f) == [vals, glob]:
+                return
+    except Exception:
+        pass
+    args = []
+    for k, v in vals.items():
+        args += ["set-option", "-p", "-t", pane, k, v, ";"]
+    for k, v in glob.items():
+        args += ["set-option", "-g", k, v, ";"]
+    try:
+        subprocess.run(["tmux", *args[:-1]], capture_output=True, timeout=2)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump([vals, glob], f)
+    except Exception:
+        pass
+
+
 def main() -> None:
     if len(sys.argv) == 5 and sys.argv[1] == "--eye":
         eye_time_query(sys.argv[2], float(sys.argv[3]), sys.argv[4])
@@ -292,6 +343,8 @@ def main() -> None:
     except Exception:
         data = {}
     gptme = data.get("gptme") if isinstance(data, dict) else None
+    if isinstance(data, dict) and not gptme:
+        export_tmux(data)
     try:
         debug = "/tmp/gptme-statusline-input.json" if gptme else "/tmp/claude-statusline-input.json"
         with open(debug, "w") as f:

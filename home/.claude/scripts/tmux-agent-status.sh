@@ -40,9 +40,16 @@ set -- "$state"
 # ("working" fires after every tool call); vtabs shows it as an age ("2m").
 # Same command as set_state() in ~/.tmux/agent-status.py.
 case "$1" in
-    clear)
+    clear) # SessionEnd: also the statusline's @cc-* (vtabs widget) numbers
         tmux set-option -pu -t "$TMUX_PANE" @agent-state \; \
-            set-option -pu -t "$TMUX_PANE" @agent-state-since ;;
+            set-option -pu -t "$TMUX_PANE" @agent-state-since \; \
+            set-option -pu -t "$TMUX_PANE" @cc-model \; \
+            set-option -pu -t "$TMUX_PANE" @cc-ctx \; \
+            set-option -pu -t "$TMUX_PANE" @cc-cost \; \
+            set-option -pu -t "$TMUX_PANE" @cc-cache-exp
+        # ...and statusline.py's "already exported" cache for this pane, so
+        # the next session in it exports even if its values are the same.
+        rm -f "${TMPDIR:-/tmp}"/claude-statusline/tmux-*-"${TMUX_PANE#%}".json ;;
     idle | working | waiting | done | blocked | error)
         tmux set-option -pF -t "$TMUX_PANE" @agent-state-since \
             "#{?#{&&:#{==:#{@agent-state},$1},#{@agent-state-since}},#{@agent-state-since},$(date +%s)}" \; \

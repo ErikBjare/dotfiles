@@ -6,6 +6,7 @@ client through a pty. No live tmux is touched.
 """
 
 import fcntl
+import json
 import os
 import pty
 import select
@@ -329,6 +330,212 @@ class SeenTests(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["list-clients", "set-option"])
 
 
+WIDGET = ROOT / "home/.tmux/vtabs-widget.py"
+
+
+def remote_pane(**kw):
+    p = pane(**kw)
+    p["remote"] = "box"
+    return p
+
+
+class RemoteTests(unittest.TestCase):
+    def test_ssh_target_keeps_how_the_pane_connects(self):
+        for argv, want in [
+            ("ssh erb-main3", ("erb-main3", ("--", "erb-main3"))),
+            ("ssh -t bob tmux attach", ("bob", ("--", "bob"))),
+            ("ssh -p 2222 -i key user@box.example -- tmux",
+             ("box.example", ("-p", "2222", "-i", "key", "--", "user@box.example"))),
+            ("ssh -o ControlMaster=no -J jump host",
+             ("host", ("-o", "ControlMaster=no", "-J", "jump", "--", "host"))),
+            ("ssh -L 8080:localhost:80 -N -At -p2200 me@h",
+             ("h", ("-A", "-p", "2200", "--", "me@h"))),  # forwards, -N, -t dropped
+            ("ssh -v", None),
+            ("ssh -Atp 2222 host", ("host", ("-A", "-p", "2222", "--", "host"))),
+            ("ssh -vL 8080:localhost:80 host", ("host", ("-v", "--", "host"))),
+        ]:  # fmt: skip
+            self.assertEqual(vtabs.ssh_target(argv.split()), want, argv)
+        # Same host, different user or port: separate caches.
+        a = vtabs.conn_key("h", ("--", "me@h"))
+        self.assertNotEqual(a, vtabs.conn_key("h", ("--", "you@h")))
+        self.assertTrue(a.startswith("h-"))
+        cmd = vtabs.ssh_command(("-p", "2222", "--", "u@h"), "tmux ls")
+        self.assertEqual(cmd[-5:], ["-p", "2222", "--", "u@h", "tmux ls"])
+        self.assertLess(cmd.index("BatchMode=yes"), cmd.index("-p"))  # ours win
+        self.assertIn("RemoteCommand=none", cmd)  # auto-attach Host entries
+
+    def test_remote_session_from_title(self):
+        for title, session in [
+            ("[bob-operator:erbot] ✳ Bob operator loop (/home/u)", "bob-operator"),
+            ('bob-cost:0:claude - "✳ Bob cost page"', "bob-cost"),
+            ('0:1:claude - "✳ Readings"', "0"),
+            ("✳ local title", None),
+        ]:
+            self.assertEqual(vtabs.remote_session(title), session, title)
+
+    def test_remote_rows_nest_attached_session_and_summarise_others(self):
+        local = pane(pane_current_command="ssh", pane_title="[work:1] x")
+        rpanes = [
+            remote_pane(session_name="work", window_id="@5", window_index="1",
+                        pane_title="✳ Remote task", state="done", since="900"),
+            remote_pane(session_name="work", window_id="@6", window_index="2", pane_id="%9",
+                        pane_title="⠂ Busy one", pane_current_command="claude"),
+            remote_pane(session_name="other", window_id="@7", window_index="1", pane_id="%8",
+                        state="blocked", since="950"),
+        ]  # fmt: skip
+        remotes = {key(local): {"host": "box", "session": "work", "panes": rpanes}}
+        rows = vtabs.build([local], local, 40, 20, now=1000, remotes=remotes)
+        lines = text(rows)
+        self.assertIn("↳1 Remote task", lines[2])
+        self.assertTrue(lines[2].endswith("1m +"))
+        self.assertIn("↳2 Busy one", lines[3])  # inferred working from the spinner
+        self.assertTrue(lines[3].endswith("~"))
+        self.assertIn("+1 on box: other", lines[4])
+        self.assertTrue(lines[4].endswith("!"))
+        # The local ssh window shows the attached remote session's state,
+        # and so does its session header, whether or not the list fits.
+        self.assertTrue(lines[1].endswith("~"))
+        self.assertTrue(lines[0].endswith("~"))
+        self.assertEqual(rows[2][1], f"remote|box|work|@5|{key(local)}")
+        # No answer from the host.
+        remotes[key(local)]["panes"] = None
+        self.assertIn("box: …", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
+        remotes[key(local)]["failed"] = True
+        self.assertIn("box: no answer", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
+
+    def test_rediscovers_hosts_when_an_ssh_pane_changes_title(self):
+        calls = []
+        fake = lambda panes: calls.append(1) or {"10": (f"host{len(calls)}", ())}  # noqa: E731
+        with unittest.mock.patch.object(vtabs, "ssh_children", fake):
+            r = vtabs.Remotes()
+            a = [pane(pane_pid="10", pane_current_command="ssh", pane_title="[s:1] on a")]
+            r.discover(a)
+            r.discover(a)  # unchanged: no ps
+            self.assertEqual((len(calls), r.hosts["10"][0]), (1, "host1"))
+            # Same shell pid, `exit` then `ssh b`: the title changes.
+            r.discover([dict(a[0], pane_title="[t:1] on b")])
+            self.assertEqual((len(calls), r.hosts["10"][0]), (2, "host2"))
+            r.found_at -= vtabs.REDISCOVER + 1  # and re-checked periodically
+            r.discover([dict(a[0], pane_title="[t:1] on b")])
+            self.assertEqual(len(calls), 3)
+
+    def test_poll_survives_a_lost_temp_file(self):
+        # Another sidebar's poll of the same host moved or removed our file.
+        done = unittest.mock.Mock(**{"poll.return_value": 0, "returncode": 0})
+        r = vtabs.Remotes()
+        r.running = {"h-1": (done, Path("/nonexistent/remote-h-1.1.part"))}
+        r.last = {"h-1": time.monotonic()}
+        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tempfile.mkdtemp()}):
+            r.poll()  # must not raise
+        self.assertEqual(r.running, {})
+
+    def test_widget_state_lists_a_shared_remote_window_once(self):
+        rp = [remote_pane(session_name="w", window_id="@5", pane_title="✳ T", state="working")]
+        one = pane(window_id="@1", pane_id="%1")
+        two = pane(window_id="@2", pane_id="%2", window_index="2", pane_active="0")
+        info = {"host": "box", "conn": ("--", "box"), "session": "w", "panes": rp}
+        with unittest.mock.patch.object(vtabs, "option", lambda name: ""):  # no tmux in CI
+            state = vtabs.widget_state([one, two], one, {key(one): info, key(two): info}, 0)
+        self.assertEqual(sum(1 for w in state["windows"] if w["host"]), 1)
+
+    def test_widget_claude_only_for_live_sessions(self):
+        live = pane(pane_id="%1", state="working", **{"@cc-model": "Opus", "@cc-ctx": "5"})
+        ended = pane(window_id="@2", pane_id="%2", window_index="2", pane_active="0",
+                     **{"@cc-model": "Opus"})  # fmt: skip
+        with unittest.mock.patch.object(vtabs, "option", lambda name: ""):
+            state = vtabs.widget_state([live, ended], live, {}, 0)
+        self.assertEqual([bool(w["claude"]) for w in state["windows"]], [True, False])
+
+    def test_remote_target_survives_a_pipe_in_the_session_name(self):
+        t = vtabs.remote_target("box", remote_pane(session_name="a|b", window_id="@5"), "$0:@1")
+        self.assertEqual(vtabs.parse_remote_target(t), ("box", "a|b", "@5", "$0:@1"))
+
+    def test_widget_read_does_not_wait_for_background_children(self):
+        w = vtabs.Widget()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                unittest.mock.patch.object(vtabs, "option", lambda name: ""), \
+                unittest.mock.patch.object(w, "command", lambda: "echo hi; sleep 30 &"):
+            w.maybe_run({}, "sig", "@1")
+            w.proc.wait(timeout=5)  # sh exits; its sleep keeps stdout open
+            start = time.monotonic()
+            w.maybe_run({}, "sig", "@1")  # publish: must not block on the pipe
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertEqual([t for t, _ in w.lines(20, "@1")[0]], [" hi"])
+
+    def test_widget_output_is_per_window(self):
+        w = vtabs.Widget()
+        self.assertNotEqual(w.path("@1"), w.path("@2"))
+
+    def test_rows_point_back_at_their_own_local_window(self):
+        rp = [remote_pane(session_name="w2", window_id="@5", pane_title="✳ T")]
+        one = pane(window_id="@1", pane_id="%1", pane_title="[w1:1] x")
+        two = pane(window_id="@2", pane_id="%2", window_index="2", pane_active="0", pane_title="[w2:1] y")
+        remotes = {key(one): {"host": "box", "session": "w1", "panes": rp},
+                   key(two): {"host": "box", "session": "w2", "panes": rp}}  # fmt: skip
+        targets = [t for _, t, _ in vtabs.build([one, two], one, 40, 20, remotes=remotes) if t]
+        self.assertIn(f"remote|box|w2|@5|{key(two)}", targets)
+
+    def test_spinner_inference_is_remote_only(self):
+        self.assertEqual(vtabs.state_of(pane(pane_title="⠂ x")), "")
+        self.assertEqual(vtabs.state_of(remote_pane(pane_title="⠂ x")), "working")
+        self.assertEqual(vtabs.state_of(remote_pane(pane_title="✳ x")), "")
+
+
+def key(p):
+    return vtabs.key(p)
+
+
+class WidgetTests(unittest.TestCase):
+    def test_sgr_segments(self):
+        segs = vtabs.sgr_segments("a\x1b[1;38;5;80mbc\x1b[0md\x07e", 4)
+        self.assertEqual(segs, [("a", ""), ("bc", "1;38;5;80"), ("d", "")])
+
+    def test_widget_fills_empty_rows_only(self):
+        panes = [pane(pane_title="✳ One")]
+        widget = [[("w1", "")], [("w2", "")]]
+        rows = text(vtabs.build(panes, panes[0], 32, 8, widget=widget))
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(rows[-2:], ["w1", "w2"])
+        self.assertEqual(rows[2:6], [""] * 4)
+        # Not enough room: first lines first, never pushing windows out.
+        rows = text(vtabs.build(panes, panes[0], 32, 4, widget=widget))
+        self.assertEqual(rows[1:], ["▌1 One", "", "w1"])
+        self.assertNotIn("w1", text(vtabs.build(panes, panes[0], 32, 3, widget=widget)))
+
+    def test_default_widget_script(self):
+        now = 10_000
+        state = {
+            "now": now, "width": 40, "limits": {"seven_day_pct": "80.4"},
+            "windows": [
+                {"target": "$0:@1", "session": "main", "index": "1", "label": "Older finish",
+                 "state": "seen", "since": str(now - 600), "current": False, "host": None,
+                 "claude": {"model": "Opus", "context_pct": "27", "cost_usd": "1.50",
+                            "cache_expires_at": "0"}},
+                {"target": "$0:@2", "session": "main", "index": "2", "label": "Here",
+                 "state": "working", "since": str(now - 5), "current": True, "host": None,
+                 "claude": {"model": "Opus 5.5", "context_pct": "27", "cost_usd": "7.46",
+                            "cache_expires_at": f"{now + 3300}.25"}},
+                {"target": "remote|b|s|@3", "session": "s", "index": "1", "label": "Remote one",
+                 "state": "blocked", "since": str(now - 120), "current": False, "host": "b",
+                 "claude": None},
+            ],
+        }  # fmt: skip
+        env = {**os.environ, "AW_URL": "http://127.0.0.1:9", "XDG_CACHE_HOME": tempfile.mkdtemp()}
+        self.addCleanup(shutil.rmtree, env["XDG_CACHE_HOME"], True)
+        out = subprocess.run(
+            [sys.executable, str(WIDGET)], input=json.dumps(state), env=env,
+            capture_output=True, text=True, check=True,
+        ).stdout  # fmt: skip
+        plain = [vtabs.SGR.sub("", line) for line in out.splitlines()]
+        self.assertEqual(plain, [
+            "recent 2m ! Remote one · 10m + Older finish",
+            "Opus 5.5 · ctx 27% · $7.46 · cache 55m",
+            "open $8.96 · 7d 80% · ~1",
+        ])  # AW unreachable: no AW line  # fmt: skip
+
+
 class InputTests(unittest.TestCase):
     def setUp(self):
         self.bar = vtabs.Sidebar("%0")
@@ -350,6 +557,18 @@ class InputTests(unittest.TestCase):
         self.assertEqual(calls[0], ("last-pane", "-t", "%0"))
         self.assertEqual(calls[-1][:3], ("switch-client", "-t", "$0:@2"))
         self.assertEqual(sum(c[0] == "switch-client" for c in calls), 1)
+
+    def test_click_on_remote_row_selects_remote_then_local_window(self):
+        target = "remote|box|work|@5|$0:@2"
+        self.bar.remotes = {"$0:@2": {"conn": ("--", "box")}}
+        rows = [([("x", "")], None, False), ([("r", "")], target, False)]
+        with patch.object(vtabs, "build", return_value=rows), \
+                patch.object(vtabs, "remote_select") as select:
+            self.bar.keys(b"\x1b[<0;5;2M")
+        select.assert_called_once_with(target, ("--", "box"))
+        calls = [c.args for c in self.tmux.call_args_list]
+        self.assertEqual(calls[0], ("last-pane", "-t", "%0"))
+        self.assertEqual(calls[-1][:3], ("switch-client", "-t", "$0:@2"))
 
     def test_split_arrow_and_mouse_sequences_are_buffered(self):
         self.bar.keys(b"\x1b[")
@@ -469,7 +688,12 @@ class ServerTests(unittest.TestCase):
         self.sock = os.path.join(self.tmp, "s")
         # The remembered width file goes here, not into the real state dir;
         # set before the server starts so sidebars inherit it.
-        env = unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp})
+        # Also the widget/remote caches and ActivityWatch: test sidebars must
+        # not overwrite the live sidebars' widget or query the real AW.
+        env = unittest.mock.patch.dict(os.environ, {
+            "XDG_STATE_HOME": self.tmp, "XDG_CACHE_HOME": self.tmp,
+            "AW_URL": "http://127.0.0.1:9",
+        })  # fmt: skip
         env.start()
         self.addCleanup(env.stop)
         conf = Path(self.tmp, "vtabs.conf")
@@ -479,9 +703,12 @@ class ServerTests(unittest.TestCase):
         )
         self.tmux(
             "-f", os.path.join(self.tmp, "main.conf"),
-            "new-session", "-d", "-s", "main", "-x", "120", "-y", "30", "-c", self.tmp, "sleep 600",
+            "new-session", "-d", "-s", "main", "-x", "120", "-y", "30",
+            "-c", self.tmp, "sleep 600",
         )  # fmt: skip
         self.addCleanup(self.tmux, "kill-server")
+        # Labels come from the cwd: a short one keeps every row one line, so
+        # the click test's row arithmetic does not depend on the checkout path.
         self.tmux("new-window", "-t", "main", "-c", self.tmp, "sleep 600")
         self.tmux("select-window", "-t", "main:1")
 
