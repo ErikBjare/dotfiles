@@ -1003,6 +1003,13 @@ class Remotes:
     def lost(self, p, now):
         """The disconnected view of a tagged pane, or None once it is used again.
 
+        @vtabs-ssh-lost is "AT SETTLED SIZE SCREEN": first sighting, whether
+        a baseline was taken after LOST_SETTLE (the shell's redraw is done),
+        and the pane's size and screen then. Only a screen change after that
+        baseline, at the same size, is the pane being used. Sidebars observe
+        sparsely (hidden ones every HIDDEN_EVERY s), so the baseline is one
+        observation, not a deadline.
+
         Every sidebar runs this from its own snapshot, so each write is a
         compare-and-set against the value that snapshot read: a sidebar with
         an older snapshot cannot overwrite a newer mark."""
@@ -1014,23 +1021,57 @@ class Remotes:
             p.get(f, "") for f in ("pane_current_command", "history_size", "history_bytes", "cursor_y")
         ))  # fmt: skip
         old = p.get("@vtabs-ssh-lost", "")
-        at, _, seen = old.partition(" ")
-        seen_size, _, seen_screen = seen.partition(" ")
-        if not at.isdigit() or seen_size != size:  # (re)baseline, settle again
-            tmux(*set_if(p["pane_id"], "@vtabs-ssh-lost", old, f"{now} {size} {screen}"))
-        elif seen_screen != screen and now - int(at) < LOST_SETTLE:
-            tmux(*set_if(p["pane_id"], "@vtabs-ssh-lost", old, f"{at} {size} {screen}"))
+        at, settled, seen_size, seen_screen = (old.split(" ", 3) + ["", "", ""])[:4]
+        pane = p["pane_id"]
+        if not at.isdigit():  # first sighting: keep the tree as it was
+            snapshot_tree(ckey, pane, now)
+            tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{now} 0 {size} {screen}"))
+            at = str(now)
+        elif seen_size != size:  # resized: settle again
+            tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{now} 0 {size} {screen}"))
+        elif settled != "1":
+            if now - int(at) >= LOST_SETTLE:
+                tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{at} 1 {size} {screen}"))
+            elif seen_screen != screen:
+                tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{at} 0 {size} {screen}"))
         elif seen_screen != screen:
             # Clear the tag first, while the lost mark still proves it current.
             tmux(
-                *set_if(p["pane_id"], "@vtabs-ssh", p["@vtabs-ssh"], "", when=("@vtabs-ssh-lost", old)),
-                ";", *set_if(p["pane_id"], "@vtabs-ssh-lost", old, ""),
+                *set_if(pane, "@vtabs-ssh", p["@vtabs-ssh"], "", when=("@vtabs-ssh-lost", old)),
+                ";", *set_if(pane, "@vtabs-ssh-lost", old, ""),
             )  # fmt: skip
             return None
+        tree = lost_path(pane, at)
+        panes = load_remote(host, now, tree.stem.removeprefix("remote-"), stale_ok=True)
+        if panes is None:  # copy missing (e.g. no cache then): the host's own
+            panes = load_remote(host, now, ckey, stale_ok=True)
         return {
             "host": host, "conn": None, "session": session or None, "failed": False,
-            "panes": load_remote(host, now, ckey, stale_ok=True), "lost": True,
+            "panes": panes, "lost": True,
         }  # fmt: skip
+
+
+def lost_path(pane, at):
+    """Where a disconnected pane's tree is kept: per server, pane and sighting,
+    named like a host cache so load_remote() reads it."""
+    server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
+    return cache_dir() / f"remote-lost-{server}-{pane.lstrip('%')}-{at}.tsv"
+
+
+def snapshot_tree(ckey, pane, at):
+    """Copy the host's cache for a pane that just disconnected: another pane
+    connected the same way keeps updating the shared one. Old copies go."""
+    try:
+        data = (cache_dir() / f"remote-{ckey}.tsv").read_bytes()
+        dest = lost_path(pane, at)
+        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+        for old in cache_dir().glob("remote-lost-*.tsv"):
+            if at - old.stat().st_mtime > 7 * 86400:
+                old.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def set_if(pane, name, old, new, when=None):
@@ -1180,7 +1221,7 @@ def widget_state(panes, me, remotes, now):
         wins.append({
             "target": wid, "session": first["session_name"], "index": first["window_index"],
             "label": info["label"], "state": info["state"], "since": info["since"],
-            "current": wid == key(me), "host": None,
+            "host": None,
             "claude": rep and {
                 "model": rep.get("@cc-model", ""), "context_pct": rep.get("@cc-ctx", ""),
                 "cost_usd": rep.get("@cc-cost", ""), "cache_expires_at": rep.get("@cc-cache-exp", ""),
@@ -1197,7 +1238,7 @@ def widget_state(panes, me, remotes, now):
                         "target": remote_target(remotes[wid]["host"], rpanes[0], wid),
                         "session": rpanes[0]["session_name"], "index": rpanes[0]["window_index"],
                         "label": rinfo["label"], "state": rinfo["state"], "since": rinfo["since"],
-                        "current": False, "host": remotes[wid]["host"], "claude": None,
+                        "host": remotes[wid]["host"], "claude": None,
                     })  # fmt: skip
     return {
         "now": now, "width": int(me["pane_width"]),

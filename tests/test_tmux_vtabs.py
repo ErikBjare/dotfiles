@@ -467,15 +467,20 @@ class RemoteTests(unittest.TestCase):
             return r.view([local], now).get(key(local))
 
         info = view(1000)  # first seen disconnected: remember the screen
-        self.assertEqual(local["@vtabs-ssh-lost"], "1000 32x20 fish 10 100 5")
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 0 32x20 fish 10 100 5")
         self.assertTrue(info["lost"])
         self.assertEqual([p["window_id"] for p in info["panes"]], ["@5"])
+        # The tree is kept as it was, even while another pane connected the
+        # same way keeps updating the host's cache.
+        (vtabs.cache_dir() / "remote-box-k.tsv").write_text("")
+        self.assertEqual([p["window_id"] for p in view(1000)["panes"]], ["@5"])
         view(1001, cursor_y="6")  # the prompt settling
-        self.assertEqual(local["@vtabs-ssh-lost"], "1000 32x20 fish 10 100 6")
-        self.assertTrue(view(1060)["lost"])
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 0 32x20 fish 10 100 6")
+        self.assertTrue(view(1060)["lost"])  # baseline after settling
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1 32x20 fish 10 100 6")
         # A resize reflows the grid: a new baseline, not the pane being used.
         self.assertTrue(view(1070, pane_width="40", history_size="8", cursor_y="9")["lost"])
-        self.assertEqual(local["@vtabs-ssh-lost"], "1070 40x20 fish 8 100 9")
+        self.assertEqual(local["@vtabs-ssh-lost"], "1070 0 40x20 fish 8 100 9")
         self.assertTrue(view(1071, cursor_y="7")["lost"])  # prompt redrawn after it
         self.assertTrue(view(1080)["lost"])
         rows = vtabs.build([local], local, 40, 20, now=1080, remotes={key(local): info})
@@ -495,6 +500,17 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(local["@vtabs-ssh"].split("|")[0::2], ["box", "work"])
         self.assertNotIn("@vtabs-ssh-lost", local)
 
+    def test_sparse_observation_takes_a_baseline_before_counting_use(self):
+        # No client attached: hidden sidebars look every HIDDEN_EVERY seconds.
+        local = self.lost_fixture()
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+        r = vtabs.Remotes()
+        r.view([local], 1000)  # ssh just exited; the prompt is drawn after this
+        local["cursor_y"] = "6"
+        self.assertTrue(r.view([local], 1030)[key(local)]["lost"])  # baseline, not use
+        local["cursor_y"] = "7"
+        self.assertEqual(r.view([local], 1060), {})  # now it is use
+
     def test_sidebar_with_an_older_snapshot_cannot_drop_the_tree(self):
         local = self.lost_fixture()
         store = dict(local)
@@ -503,10 +519,11 @@ class RemoteTests(unittest.TestCase):
         vtabs.Remotes().view([dict(store)], 1000)  # first sighting
         new = dict(store, cursor_y="6")  # sidebar B, after the redraw
         vtabs.Remotes().view([new], 1000)
-        self.assertEqual(store["@vtabs-ssh-lost"], "1000 32x20 fish 10 100 6")
-        old["@vtabs-ssh-lost"] = "1000 32x20 fish 10 100 5"  # what A read earlier
+        self.assertEqual(store["@vtabs-ssh-lost"], "1000 0 32x20 fish 10 100 6")
+        old["@vtabs-ssh-lost"] = "1000 0 32x20 fish 10 100 5"  # what A read earlier
         vtabs.Remotes().view([old], 1000)  # A's late write must not land
-        self.assertEqual(store["@vtabs-ssh-lost"], "1000 32x20 fish 10 100 6")
+        self.assertEqual(store["@vtabs-ssh-lost"], "1000 0 32x20 fish 10 100 6")
+        vtabs.Remotes().view([dict(store, cursor_y="6")], 1005)  # settled baseline
         # Settled: the real screen still matches, so the tree stays.
         self.assertTrue(vtabs.Remotes().view([dict(store, cursor_y="6")], 1010)[key(local)]["lost"])
         # A's stale view after settling must not clear it either.
@@ -632,15 +649,15 @@ class WidgetTests(unittest.TestCase):
             "now": now, "width": 40, "limits": {"seven_day_pct": "80.4"},
             "windows": [
                 {"target": "$0:@1", "session": "main", "index": "1", "label": "Older finish",
-                 "state": "seen", "since": str(now - 600), "current": False, "host": None,
+                 "state": "seen", "since": str(now - 600), "host": None,
                  "claude": {"model": "Opus", "context_pct": "27", "cost_usd": "1.50",
                             "cache_expires_at": "0"}},
                 {"target": "$0:@2", "session": "main", "index": "2", "label": "Here",
-                 "state": "working", "since": str(now - 5), "current": True, "host": None,
+                 "state": "working", "since": str(now - 5), "host": None,
                  "claude": {"model": "Opus 5.5", "context_pct": "27", "cost_usd": "7.46",
                             "cache_expires_at": f"{now + 3300}.25"}},
                 {"target": "remote|b|s|@3", "session": "s", "index": "1", "label": "Remote one",
-                 "state": "blocked", "since": str(now - 120), "current": False, "host": "b",
+                 "state": "blocked", "since": str(now - 120), "host": "b",
                  "claude": None},
             ],
         }  # fmt: skip
