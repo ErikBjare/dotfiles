@@ -18,6 +18,7 @@ import tempfile
 import termios
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import patch
 
@@ -52,6 +53,8 @@ def pane(**kw):
     )
     base["@vtabs"] = ""
     base["@agent-state"] = kw.pop("state", "")
+    base["@agent-state-since"] = kw.pop("since", "")
+    base["@agent-seen"] = kw.pop("seen", "")
     base.update(kw)
     return base
 
@@ -86,7 +89,9 @@ class LayoutTests(unittest.TestCase):
                 pane(pane_id="%2", pane_active="0", pane_title="agent", state="blocked"),
             ]
         )
-        self.assertEqual(info, {"label": "agent", "state": "blocked", "extra": 1})
+        self.assertEqual(
+            info, {"label": "agent", "state": "blocked", "since": "", "extra": 1}
+        )
         self.assertIsNone(vtabs.window_info([pane(sidebar=True)]))
 
     def test_build_wraps_full_titles_and_marks_current(self):
@@ -190,6 +195,140 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(len(vtabs.build(panes, panes[0], 32, 2)), 2)
 
 
+class AgeAndSeenTests(unittest.TestCase):
+    def test_age_format(self):
+        now = 100_000
+        cases = [("", ""), ("x", ""), (0, "now"), (59, "now"), (120, "2m"),
+                 (3599, "59m"), (3700, "1h"), (90_000, "1d"), (-5, "now")]
+        for ago, want in cases:
+            since = str(now - ago) if isinstance(ago, int) else ago
+            self.assertEqual(vtabs.age(since, now), want, ago)
+
+    def test_row_shows_age_before_glyph(self):
+        panes = [pane(pane_title="✳ Fix the thing", state="done", since="880")]
+        rows = text(vtabs.build(panes, panes[0], 32, 20, now=1000))
+        self.assertEqual(rows[1], "▌1 Fix the thing           2m +")
+        # No state, no age column: the label keeps the full width.
+        panes = [pane(pane_title="✳ Fix the thing")]
+        self.assertEqual(text(vtabs.build(panes, panes[0], 32, 20))[1], "▌1 Fix the thing")
+
+    def test_long_waiting_counts_as_done(self):
+        now = int(time.time())
+        fresh = pane(state="waiting", since=str(now - 60))
+        stale = pane(state="waiting", since=str(now - vtabs.waiting_max() - 5))
+        self.assertEqual((vtabs.state_of(fresh), vtabs.state_of(stale)), ("waiting", "done"))
+        self.assertFalse(vtabs.unseen(dict(fresh, sidebar=False)))
+        self.assertTrue(vtabs.unseen(dict(stale, sidebar=False)))
+        self.assertEqual(vtabs.latest_window([stale]), "$0:@1")
+        stale["@agent-seen"] = stale["@agent-state-since"]
+        self.assertEqual(vtabs.state_of(stale), "seen")
+
+    def test_expire_rearms_when_the_limit_was_raised(self):
+        calls = []
+        fake = lambda *a, check=False: calls.append(a) or subprocess.CompletedProcess(a, 0, "1800", "")  # noqa: E731
+        since = str(int(time.time()) - 700)  # past the default 600, not 1800
+        with unittest.mock.patch.object(vtabs, "tmux", fake), \
+                unittest.mock.patch.object(vtabs, "SOCKET", "/s"):
+            vtabs.expire("%3", since)
+        self.assertEqual([c[0] for c in calls], ["show-options", "run-shell"])
+        self.assertRegex(calls[1][2], rf"^sleep 1\d\d\d && python3 .* expire %3 {since}$")
+        calls.clear()
+        with unittest.mock.patch.object(vtabs, "tmux", fake):
+            vtabs.expire("%3; kill-server", since)  # not a pane id: ignored
+        self.assertEqual(calls, [])
+
+    def test_seen_done_dims_and_loses_to_unseen(self):
+        seen = pane(pane_id="%1", state="done", since="5", seen="5")
+        fresh = pane(pane_id="%2", pane_active="0", state="done", since="9", seen="5")
+        self.assertEqual(vtabs.state_of(seen), "seen")
+        self.assertEqual(vtabs.state_of(fresh), "done")
+        self.assertEqual(vtabs.window_info([seen])["state"], "seen")
+        info = vtabs.window_info([seen, fresh])
+        self.assertEqual((info["state"], info["since"]), ("done", "9"))
+        # Seen beats nothing but idle; the glyph stays "+", only dimmer.
+        self.assertEqual(vtabs.rollup(["idle", "seen"]), "seen")
+        self.assertEqual(vtabs.BADGES["seen"][0], vtabs.BADGES["done"][0])
+
+    def test_jump_latest_skips_the_current_window(self):
+        panes = [
+            pane(window_id="@1", pane_id="%1", state="blocked", since="90"),
+            pane(window_id="@2", pane_id="%2", window_index="2", state="done", since="50"),
+        ]
+        calls = []
+        fake = lambda *a, check=False: calls.append(a) or subprocess.CompletedProcess(a, 0, "", "")  # noqa: E731
+        with unittest.mock.patch.object(vtabs, "tmux", fake):
+            target = vtabs.jump_latest(panes, "$0:@1")
+        self.assertEqual(target, "$0:@2")
+        marked = [c[c.index("-t") + 1] for c in calls if c[0] == "set-option"]
+        self.assertEqual(marked, ["%1", "%2"])  # current marked, then the target
+
+    def test_latest_window_picks_newest_attention(self):
+        panes = [
+            pane(window_id="@1", pane_id="%1", state="done", since="50", seen="50"),
+            pane(window_id="@2", pane_id="%2", window_index="2", state="blocked", since="40"),
+            pane(window_id="@3", pane_id="%3", window_index="3", state="done", since="30"),
+            pane(window_id="@4", pane_id="%4", window_index="4", state="working", since="90"),
+        ]
+        self.assertEqual(vtabs.latest_window(panes), "$0:@2")
+        panes[2]["@agent-state-since"] = "60"
+        self.assertEqual(vtabs.latest_window(panes), "$0:@3")
+        self.assertIsNone(vtabs.latest_window(panes[:1] + panes[3:]))
+        # A visited blocked pane is skipped (it stays bright: state unchanged),
+        # so the walk reaches the older unseen finish.
+        panes[2]["@agent-state-since"] = "30"
+        panes[1]["@agent-seen"] = "40"
+        self.assertEqual(vtabs.state_of(panes[1]), "blocked")
+        self.assertEqual(vtabs.latest_window(panes), "$0:@3")
+
+    def test_remote_titles_unwrapped(self):
+        for title, want in [
+            ("[box:plan] ✳ Architecture and sync (/home/u/proj)", "Architecture and sync"),
+            ('0:1:claude - "✳ Review the docs" ', "Review the docs"),
+            ("[x:y] plain title", "plain title"),
+            # Only the outer wrapper: the inner title keeps its own [tag].
+            ('0:1:claude - "[draft] Fix login"', "[draft] Fix login"),
+        ]:
+            got = vtabs.pane_label(pane(pane_current_command="ssh", pane_title=title))
+            self.assertEqual(got, want)
+        # Only ssh-like panes: a local title in brackets is left alone.
+        self.assertEqual(vtabs.pane_label(pane(pane_title="[wip] thing")), "[wip] thing")
+
+
+class SeenTests(unittest.TestCase):
+    def run_mark(self, panes, shown=None, clients=""):
+        calls = []
+
+        def fake(*args, check=False):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, clients, "")
+
+        with unittest.mock.patch.object(vtabs, "tmux", fake):
+            vtabs.mark_seen(panes, shown)
+        return calls
+
+    def test_marks_only_unseen_done_in_shown_windows(self):
+        panes = [
+            pane(window_id="@1", pane_id="%1", state="done", since="9"),
+            pane(window_id="@1", pane_id="%2", state="done", since="9", seen="9"),
+            pane(window_id="@1", pane_id="%3", state="working", since="9"),
+            pane(window_id="@2", pane_id="%4", state="done", since="7"),
+        ]
+        (call,) = self.run_mark(panes, {"@1"})
+        self.assertEqual(
+            call,
+            ("set-option", "-p", "-t", "%1", "@agent-seen", "9", ";", "refresh-client", "-S"),
+        )
+        # Nothing unseen: tmux is not asked anything.
+        self.assertEqual(self.run_mark(panes[1:3]), [])
+
+    def test_needs_a_focused_client(self):
+        panes = [pane(window_id="@1", pane_id="%1", state="done", since="9")]
+        calls = self.run_mark(panes, clients="attached,UTF-8\t@1\n")
+        self.assertEqual([c[0] for c in calls], ["list-clients"])
+        calls = self.run_mark(panes, clients="attached,focused,UTF-8\t@1\n")
+        self.assertEqual([c[0] for c in calls], ["list-clients", "set-option"])
+
+
 class InputTests(unittest.TestCase):
     def setUp(self):
         self.bar = vtabs.Sidebar("%0")
@@ -202,6 +341,15 @@ class InputTests(unittest.TestCase):
         self.tmux = patch.object(vtabs, "tmux").start()
         self.addCleanup(patch.stopall)
         self.tmux.return_value.returncode = 0
+
+    def test_g_jumps_to_latest_and_drops_the_rest(self):
+        with patch.object(vtabs, "jump_latest", return_value="$0:@2") as latest:
+            self.bar.keys(b"gj")
+        latest.assert_called_once_with(self.bar.panes, "$0:@1")
+        calls = [c.args for c in self.tmux.call_args_list]
+        self.assertEqual(calls[0], ("last-pane", "-t", "%0"))
+        self.assertEqual(calls[-1][:3], ("switch-client", "-t", "$0:@2"))
+        self.assertEqual(sum(c[0] == "switch-client" for c in calls), 1)
 
     def test_split_arrow_and_mouse_sequences_are_buffered(self):
         self.bar.keys(b"\x1b[")
@@ -319,6 +467,11 @@ class ServerTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.sock = os.path.join(self.tmp, "s")
+        # The remembered width file goes here, not into the real state dir;
+        # set before the server starts so sidebars inherit it.
+        env = unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp})
+        env.start()
+        self.addCleanup(env.stop)
         conf = Path(self.tmp, "vtabs.conf")
         conf.write_text(CONF.read_text().replace("~/.tmux/vtabs.py", str(SCRIPT)))
         Path(self.tmp, "main.conf").write_text(
@@ -452,6 +605,50 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(waiter.wait(timeout=3), 0)
 
+    def test_drag_end_adopts_width_everywhere_and_remembers_it(self):
+        self.vtabs("toggle")
+        self.wait_for(lambda: self.panes("main:2")[0][1] == "side")
+        wid = self.tmux("display", "-p", "-t", "main:1", "#{window_id}")
+        self.tmux("resize-pane", "-t", self.sidebar(), "-x", "44")
+        self.vtabs("adopt", wid)
+        self.assertEqual([self.panes(w)[0][3] for w in ("main:1", "main:2")], ["44", "44"])
+        self.assertEqual(Path(self.tmp, "tmux", "vtabs-width").read_text(), "44\n")
+        # A new server (option unset) starts sidebars at the remembered width.
+        self.tmux("set-option", "-gu", "@vtabs-width")
+        self.tmux("new-window", "-t", "main", "sleep 600")
+        self.wait_for(lambda: self.panes("main:3")[0][1:] == ["side", "0", "44"])
+
+    def test_latest_marks_its_target_seen(self):
+        now = int(time.time())
+        mains = {}
+        for window, since in (("main:1", now - 100), ("main:2", now - 50)):
+            mains[window] = self.panes(window)[-1][0]
+            self.tmux("set-option", "-p", "-t", mains[window], "@agent-state", "done")
+            self.tmux("set-option", "-p", "-t", mains[window], "@agent-state-since", str(since))
+        seen = lambda w: self.tmux("display", "-p", "-t", mains[w], "#{@agent-seen}")  # noqa: E731
+        self.vtabs("latest")  # no client to switch, but the jump counts as seen
+        self.assertEqual((seen("main:1"), seen("main:2")), ("", str(now - 50)))
+        self.vtabs("latest")  # so the next press moves on
+        self.assertEqual(seen("main:1"), str(now - 100))
+        self.vtabs("latest")  # nothing left
+
+    def test_conf_hooks_and_binding_parse(self):
+        hooks = self.tmux("show-hooks", "-g").splitlines()
+        for hook in ("session-window-changed", "client-focus-in", "client-session-changed"):
+            # show-hooks lists every hook name, set or not: check the command.
+            self.assertTrue(any(h.startswith(hook) and " seen" in h for h in hooks), hook)
+        binding = self.tmux("list-keys", "-T", "root", "MouseDragEnd1Border")
+        self.assertIn("adopt #{window_id} #{mouse_x}", binding)
+
+    def test_adopt_ignores_other_borders(self):
+        self.vtabs("toggle")
+        wid = self.tmux("display", "-p", "-t", "main:1", "#{window_id}")
+        self.tmux("resize-pane", "-t", self.sidebar(), "-x", "44")
+        self.vtabs("adopt", wid, "90")  # drag ended far from the sidebar edge
+        self.assertEqual(self.panes("main:2")[0][3], "32")
+        self.vtabs("adopt", wid, "44")  # on its edge (pane_right + 1)
+        self.assertEqual(self.panes("main:2")[0][3], "44")
+
     def attach(self):
         """Attach a client through a pty; returns a send(bytes) function."""
         pid, fd = pty.fork()
@@ -513,6 +710,17 @@ class ServerTests(unittest.TestCase):
         # ...and prefix+Tab brings them back, focused.
         send(b"\x02\t")
         self.wait_for(lambda: self.where() == "3 side")
+
+    def test_mouse_drag_of_sidebar_edge_resizes_all(self):
+        self.vtabs("toggle")
+        send = self.attach()
+        # The sidebar is columns 0-31; its border is column 32 (SGR x=33).
+        send(b"\x1b[<0;33;10M")
+        send(b"\x1b[<32;38;10M")
+        send(b"\x1b[<32;41;10M")
+        send(b"\x1b[<0;41;10m")
+        self.wait_for(lambda: self.panes("main:2")[0][3] == "40")
+        self.assertEqual(self.tmux("show", "-gv", "@vtabs-width"), "40")
 
     def test_fragmented_navigation_keeps_input_in_receiving_process(self):
         self.tmux("new-window", "-t", "main", "sleep 600")

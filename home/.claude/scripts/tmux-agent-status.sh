@@ -8,15 +8,66 @@
 #
 # usage (from settings.json hooks): tmux-agent-status.sh STATE
 #   STATE: idle | working | done | blocked | error | clear
+#
+# "done" (the Stop hook) becomes "waiting" while the session still has
+# background work running: a run_in_background shell or a Monitor keeps its
+# task output file open, and Claude resumes on its own when it finishes. Only
+# background work can hold one at Stop, since no foreground command is running.
+# Work that never ends (a dev server) would hide the finish, so vtabs counts
+# a waiting older than 10 minutes as done (WAITING_MAX in vtabs.py).
 
-cat >/dev/null 2>&1   # drain the hook's JSON input
+input=$(cat 2>/dev/null)   # the hook's JSON input
 [ -n "$TMUX" ] && [ -n "$TMUX_PANE" ] || exit 0
 
+background_running() {
+    command -v lsof >/dev/null 2>&1 || return 1
+    sid=$(printf '%s' "$input" |
+        sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9-]*\)".*/\1/p' | head -n 1)
+    [ -n "$sid" ] || return 1
+    for dir in "${CLAUDE_CODE_TMPDIR:-/tmp}/claude-$(id -u)"/*/"$sid"/tasks; do
+        set -- "$dir"/*.output
+        # lsof exits 1 if any listed file is not open: test its output.
+        [ -e "$1" ] && [ -n "$(lsof -t -- "$@" 2>/dev/null)" ] && return 0
+    done
+    return 1
+}
+
+state=$1
+[ "$state" = done ] && background_running && state=waiting
+set -- "$state"
+
+# @agent-state-since: epoch of the last state *change*, kept across repeats
+# ("working" fires after every tool call); vtabs shows it as an age ("2m").
+# Same command as set_state() in ~/.tmux/agent-status.py.
 case "$1" in
-    clear) tmux set-option -pu -t "$TMUX_PANE" @agent-state ;;
-    idle | working | done | blocked | error)
-        tmux set-option -p -t "$TMUX_PANE" @agent-state "$1" ;;
+    clear)
+        tmux set-option -pu -t "$TMUX_PANE" @agent-state \; \
+            set-option -pu -t "$TMUX_PANE" @agent-state-since ;;
+    idle | working | waiting | done | blocked | error)
+        tmux set-option -pF -t "$TMUX_PANE" @agent-state-since \
+            "#{?#{&&:#{==:#{@agent-state},$1},#{@agent-state-since}},#{@agent-state-since},$(date +%s)}" \; \
+            set-option -p -t "$TMUX_PANE" @agent-state "$1" ;;
     *) exit 0 ;;
 esac 2>/dev/null
+# Finished while you watch: vtabs marks it seen at once (dim +).
+# Finished or blocked while you watch: vtabs marks it seen at once (dim +).
+# A waiting turn whose background work never ends (a dev server) must still
+# surface: vtabs.py expire turns it into done after @vtabs-waiting-max seconds
+# (default 600) if it is still the same turn, then marks it seen like a direct
+# finish. The sleep runs under tmux (run-shell -b), not this hook.
+vtabs=${VTABS:-$HOME/.tmux/vtabs.py}
+if [ -f "$vtabs" ]; then
+    case "$1" in
+    done | blocked | error)
+        tmux run-shell -b "python3 '$vtabs' #{q:socket_path} seen" 2>/dev/null ;;
+    waiting)
+        since=$(tmux display -p -t "$TMUX_PANE" '#{@agent-state-since}' 2>/dev/null)
+        max=$(tmux show-options -gqv @vtabs-waiting-max 2>/dev/null)
+        case "$max" in '' | *[!0-9]*) max=600 ;; esac
+        case "$since" in '' | *[!0-9]*) ;; *)
+            tmux run-shell -b "sleep $max && python3 '$vtabs' #{q:socket_path} expire $TMUX_PANE $since" 2>/dev/null ;;
+        esac ;;
+    esac
+fi
 tmux refresh-client -S 2>/dev/null
 exit 0
