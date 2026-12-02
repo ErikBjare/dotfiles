@@ -513,6 +513,14 @@ class RemoteTests(unittest.TestCase):
         local["cursor_y"] = "7"
         self.assertEqual(r.view([local], 1060), {})  # now it is use
 
+    def test_program_started_while_settling_is_use(self):
+        local = self.lost_fixture()
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+        r = vtabs.Remotes()
+        r.view([local], 1000)
+        self.assertTrue(r.view([dict(local, pane_current_command="fish")], 1001)[key(local)]["lost"])
+        self.assertEqual(r.view([dict(local, pane_current_command="vim")], 1001), {})
+
     def test_sidebar_with_an_older_snapshot_cannot_drop_the_tree(self):
         local = self.lost_fixture()
         store = dict(local)

@@ -1023,19 +1023,23 @@ class Remotes:
         ))  # fmt: skip
         old = p.get("@vtabs-ssh-lost", "")
         first, since, settled, seen_size, seen_screen = (old.split(" ", 4) + [""] * 4)[:5]
-        pane = p["pane_id"]
+        pane, command = p["pane_id"], p["pane_current_command"]
+        used = False
         if not (first.isdigit() and since.isdigit()):  # first sighting: keep the tree
             snapshot_tree(ckey, pane, now)
             first = str(now)
             tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{now} {now} 0 {size} {screen}"))
         elif seen_size != size:  # resized: settle again, same kept tree
             tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {now} 0 {size} {screen}"))
-        elif settled != "1":
-            if now - int(since) >= LOST_SETTLE:
-                tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {since} 1 {size} {screen}"))
-            elif seen_screen != screen:
-                tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {since} 0 {size} {screen}"))
+        elif settled == "1":
+            used = seen_screen != screen
+        elif command not in SHELLS and command != seen_screen.split(" ", 1)[0]:
+            used = True  # a program started while settling: no prompt redraw
+        elif now - int(since) >= LOST_SETTLE:
+            tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {since} 1 {size} {screen}"))
         elif seen_screen != screen:
+            tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {since} 0 {size} {screen}"))
+        if used:
             # Clear the tag first, while the lost mark still proves it current.
             tmux(
                 *set_if(pane, "@vtabs-ssh", p["@vtabs-ssh"], "", when=("@vtabs-ssh-lost", old)),
