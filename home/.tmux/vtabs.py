@@ -1001,30 +1001,46 @@ class Remotes:
         return out
 
     def lost(self, p, now):
-        """The disconnected view of a tagged pane, or None once it is used again."""
+        """The disconnected view of a tagged pane, or None once it is used again.
+
+        Every sidebar runs this from its own snapshot, so each write is a
+        compare-and-set against the value that snapshot read: a sidebar with
+        an older snapshot cannot overwrite a newer mark."""
         host, ckey, session = (p["@vtabs-ssh"].split("|", 2) + ["", ""])[:3]
         # Size first: a resize reflows the grid (history_size, cursor_y) and
         # the shell redraws its prompt, which is not the pane being used.
         size = f"{p.get('pane_width', '')}x{p.get('pane_height', '')}"
-        screen = " ".join(
+        screen = re.sub(r"[^\w.: -]", "_", " ".join(
             p.get(f, "") for f in ("pane_current_command", "history_size", "history_bytes", "cursor_y")
-        )
-        at, _, seen = p.get("@vtabs-ssh-lost", "").partition(" ")
+        ))  # fmt: skip
+        old = p.get("@vtabs-ssh-lost", "")
+        at, _, seen = old.partition(" ")
         seen_size, _, seen_screen = seen.partition(" ")
         if not at.isdigit() or seen_size != size:  # (re)baseline, settle again
-            tmux("set-option", "-p", "-t", p["pane_id"], "@vtabs-ssh-lost", f"{now} {size} {screen}")
+            tmux(*set_if(p["pane_id"], "@vtabs-ssh-lost", old, f"{now} {size} {screen}"))
         elif seen_screen != screen and now - int(at) < LOST_SETTLE:
-            tmux("set-option", "-p", "-t", p["pane_id"], "@vtabs-ssh-lost", f"{at} {size} {screen}")
+            tmux(*set_if(p["pane_id"], "@vtabs-ssh-lost", old, f"{at} {size} {screen}"))
         elif seen_screen != screen:
+            # Clear the tag first, while the lost mark still proves it current.
             tmux(
-                "set-option", "-pu", "-t", p["pane_id"], "@vtabs-ssh", ";",
-                "set-option", "-pu", "-t", p["pane_id"], "@vtabs-ssh-lost",
+                *set_if(p["pane_id"], "@vtabs-ssh", p["@vtabs-ssh"], "", when=("@vtabs-ssh-lost", old)),
+                ";", *set_if(p["pane_id"], "@vtabs-ssh-lost", old, ""),
             )  # fmt: skip
             return None
         return {
             "host": host, "conn": None, "session": session or None, "failed": False,
             "panes": load_remote(host, now, ckey, stale_ok=True), "lost": True,
         }  # fmt: skip
+
+
+def set_if(pane, name, old, new, when=None):
+    """tmux args setting pane option `name` to `new` only if option
+    `when[0]` (default: `name`) still holds `when[1]` (default: `old`). One
+    tmux command, so no other client can interleave. Values must not hold
+    format syntax (#,{}): callers pass plain words."""
+    cond, expect = when or (name, old)
+    value = f"#{{?#{{==:#{{{cond}}},{expect}}},{new},#{{{name}}}}}"
+    return ("set-option", "-pF", "-t", pane, name, value)
 
 
 def remote_select(target, conn):

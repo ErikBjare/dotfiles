@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -419,62 +420,98 @@ class RemoteTests(unittest.TestCase):
         self.assertIn("⇄ box · work", text(rows)[1])
         self.assertIn(vtabs.REMOTE_SGR["live"], rows[1][0][2][1])  # host colour
 
-    def test_disconnected_host_keeps_dim_tree_until_pane_is_used(self):
+    def fake_options(self, store):
+        """A tmux stand-in applying set-option (incl. vtabs.set_if) to `store`."""
+        cas = re.compile(r"^#\{\?#\{==:#\{(.+?)\},(.*?)\},(.*?),#\{(.+)\}\}$")
+
+        def tmux(*args):
+            cmd = []
+            for arg in (*args, ";"):
+                if arg != ";":
+                    cmd.append(arg)
+                    continue
+                if cmd[:2] == ["set-option", "-pF"]:
+                    cond, expect, new, _ = cas.match(cmd[5]).groups()
+                    if store.get(cond, "") == expect:
+                        store[cmd[4]] = new
+                elif cmd[:2] == ["set-option", "-p"]:
+                    store[cmd[4]] = cmd[5]
+                elif cmd[:2] == ["set-option", "-pu"]:
+                    store.pop(cmd[4], None)
+                cmd = []
+
+        return tmux
+
+    def lost_fixture(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         rp = remote_pane(session_name="work", window_id="@5", pane_title="✳ Remote task",
                          state="done", since="900")
         local = pane(pane_pid="10", pane_current_command="fish", pane_title="fish", history_size="10",
                      history_bytes="100", cursor_y="5", **{"@vtabs-ssh": "box|box-k|work"})
-        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
-                unittest.mock.patch.object(vtabs, "tmux") as tmux:
-            cache = vtabs.cache_dir()
-            cache.mkdir(parents=True)
-            (cache / "remote-box-k.tsv").write_text(
-                vtabs.SEP.join(rp.get(f, "") for f in vtabs.FIELDS) + "\n")
-            os.utime(cache / "remote-box-k.tsv", (0, 0))  # long stale: still shown
-            r = vtabs.Remotes()
+        patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}).start()
+        self.addCleanup(patch.stopall)
+        cache = vtabs.cache_dir()
+        cache.mkdir(parents=True)
+        (cache / "remote-box-k.tsv").write_text(vtabs.SEP.join(rp.get(f, "") for f in vtabs.FIELDS) + "\n")
+        os.utime(cache / "remote-box-k.tsv", (0, 0))  # long stale: still shown
+        return local
 
-            def view(now, **kw):
-                local.update(kw)
-                tmux.reset_mock()
-                return r.view([local], now).get(key(local))
+    def test_disconnected_host_keeps_dim_tree_until_pane_is_used(self):
+        local = self.lost_fixture()
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+        r = vtabs.Remotes()
 
-            info = view(1000)  # first seen disconnected: remember the screen
-            tmux.assert_called_once_with("set-option", "-p", "-t", "%1", "@vtabs-ssh-lost",
-                                         "1000 32x20 fish 10 100 5")
-            self.assertTrue(info["lost"])
-            self.assertEqual([p["window_id"] for p in info["panes"]], ["@5"])
-            local["@vtabs-ssh-lost"] = "1000 32x20 fish 10 100 5"
-            info = view(1001, cursor_y="6")  # the prompt settling
-            self.assertEqual(tmux.call_args.args[-1], "1000 32x20 fish 10 100 6")
-            local["@vtabs-ssh-lost"] = "1000 32x20 fish 10 100 6"
-            self.assertTrue(view(1060)["lost"])
-            tmux.assert_not_called()
-            # A resize reflows the grid: a new baseline, not the pane being used.
-            self.assertTrue(view(1070, pane_width="40", history_size="8", cursor_y="9")["lost"])
-            self.assertEqual(tmux.call_args.args[-1], "1070 40x20 fish 8 100 9")
-            local["@vtabs-ssh-lost"] = "1070 40x20 fish 8 100 9"
-            self.assertTrue(view(1071, cursor_y="7")["lost"])  # prompt redrawn after it
-            local["@vtabs-ssh-lost"] = "1070 40x20 fish 8 100 7"
-            rows = vtabs.build([local], local, 40, 20, now=1080, remotes={key(local): info})
-            lines = text(rows)
-            self.assertIn("⇄ box · work", lines[1])
-            self.assertFalse(lines[0].endswith("+") or lines[1].endswith("+"))  # no stale state
-            self.assertIn("box: disconnected", lines[2])
-            self.assertIn("Remote task", lines[3])
-            self.assertEqual([r[1] for r in rows[2:]], [None, None])  # not clickable
-            self.assertTrue(view(1080)["lost"])
-            self.assertIsNone(view(1081, cursor_y="8"))  # used again: forgotten
-            self.assertIn("@vtabs-ssh", tmux.call_args.args)
-            # Reconnecting tags the pane afresh and drops the lost mark.
-            r.hosts = {local["pane_pid"]: ("box", ("--", "box"))}
-            local.update(pane_current_command="ssh", pane_title="[work:1] x")
-            tmux.reset_mock()
-            self.assertFalse(r.view([local], 1082)[key(local)].get("lost"))
-            args = tmux.call_args.args
-            self.assertEqual(args[args.index("@vtabs-ssh") + 1].split("|")[0::2], ["box", "work"])
-            self.assertIn("@vtabs-ssh-lost", args)
+        def view(now, **kw):
+            local.update(kw)
+            return r.view([local], now).get(key(local))
+
+        info = view(1000)  # first seen disconnected: remember the screen
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 32x20 fish 10 100 5")
+        self.assertTrue(info["lost"])
+        self.assertEqual([p["window_id"] for p in info["panes"]], ["@5"])
+        view(1001, cursor_y="6")  # the prompt settling
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 32x20 fish 10 100 6")
+        self.assertTrue(view(1060)["lost"])
+        # A resize reflows the grid: a new baseline, not the pane being used.
+        self.assertTrue(view(1070, pane_width="40", history_size="8", cursor_y="9")["lost"])
+        self.assertEqual(local["@vtabs-ssh-lost"], "1070 40x20 fish 8 100 9")
+        self.assertTrue(view(1071, cursor_y="7")["lost"])  # prompt redrawn after it
+        self.assertTrue(view(1080)["lost"])
+        rows = vtabs.build([local], local, 40, 20, now=1080, remotes={key(local): info})
+        lines = text(rows)
+        self.assertIn("⇄ box · work", lines[1])
+        self.assertFalse(lines[0].endswith("+") or lines[1].endswith("+"))  # no stale state
+        self.assertIn("box: disconnected", lines[2])
+        self.assertIn("Remote task", lines[3])
+        self.assertEqual([r[1] for r in rows[2:]], [None, None])  # not clickable
+        self.assertIsNone(view(1081, cursor_y="8"))  # used again: forgotten
+        self.assertEqual((local["@vtabs-ssh"], local["@vtabs-ssh-lost"]), ("", ""))
+        self.assertIsNone(view(1090))  # and stays forgotten
+        # Reconnecting tags the pane afresh and drops the lost mark.
+        r.hosts = {local["pane_pid"]: ("box", ("--", "box"))}
+        local.update(pane_current_command="ssh", pane_title="[work:1] x", **{"@vtabs-ssh-lost": "1 x"})
+        self.assertFalse(r.view([local], 1091)[key(local)].get("lost"))
+        self.assertEqual(local["@vtabs-ssh"].split("|")[0::2], ["box", "work"])
+        self.assertNotIn("@vtabs-ssh-lost", local)
+
+    def test_sidebar_with_an_older_snapshot_cannot_drop_the_tree(self):
+        local = self.lost_fixture()
+        store = dict(local)
+        patch.object(vtabs, "tmux", self.fake_options(store)).start()
+        old = dict(local)  # sidebar A's snapshot, before the prompt redraw
+        vtabs.Remotes().view([dict(store)], 1000)  # first sighting
+        new = dict(store, cursor_y="6")  # sidebar B, after the redraw
+        vtabs.Remotes().view([new], 1000)
+        self.assertEqual(store["@vtabs-ssh-lost"], "1000 32x20 fish 10 100 6")
+        old["@vtabs-ssh-lost"] = "1000 32x20 fish 10 100 5"  # what A read earlier
+        vtabs.Remotes().view([old], 1000)  # A's late write must not land
+        self.assertEqual(store["@vtabs-ssh-lost"], "1000 32x20 fish 10 100 6")
+        # Settled: the real screen still matches, so the tree stays.
+        self.assertTrue(vtabs.Remotes().view([dict(store, cursor_y="6")], 1010)[key(local)]["lost"])
+        # A's stale view after settling must not clear it either.
+        vtabs.Remotes().view([old], 1010)
+        self.assertEqual(store["@vtabs-ssh"], "box|box-k|work")
 
     def test_rediscovers_hosts_when_an_ssh_pane_changes_title(self):
         calls = []
