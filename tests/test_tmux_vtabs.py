@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -96,7 +97,7 @@ class LayoutTests(unittest.TestCase):
         )
         self.assertIsNone(vtabs.window_info([pane(sidebar=True)]))
 
-    def test_build_wraps_full_titles_and_marks_current(self):
+    def test_build_truncates_titles_and_marks_current(self):
         title = "Bob inventory, review, and self-improvement"
         panes = [
             pane(pane_id="%0", sidebar=True),
@@ -113,22 +114,29 @@ class LayoutTests(unittest.TestCase):
         rows = vtabs.build(panes, panes[0], 32, 20)
         lines = text(rows)
         self.assertEqual(lines[0], " ▾ main                       ~")
-        self.assertEqual(lines[1], "▌1 Bob inventory, review, and ~")
-        self.assertEqual(lines[2], "▌  self-improvement")
-        self.assertEqual(lines[3], " 2 Sound hooks                +")
-        self.assertEqual([r[1] for r in rows], ["$0", "$0:@1", "$0:@1", "$0:@2"])
-        self.assertEqual([r[2] for r in rows], [False, True, True, False])
+        self.assertEqual(lines[1], "▌1 Bob inventory, review, an… ~")  # never wraps
+        self.assertEqual(lines[2], " 2 Sound hooks                +")
+        self.assertEqual([r[1] for r in rows], ["$0", "$0:@1", "$0:@2"])
+        self.assertEqual([r[2] for r in rows], [False, True, False])
         for line in lines:
             self.assertLessEqual(len(line), 32)
 
-    def test_wide_characters_wrap_by_terminal_cells(self):
+    def test_wide_characters_truncate_by_terminal_cells(self):
         panes = [pane(pane_id="%0", sidebar=True), pane(pane_title="界" * 20, state="done")]
         lines = text(vtabs.build(panes, panes[0], 32, 20))
         for line in lines:
             self.assertLessEqual(vtabs.cells(line), 32)
         self.assertTrue(lines[1].endswith("+"))  # the badge survives
-        self.assertEqual(lines[1].count("界") + lines[2].count("界"), 20)
-        self.assertEqual(vtabs.wrap("ab " + "x" * 9, 4), ["ab x", "xxxx", "xxxx"])
+        self.assertEqual(lines[1].count("界"), 12)
+        self.assertEqual(len(lines), 2)  # one row per window
+
+    def test_pane_count_survives_truncation(self):
+        def row(title):
+            panes = [pane(pane_id="%0", sidebar=True), pane(pane_title=title, state="done", since="880"),
+                     pane(pane_id="%2", pane_active="0"), pane(pane_id="%3", pane_active="0")]
+            return text(vtabs.build(panes, panes[0], 32, 20, now=1000))[1]
+        self.assertEqual(row("Short"), "▌1 Short +2                2m +")  # floats after the title
+        self.assertEqual(row("A much longer title than fits"), "▌1 A much longer titl… +2  2m +")
 
     def test_linked_window_is_listed_in_each_session(self):
         panes = [
@@ -404,6 +412,141 @@ class RemoteTests(unittest.TestCase):
         remotes[key(local)]["failed"] = True
         self.assertIn("box: no answer", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
 
+    def test_ssh_window_is_labelled_by_host_and_session(self):
+        local = pane(pane_current_command="ssh", pane_title="[work:1] ✳ Some remote title")
+        rp = remote_pane(session_name="work", window_id="@5", pane_title="✳ Remote task")
+        remotes = {key(local): {"host": "box", "session": "work", "panes": [rp]}}
+        rows = vtabs.build([local], local, 40, 20, remotes=remotes)
+        self.assertIn("⇄ box · work", text(rows)[1])
+        self.assertIn(vtabs.REMOTE_SGR["live"], rows[1][0][2][1])  # host colour
+
+    def fake_options(self, store):
+        """A tmux stand-in applying set-option (incl. vtabs.set_if) to `store`."""
+        cas = re.compile(r"^#\{\?#\{==:#\{(.+?)\},(.*?)\},(.*?),#\{(.+)\}\}$")
+
+        def tmux(*args):
+            cmd = []
+            for arg in (*args, ";"):
+                if arg != ";":
+                    cmd.append(arg)
+                    continue
+                if cmd[:2] == ["set-option", "-pF"]:
+                    cond, expect, new, _ = cas.match(cmd[5]).groups()
+                    if store.get(cond, "") == expect:
+                        store[cmd[4]] = new
+                elif cmd[:2] == ["set-option", "-p"]:
+                    store[cmd[4]] = cmd[5]
+                elif cmd[:2] == ["set-option", "-pu"]:
+                    store.pop(cmd[4], None)
+                cmd = []
+
+        return tmux
+
+    def lost_fixture(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        rp = remote_pane(session_name="work", window_id="@5", pane_title="✳ Remote task",
+                         state="done", since="900")
+        local = pane(pane_pid="10", pane_current_command="fish", pane_title="fish", history_size="10",
+                     history_bytes="100", cursor_y="5", cursor_x="0", **{"@vtabs-ssh": "box|box-k|work"})
+        patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}).start()
+        self.addCleanup(patch.stopall)
+        cache = vtabs.cache_dir()
+        cache.mkdir(parents=True)
+        (cache / "remote-box-k.tsv").write_text(vtabs.SEP.join(rp.get(f, "") for f in vtabs.FIELDS) + "\n")
+        os.utime(cache / "remote-box-k.tsv", (0, 0))  # long stale: still shown
+        return local
+
+    def test_disconnected_host_keeps_dim_tree_until_pane_is_used(self):
+        local = self.lost_fixture()
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+        r = vtabs.Remotes()
+
+        def view(now, **kw):
+            local.update(kw)
+            return r.view([local], now).get(key(local))
+
+        info = view(1000)  # first seen disconnected: remember the screen
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1000 0 32x20 fish 10 100 5 0")
+        self.assertTrue(info["lost"])
+        self.assertEqual([p["window_id"] for p in info["panes"]], ["@5"])
+        # The tree is kept as it was, even while another pane connected the
+        # same way keeps updating the host's cache.
+        (vtabs.cache_dir() / "remote-box-k.tsv").write_text("")
+        self.assertEqual([p["window_id"] for p in view(1000)["panes"]], ["@5"])
+        view(1001, cursor_y="6")  # the prompt settling
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1000 0 32x20 fish 10 100 6 0")
+        self.assertTrue(view(1060)["lost"])  # baseline after settling
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1000 1 32x20 fish 10 100 6 0")
+        # A resize reflows the grid: a new baseline, not the pane being used.
+        self.assertTrue(view(1070, pane_width="40", history_size="8", cursor_y="9")["lost"])
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1070 0 40x20 fish 8 100 9 0")
+        self.assertTrue(view(1071, cursor_y="7")["lost"])  # prompt redrawn after it
+        self.assertTrue(view(1080)["lost"])
+        # Still the tree kept at the first sighting, not the emptied host cache.
+        self.assertEqual([p["window_id"] for p in view(1080)["panes"]], ["@5"])
+        rows = vtabs.build([local], local, 40, 20, now=1080, remotes={key(local): info})
+        lines = text(rows)
+        self.assertIn("⇄ box · work", lines[1])
+        self.assertFalse(lines[0].endswith("+") or lines[1].endswith("+"))  # no stale state
+        self.assertIn("box: disconnected", lines[2])
+        self.assertIn("Remote task", lines[3])
+        self.assertEqual([r[1] for r in rows[2:]], [None, None])  # not clickable
+        self.assertIsNone(view(1081, cursor_x="9"))  # typing at the prompt: used again
+        self.assertEqual((local["@vtabs-ssh"], local["@vtabs-ssh-lost"]), ("", ""))
+        self.assertIsNone(view(1090))  # and stays forgotten
+        # Reconnecting tags the pane afresh and drops the lost mark.
+        r.hosts = {local["pane_pid"]: ("box", ("--", "box"))}
+        local.update(pane_current_command="ssh", pane_title="[work:1] x", **{"@vtabs-ssh-lost": "1 x"})
+        self.assertFalse(r.view([local], 1091)[key(local)].get("lost"))
+        self.assertEqual(local["@vtabs-ssh"].split("|")[0::2], ["box", "work"])
+        self.assertNotIn("@vtabs-ssh-lost", local)
+
+    def test_sparse_observation_takes_a_baseline_before_counting_use(self):
+        # No client attached: hidden sidebars look every HIDDEN_EVERY seconds.
+        local = self.lost_fixture()
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+        r = vtabs.Remotes()
+        r.view([local], 1000)  # ssh just exited; the prompt is drawn after this
+        local["cursor_y"] = "6"
+        self.assertTrue(r.view([local], 1030)[key(local)]["lost"])  # baseline, not use
+        local["cursor_y"] = "7"
+        self.assertEqual(r.view([local], 1060), {})  # now it is use
+
+    def test_program_started_while_settling_is_use(self):
+        local = self.lost_fixture()
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+        r = vtabs.Remotes()
+        r.view([local], 1000)
+        self.assertTrue(r.view([dict(local, pane_current_command="fish")], 1001)[key(local)]["lost"])
+        self.assertEqual(r.view([dict(local, pane_current_command="vim")], 1001), {})
+        # Already running when first seen: `ssh box; vim`.
+        local = self.lost_fixture()
+        local["pane_id"], local["pane_current_command"] = "%7", "vim"
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+        r = vtabs.Remotes()
+        self.assertTrue(r.view([local], 2000)[key(local)]["lost"])
+        self.assertEqual(r.view([local], 2003), {})
+
+    def test_sidebar_with_an_older_snapshot_cannot_drop_the_tree(self):
+        local = self.lost_fixture()
+        store = dict(local)
+        patch.object(vtabs, "tmux", self.fake_options(store)).start()
+        old = dict(local)  # sidebar A's snapshot, before the prompt redraw
+        vtabs.Remotes().view([dict(store)], 1000)  # first sighting
+        new = dict(store, cursor_y="6")  # sidebar B, after the redraw
+        vtabs.Remotes().view([new], 1000)
+        self.assertEqual(store["@vtabs-ssh-lost"], "1000 1000 0 32x20 fish 10 100 6 0")
+        old["@vtabs-ssh-lost"] = "1000 1000 0 32x20 fish 10 100 5 0"  # what A read earlier
+        vtabs.Remotes().view([old], 1000)  # A's late write must not land
+        self.assertEqual(store["@vtabs-ssh-lost"], "1000 1000 0 32x20 fish 10 100 6 0")
+        vtabs.Remotes().view([dict(store, cursor_y="6")], 1005)  # settled baseline
+        # Settled: the real screen still matches, so the tree stays.
+        self.assertTrue(vtabs.Remotes().view([dict(store, cursor_y="6")], 1010)[key(local)]["lost"])
+        # A's stale view after settling must not clear it either.
+        vtabs.Remotes().view([old], 1010)
+        self.assertEqual(store["@vtabs-ssh"], "box|box-k|work")
+
     def test_rediscovers_hosts_when_an_ssh_pane_changes_title(self):
         calls = []
         fake = lambda panes: calls.append(1) or {"10": (f"host{len(calls)}", ())}  # noqa: E731
@@ -458,16 +601,54 @@ class RemoteTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
                 unittest.mock.patch.object(vtabs, "option", lambda name: ""), \
                 unittest.mock.patch.object(w, "command", lambda: "echo hi; sleep 30 &"):
-            w.maybe_run({}, "sig", "@1")
+            w.maybe_run({}, "sig")
             w.proc.wait(timeout=5)  # sh exits; its sleep keeps stdout open
             start = time.monotonic()
-            w.maybe_run({}, "sig", "@1")  # publish: must not block on the pipe
+            w.maybe_run({}, "sig")  # publish: must not block on the pipe
             self.assertLess(time.monotonic() - start, 1)
-            self.assertEqual([t for t, _ in w.lines(20, "@1")[0]], [" hi"])
+            self.assertEqual([t for t, _ in w.lines(20)[0]], [" hi"])
 
-    def test_widget_output_is_per_window(self):
+    def test_widget_result_collected_late_does_not_overwrite_newer(self):
         w = vtabs.Widget()
-        self.assertNotEqual(w.path("@1"), w.path("@2"))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                unittest.mock.patch.object(vtabs, "option", lambda name: ""), \
+                unittest.mock.patch.object(w, "command", lambda: "echo old"):
+            w.maybe_run({}, "sig")
+            w.proc.wait(timeout=5)
+            w.path().write_text("newer\n")  # another sidebar published meanwhile
+            os.utime(w.path(), (w.started_at + 5, w.started_at + 5))
+            w.maybe_run({}, "sig")  # collect: stale, dropped
+            self.assertEqual(w.path().read_text(), "newer\n")
+            # A run started later wins even if an older one published after it started.
+            w.sig = None
+            w.maybe_run({}, "sig2")
+            w.proc.wait(timeout=5)
+            os.utime(w.path(), (w.started_at - 1, w.started_at - 1))  # older run, finished later
+            w.maybe_run({}, "sig2")
+            self.assertEqual(w.path().read_text(), "old\n")
+            self.assertEqual(w.path().stat().st_mtime, w.started_at)
+
+    def test_first_kept_tree_wins(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+            cache = vtabs.cache_dir()
+            cache.mkdir(parents=True)
+            (cache / "remote-k.tsv").write_text("first")
+            vtabs.snapshot_tree("k", "%1", 1000)
+            (cache / "remote-k.tsv").write_text("later")
+            vtabs.snapshot_tree("k", "%1", 1000)
+            self.assertEqual(vtabs.lost_path("%1", 1000).read_text(), "first")
+            self.assertEqual([f.name for f in cache.glob("*.part")], [])
+
+    def test_widget_output_is_per_server(self):
+        w = vtabs.Widget()
+        with unittest.mock.patch.object(vtabs, "SOCKET", "/tmp/a"):
+            a = w.path()
+        with unittest.mock.patch.object(vtabs, "SOCKET", "/tmp/b"):
+            self.assertNotEqual(a, w.path())
 
     def test_rows_point_back_at_their_own_local_window(self):
         rp = [remote_pane(session_name="w2", window_id="@5", pane_title="✳ T")]
@@ -520,15 +701,15 @@ class WidgetTests(unittest.TestCase):
             "now": now, "width": 40, "limits": {"seven_day_pct": "80.4"},
             "windows": [
                 {"target": "$0:@1", "session": "main", "index": "1", "label": "Older finish",
-                 "state": "seen", "since": str(now - 600), "current": False, "host": None,
+                 "state": "seen", "since": str(now - 600), "host": None,
                  "claude": {"model": "Opus", "context_pct": "27", "cost_usd": "1.50",
                             "cache_expires_at": "0"}},
                 {"target": "$0:@2", "session": "main", "index": "2", "label": "Here",
-                 "state": "working", "since": str(now - 5), "current": True, "host": None,
+                 "state": "working", "since": str(now - 5), "host": None,
                  "claude": {"model": "Opus 5.5", "context_pct": "27", "cost_usd": "7.46",
                             "cache_expires_at": f"{now + 3300}.25"}},
                 {"target": "remote|b|s|@3", "session": "s", "index": "1", "label": "Remote one",
-                 "state": "blocked", "since": str(now - 120), "current": False, "host": "b",
+                 "state": "blocked", "since": str(now - 120), "host": "b",
                  "claude": None},
             ],
         }  # fmt: skip

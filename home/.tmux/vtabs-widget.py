@@ -9,7 +9,9 @@ global numbers (per-session ones are in Claude Code's own statusline):
 
 Replace it with any command: `set -g @vtabs-widget 'my-command'` gets the same
 JSON ({now, width, limits, windows: [{target, session, index, label, state,
-since, current, host, claude}]}) and its stdout lines are shown (SGR colours ok).
+since, host, claude}]}) and its stdout lines are shown (SGR colours ok). The
+output is shared by every sidebar of the tmux server, so it cannot depend on
+which window is shown.
 
 The AW line queries aw-server (AW_URL, default localhost:5600) at most every
 AW_TTL seconds, caching the result; "agents" is focused, not-AFK time on
