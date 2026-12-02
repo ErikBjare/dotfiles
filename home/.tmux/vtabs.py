@@ -394,6 +394,10 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                 index=first["window_index"],
                 bell=first["window_bell_flag"] == "1",
             )
+            if wid in remotes and not info["state"]:
+                # The ssh window shows the remote session's state, also in
+                # its session's header (rolled up below).
+                info.update(remote_state(remotes[wid]))
             sessions.setdefault(first["session_id"], (first, []))[1].append(info)
 
     def layout(collapse):
@@ -413,9 +417,6 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                 idx_w = max(len(w["index"]) for w in wins)
                 for win in wins:
                     sel = win["id"] == key(me)
-                    if win["id"] in remotes and not win["state"]:
-                        # The ssh window shows the remote session's state.
-                        win.update(remote_state(remotes[win["id"]]))
                     out.extend(window_rows(win, sel, idx_w, cols, now))
                     if win["id"] in remotes:
                         out.extend(remote_rows(remotes[win["id"]], sel, idx_w, cols, now, win["id"]))
@@ -975,7 +976,14 @@ class Widget:
             return
         if self.proc:  # finished: publish (stdin is closed: no communicate())
             proc, self.proc = self.proc, None  # reset first: never retried
-            out = proc.stdout.read()
+            # Non-blocking: a background child of the command may still hold
+            # the pipe; take what was written and never wait for it.
+            out = b""
+            try:
+                while chunk := os.read(proc.stdout.fileno(), 65536):
+                    out += chunk
+            except BlockingIOError:
+                pass
             proc.stdout.close()
             if proc.returncode == 0:
                 path = self.path(self.wid)
@@ -1001,6 +1009,7 @@ class Widget:
             cmd, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True,
         )  # fmt: skip
+        os.set_blocking(self.proc.stdout.fileno(), False)
         try:
             self.proc.stdin.write(json.dumps(state).encode())
             self.proc.stdin.close()

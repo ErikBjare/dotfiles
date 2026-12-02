@@ -46,7 +46,10 @@ case "$1" in
             set-option -pu -t "$TMUX_PANE" @cc-model \; \
             set-option -pu -t "$TMUX_PANE" @cc-ctx \; \
             set-option -pu -t "$TMUX_PANE" @cc-cost \; \
-            set-option -pu -t "$TMUX_PANE" @cc-cache-exp ;;
+            set-option -pu -t "$TMUX_PANE" @cc-cache-exp
+        # ...and statusline.py's "already exported" cache for this pane, so
+        # the next session in it exports even if its values are the same.
+        rm -f "${TMPDIR:-/tmp}"/claude-statusline/tmux-*-"${TMUX_PANE#%}".json ;;
     idle | working | waiting | done | blocked | error)
         tmux set-option -pF -t "$TMUX_PANE" @agent-state-since \
             "#{?#{&&:#{==:#{@agent-state},$1},#{@agent-state-since}},#{@agent-state-since},$(date +%s)}" \; \

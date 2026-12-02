@@ -375,8 +375,10 @@ class RemoteTests(unittest.TestCase):
         self.assertTrue(lines[3].endswith("~"))
         self.assertIn("+1 on box: other", lines[4])
         self.assertTrue(lines[4].endswith("!"))
-        # The local ssh window shows the attached remote session's state.
+        # The local ssh window shows the attached remote session's state,
+        # and so does its session header, whether or not the list fits.
         self.assertTrue(lines[1].endswith("~"))
+        self.assertTrue(lines[0].endswith("~"))
         self.assertEqual(rows[2][1], f"remote|box|work|@5|{key(local)}")
         # No answer from the host.
         remotes[key(local)]["panes"] = None
@@ -430,6 +432,20 @@ class RemoteTests(unittest.TestCase):
     def test_remote_target_survives_a_pipe_in_the_session_name(self):
         t = vtabs.remote_target("box", remote_pane(session_name="a|b", window_id="@5"), "$0:@1")
         self.assertEqual(vtabs.parse_remote_target(t), ("box", "a|b", "@5", "$0:@1"))
+
+    def test_widget_read_does_not_wait_for_background_children(self):
+        w = vtabs.Widget()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                unittest.mock.patch.object(vtabs, "option", lambda name: ""), \
+                unittest.mock.patch.object(w, "command", lambda: "echo hi; sleep 30 &"):
+            w.maybe_run({}, "sig", "@1")
+            w.proc.wait(timeout=5)  # sh exits; its sleep keeps stdout open
+            start = time.monotonic()
+            w.maybe_run({}, "sig", "@1")  # publish: must not block on the pipe
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertEqual([t for t, _ in w.lines(20, "@1")[0]], [" hi"])
 
     def test_widget_output_is_per_window(self):
         w = vtabs.Widget()

@@ -201,6 +201,10 @@ class SinceTests(unittest.TestCase):
         # SessionEnd clears them, so a shell left in the pane shows no Claude line.
         subprocess.run(["sh", str(self.HOOK), "clear"], env=env, input="", check=True)
         self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@cc-model}#{@cc-ctx}"), "")
+        # A new session in the same pane with the same values exports again.
+        subprocess.run(["python3", str(script)], input=json.dumps(data), env=env,
+                       capture_output=True, text=True, check=True)  # fmt: skip
+        self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@cc-model}"), "Opus")
 
     @unittest.skipUnless(shutil.which("lsof"), "lsof not installed")
     def test_stop_with_background_work_is_waiting(self):
