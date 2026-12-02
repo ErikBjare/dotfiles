@@ -61,7 +61,11 @@ def agents(state):
     if sessions:
         cost = sum(number(w["claude"].get("cost_usd")) or 0 for w in sessions)
         noun = "session" if len(sessions) == 1 else "sessions"
-        spent = f" ${cost:.0f}" if cost >= 1 else f" ${cost:.2f}" if cost else ""  # never "$0"
+        # Whole dollars, cents below $1; a non-zero spend never reads as "$0".
+        spent = (
+            "" if not cost else " <$0.01" if cost < 0.005
+            else f" ${cost:.2f}" if cost < 1 else f" ${cost:.0f}"
+        )  # fmt: skip
         parts.append(c(DIM, f"{len(sessions)} {noun}{spent}"))
     for name in ("working", "waiting"):
         n = sum(1 for w in state["windows"] if w["state"] == name)

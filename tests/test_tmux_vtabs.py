@@ -509,7 +509,8 @@ class WidgetTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
         widget = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(widget)
-        for cost, want in [("0.40", "1 session $0.40"), ("0", "1 session"), ("12.6", "1 session $13")]:
+        for cost, want in [("0.40", "1 session $0.40"), ("0", "1 session"), ("12.6", "1 session $13"),
+                           ("0.003", "1 session <$0.01"), ("0.006", "1 session $0.01")]:
             state = {"windows": [{"state": "seen", "claude": {"cost_usd": cost}}]}
             self.assertEqual(vtabs.SGR.sub("", widget.agents(state)), want, cost)
 
