@@ -6,6 +6,7 @@ client through a pty. No live tmux is touched.
 """
 
 import fcntl
+import importlib.util
 import json
 import os
 import pty
@@ -503,6 +504,14 @@ class WidgetTests(unittest.TestCase):
         rows = text(vtabs.build(panes, panes[0], 32, 4, widget=widget))
         self.assertEqual(rows[1:], ["▌1 One", "", "w1"])
         self.assertNotIn("w1", text(vtabs.build(panes, panes[0], 32, 3, widget=widget)))
+
+    def test_widget_cost_never_rounds_to_zero(self):
+        spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
+        widget = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(widget)
+        for cost, want in [("0.40", "1 session $0.40"), ("0", "1 session"), ("12.6", "1 session $13")]:
+            state = {"windows": [{"state": "seen", "claude": {"cost_usd": cost}}]}
+            self.assertEqual(vtabs.SGR.sub("", widget.agents(state)), want, cost)
 
     def test_default_widget_script(self):
         now = 10_000
