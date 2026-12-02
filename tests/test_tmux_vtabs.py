@@ -6,6 +6,7 @@ client through a pty. No live tmux is touched.
 """
 
 import fcntl
+import importlib.util
 import json
 import os
 import pty
@@ -504,6 +505,15 @@ class WidgetTests(unittest.TestCase):
         self.assertEqual(rows[1:], ["▌1 One", "", "w1"])
         self.assertNotIn("w1", text(vtabs.build(panes, panes[0], 32, 3, widget=widget)))
 
+    def test_widget_cost_never_rounds_to_zero(self):
+        spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
+        widget = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(widget)
+        for cost, want in [("0.40", "1 session $0.40"), ("0", "1 session"), ("12.6", "1 session $13"),
+                           ("0.003", "1 session <$0.01"), ("0.006", "1 session $0.01")]:
+            state = {"windows": [{"state": "seen", "claude": {"cost_usd": cost}}]}
+            self.assertEqual(vtabs.SGR.sub("", widget.agents(state)), want, cost)
+
     def test_default_widget_script(self):
         now = 10_000
         state = {
@@ -529,11 +539,7 @@ class WidgetTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         ).stdout  # fmt: skip
         plain = [vtabs.SGR.sub("", line) for line in out.splitlines()]
-        self.assertEqual(plain, [
-            "recent 2m ! Remote one · 10m + Older finish",
-            "Opus 5.5 · ctx 27% · $7.46 · cache 55m",
-            "open $8.96 · 7d 80% · ~1",
-        ])  # AW unreachable: no AW line  # fmt: skip
+        self.assertEqual(plain, ["7d 80% · 2 sessions $9 · 1 working"])  # AW unreachable: no AW line  # fmt: skip
 
 
 class InputTests(unittest.TestCase):
