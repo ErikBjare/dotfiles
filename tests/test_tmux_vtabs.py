@@ -96,7 +96,7 @@ class LayoutTests(unittest.TestCase):
         )
         self.assertIsNone(vtabs.window_info([pane(sidebar=True)]))
 
-    def test_build_wraps_full_titles_and_marks_current(self):
+    def test_build_truncates_titles_and_marks_current(self):
         title = "Bob inventory, review, and self-improvement"
         panes = [
             pane(pane_id="%0", sidebar=True),
@@ -113,22 +113,29 @@ class LayoutTests(unittest.TestCase):
         rows = vtabs.build(panes, panes[0], 32, 20)
         lines = text(rows)
         self.assertEqual(lines[0], " ▾ main                       ~")
-        self.assertEqual(lines[1], "▌1 Bob inventory, review, and ~")
-        self.assertEqual(lines[2], "▌  self-improvement")
-        self.assertEqual(lines[3], " 2 Sound hooks                +")
-        self.assertEqual([r[1] for r in rows], ["$0", "$0:@1", "$0:@1", "$0:@2"])
-        self.assertEqual([r[2] for r in rows], [False, True, True, False])
+        self.assertEqual(lines[1], "▌1 Bob inventory, review, an… ~")  # never wraps
+        self.assertEqual(lines[2], " 2 Sound hooks                +")
+        self.assertEqual([r[1] for r in rows], ["$0", "$0:@1", "$0:@2"])
+        self.assertEqual([r[2] for r in rows], [False, True, False])
         for line in lines:
             self.assertLessEqual(len(line), 32)
 
-    def test_wide_characters_wrap_by_terminal_cells(self):
+    def test_wide_characters_truncate_by_terminal_cells(self):
         panes = [pane(pane_id="%0", sidebar=True), pane(pane_title="界" * 20, state="done")]
         lines = text(vtabs.build(panes, panes[0], 32, 20))
         for line in lines:
             self.assertLessEqual(vtabs.cells(line), 32)
         self.assertTrue(lines[1].endswith("+"))  # the badge survives
-        self.assertEqual(lines[1].count("界") + lines[2].count("界"), 20)
-        self.assertEqual(vtabs.wrap("ab " + "x" * 9, 4), ["ab x", "xxxx", "xxxx"])
+        self.assertEqual(lines[1].count("界"), 12)
+        self.assertEqual(len(lines), 2)  # one row per window
+
+    def test_pane_count_survives_truncation(self):
+        def row(title):
+            panes = [pane(pane_id="%0", sidebar=True), pane(pane_title=title, state="done", since="880"),
+                     pane(pane_id="%2", pane_active="0"), pane(pane_id="%3", pane_active="0")]
+            return text(vtabs.build(panes, panes[0], 32, 20, now=1000))[1]
+        self.assertEqual(row("Short"), "▌1 Short +2                2m +")  # floats after the title
+        self.assertEqual(row("A much longer title than fits"), "▌1 A much longer titl… +2  2m +")
 
     def test_linked_window_is_listed_in_each_session(self):
         panes = [
@@ -404,6 +411,64 @@ class RemoteTests(unittest.TestCase):
         remotes[key(local)]["failed"] = True
         self.assertIn("box: no answer", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
 
+    def test_ssh_window_is_labelled_by_host_and_session(self):
+        local = pane(pane_current_command="ssh", pane_title="[work:1] ✳ Some remote title")
+        rp = remote_pane(session_name="work", window_id="@5", pane_title="✳ Remote task")
+        remotes = {key(local): {"host": "box", "session": "work", "panes": [rp]}}
+        rows = vtabs.build([local], local, 40, 20, remotes=remotes)
+        self.assertIn("⇄ box · work", text(rows)[1])
+        self.assertIn(vtabs.REMOTE_SGR["live"], rows[1][0][2][1])  # host colour
+
+    def test_disconnected_host_keeps_dim_tree_until_pane_is_used(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        rp = remote_pane(session_name="work", window_id="@5", pane_title="✳ Remote task",
+                         state="done", since="900")
+        local = pane(pane_pid="10", pane_current_command="fish", pane_title="fish", history_size="10",
+                     history_bytes="100", cursor_y="5", **{"@vtabs-ssh": "box|box-k|work"})
+        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                unittest.mock.patch.object(vtabs, "tmux") as tmux:
+            cache = vtabs.cache_dir()
+            cache.mkdir(parents=True)
+            (cache / "remote-box-k.tsv").write_text(
+                vtabs.SEP.join(rp.get(f, "") for f in vtabs.FIELDS) + "\n")
+            os.utime(cache / "remote-box-k.tsv", (0, 0))  # long stale: still shown
+            r = vtabs.Remotes()
+
+            def view(now, **kw):
+                local.update(kw)
+                tmux.reset_mock()
+                return r.view([local], now).get(key(local))
+
+            info = view(1000)  # first seen disconnected: remember the screen
+            tmux.assert_called_once_with("set-option", "-p", "-t", "%1", "@vtabs-ssh-lost",
+                                         "1000 fish 10 100 5")
+            self.assertTrue(info["lost"])
+            self.assertEqual([p["window_id"] for p in info["panes"]], ["@5"])
+            local["@vtabs-ssh-lost"] = "1000 fish 10 100 5"
+            info = view(1001, cursor_y="6")  # the prompt settling
+            self.assertEqual(tmux.call_args.args[-1], "1000 fish 10 100 6")
+            local["@vtabs-ssh-lost"] = "1000 fish 10 100 6"
+            self.assertTrue(view(1060)["lost"])
+            tmux.assert_not_called()
+            rows = vtabs.build([local], local, 40, 20, now=1060, remotes={key(local): info})
+            lines = text(rows)
+            self.assertIn("⇄ box · work", lines[1])
+            self.assertFalse(lines[0].endswith("+") or lines[1].endswith("+"))  # no stale state
+            self.assertIn("box: disconnected", lines[2])
+            self.assertIn("Remote task", lines[3])
+            self.assertEqual([r[1] for r in rows[2:]], [None, None])  # not clickable
+            self.assertIsNone(view(1061, cursor_y="7"))  # used again: forgotten
+            self.assertIn("@vtabs-ssh", tmux.call_args.args)
+            # Reconnecting tags the pane afresh and drops the lost mark.
+            r.hosts = {local["pane_pid"]: ("box", ("--", "box"))}
+            local.update(pane_current_command="ssh", pane_title="[work:1] x")
+            tmux.reset_mock()
+            self.assertFalse(r.view([local], 1062)[key(local)].get("lost"))
+            args = tmux.call_args.args
+            self.assertEqual(args[args.index("@vtabs-ssh") + 1].split("|")[0::2], ["box", "work"])
+            self.assertIn("@vtabs-ssh-lost", args)
+
     def test_rediscovers_hosts_when_an_ssh_pane_changes_title(self):
         calls = []
         fake = lambda panes: calls.append(1) or {"10": (f"host{len(calls)}", ())}  # noqa: E731
@@ -458,16 +523,19 @@ class RemoteTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
                 unittest.mock.patch.object(vtabs, "option", lambda name: ""), \
                 unittest.mock.patch.object(w, "command", lambda: "echo hi; sleep 30 &"):
-            w.maybe_run({}, "sig", "@1")
+            w.maybe_run({}, "sig")
             w.proc.wait(timeout=5)  # sh exits; its sleep keeps stdout open
             start = time.monotonic()
-            w.maybe_run({}, "sig", "@1")  # publish: must not block on the pipe
+            w.maybe_run({}, "sig")  # publish: must not block on the pipe
             self.assertLess(time.monotonic() - start, 1)
-            self.assertEqual([t for t, _ in w.lines(20, "@1")[0]], [" hi"])
+            self.assertEqual([t for t, _ in w.lines(20)[0]], [" hi"])
 
-    def test_widget_output_is_per_window(self):
+    def test_widget_output_is_per_server(self):
         w = vtabs.Widget()
-        self.assertNotEqual(w.path("@1"), w.path("@2"))
+        with unittest.mock.patch.object(vtabs, "SOCKET", "/tmp/a"):
+            a = w.path()
+        with unittest.mock.patch.object(vtabs, "SOCKET", "/tmp/b"):
+            self.assertNotEqual(a, w.path())
 
     def test_rows_point_back_at_their_own_local_window(self):
         rp = [remote_pane(session_name="w2", window_id="@5", pane_title="✳ T")]

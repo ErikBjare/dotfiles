@@ -72,8 +72,8 @@ Test the parser with `python3 -m unittest discover -s tests`.
 `home/.tmux/vtabs.py` (+ `vtabs.conf`) is a Herdr-inspired sidebar without the
 runtime: a narrow pane on the left of every window listing sessions and windows.
 Each window is labelled with the full title of its most urgent agent pane (a
-Claude Code session name, say), wrapped onto a second line instead of cut, and
-carries the rolled-up agent state from the badges above (`!` blocked, `x` error,
+Claude Code session name, say) on one line, cut with `…` before a `+N` pane
+count, and carries the rolled-up agent state from the badges above (`!` blocked, `x` error,
 `~` working, `+` done, `.` idle). Shell panes show their directory, since their
 titles are stale.
 
@@ -88,11 +88,19 @@ columns (32). Closing a window's last real pane closes the window.
 
 Each sidebar highlights its own window, so it is already drawn when its window
 comes into view and switching never waits on a redraw. A sidebar wakes on its
-window's `wait-for` channel, polls once a second while visible and sleeps
-otherwise; keys and clicks go to the running process. The only state is the
+window's `wait-for` channel, polls once a second while visible and repaints
+every 30 s while hidden, so the frame tmux shows on a switch is current; keys and clicks go to the running process. The only state is the
 `@vtabs-enabled` option, and tmux-resurrect restores sidebars as sidebars. One
 sidebar per window keeps pane widths stable when switching windows, at ~15 MB
 RSS per window for its Python process. `prefix+w` also shows full agent titles.
+
+A window running `ssh` into a host's tmux is labelled `⇄ host · session` in its
+own colour, with the remote session's windows nested under it (polled every 5 s
+over the pane's own ssh options and a separate ControlMaster, only while a
+sidebar is visible). When ssh exits, the last tree seen stays, dimmed, under
+`↳ host: disconnected` until the pane is used again or reconnects. The bottom
+rows show `@vtabs-widget` output (default `vtabs-widget.py`: 7-day limit, open
+Claude sessions and their spend, ActivityWatch time today).
 
 ## tmux session saves
 
