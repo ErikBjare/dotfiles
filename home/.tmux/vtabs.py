@@ -1065,13 +1065,19 @@ def lost_path(pane, at):
 
 def snapshot_tree(ckey, pane, at):
     """Copy the host's cache for a pane that just disconnected: another pane
-    connected the same way keeps updating the shared one. Old copies go."""
+    connected the same way keeps updating the shared one. The first copy
+    wins (a hard link fails if one exists). Old copies go."""
     try:
         data = (cache_dir() / f"remote-{ckey}.tsv").read_bytes()
         dest = lost_path(pane, at)
         tmp = dest.with_name(f"{dest.name}.{os.getpid()}.part")
         tmp.write_bytes(data)
-        os.replace(tmp, dest)
+        try:
+            os.link(tmp, dest)
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
         for old in cache_dir().glob("remote-lost-*.tsv"):
             if at - old.stat().st_mtime > 7 * 86400:
                 old.unlink(missing_ok=True)
@@ -1114,6 +1120,7 @@ class Widget:
         self.proc = None
         self.sig = None
         self.started = 0.0
+        self.started_at = 0.0
 
     def command(self):
         cmd = option("@vtabs-widget")
@@ -1151,8 +1158,12 @@ class Widget:
             except BlockingIOError:
                 pass
             proc.stdout.close()
-            if proc.returncode == 0:
-                path = self.path()
+            path = self.path()
+            try:  # collected late (hidden meanwhile): a newer run has published
+                stale = path.stat().st_mtime > self.started_at
+            except OSError:
+                stale = False
+            if proc.returncode == 0 and not stale:
                 # Per-process temp name: sidebars of other clients or servers
                 # may publish at the same moment.
                 tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
@@ -1170,7 +1181,7 @@ class Widget:
         if not cmd:
             return
         cache_dir().mkdir(parents=True, exist_ok=True)
-        self.sig, self.started = sig, now
+        self.sig, self.started, self.started_at = sig, now, time.time()
         self.proc = subprocess.Popen(
             cmd, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True,

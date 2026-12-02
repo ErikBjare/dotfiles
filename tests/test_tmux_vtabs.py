@@ -601,6 +601,33 @@ class RemoteTests(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 1)
             self.assertEqual([t for t, _ in w.lines(20)[0]], [" hi"])
 
+    def test_widget_result_collected_late_does_not_overwrite_newer(self):
+        w = vtabs.Widget()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                unittest.mock.patch.object(vtabs, "option", lambda name: ""), \
+                unittest.mock.patch.object(w, "command", lambda: "echo old"):
+            w.maybe_run({}, "sig")
+            w.proc.wait(timeout=5)
+            w.path().write_text("newer\n")  # another sidebar published meanwhile
+            os.utime(w.path(), (w.started_at + 5, w.started_at + 5))
+            w.maybe_run({}, "sig")  # collect: stale, dropped
+            self.assertEqual(w.path().read_text(), "newer\n")
+
+    def test_first_kept_tree_wins(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+            cache = vtabs.cache_dir()
+            cache.mkdir(parents=True)
+            (cache / "remote-k.tsv").write_text("first")
+            vtabs.snapshot_tree("k", "%1", 1000)
+            (cache / "remote-k.tsv").write_text("later")
+            vtabs.snapshot_tree("k", "%1", 1000)
+            self.assertEqual(vtabs.lost_path("%1", 1000).read_text(), "first")
+            self.assertEqual([f.name for f in cache.glob("*.part")], [])
+
     def test_widget_output_is_per_server(self):
         w = vtabs.Widget()
         with unittest.mock.patch.object(vtabs, "SOCKET", "/tmp/a"):
