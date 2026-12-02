@@ -40,6 +40,12 @@
 [merge]
 	autoStash = false
 
+[rerere]
+	# Record conflict resolutions and replay them when the same conflict
+	# recurs (repeated rebases, cherry-picked stacks). autoupdate stays off
+	# so a replayed resolution is left unstaged for review.
+	enabled = true
+
 [color]
 	ui = true
 
