@@ -499,6 +499,14 @@ def remote_target(host, pane, local=""):
     return f"remote|{host}|{pane['session_name']}|{pane['window_id']}|{local}"
 
 
+def parse_remote_target(target):
+    """(host, session, window id, local) of a remote_target. Split from the
+    right: a remote session name may contain "|", the ids and host cannot."""
+    _, host, rest = target.split("|", 2)
+    session, wid, local = rest.rsplit("|", 2)
+    return host, session, wid, local
+
+
 def remote_rows(info, selected, idx_w, cols, now, local=""):
     """Rows nested under a local ssh window: the remote session it shows,
     then one summary row for the host's other sessions."""
@@ -662,7 +670,7 @@ class Sidebar:
                 target = rows[action[1]][1]
                 self.back()  # the click focused this sidebar; undo that
                 if target.startswith("remote|"):
-                    local = target.split("|", 4)[4]
+                    local = parse_remote_target(target)[3]
                     if local in self.remotes:
                         remote_select(target, self.remotes[local]["conn"])
                     if local and local != key(self.me):
@@ -916,7 +924,7 @@ class Remotes:
 
 def remote_select(target, conn):
     """Select a remote window (from a remote_target) over the pane's connection."""
-    _, _, session, wid, _ = target.split("|", 4)
+    _, session, wid, _ = parse_remote_target(target)
     subprocess.Popen(
         ssh_command(conn, f"tmux select-window -t {shlex.quote(session + ':' + wid)}"),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

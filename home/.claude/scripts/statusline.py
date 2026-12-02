@@ -303,7 +303,9 @@ def export_tmux(data: dict) -> None:
         "@cc-model": (data.get("model") or {}).get("display_name") or "",
         "@cc-ctx": whole(ctx.get("used_percentage")),
         "@cc-cost": f"{usd:.2f}" if isinstance(usd, (int, float)) else "",
-        "@cc-cache-exp": whole(pc.get("expires_at")) if pc.get("warm") else "0",
+        # "" = no cache info yet (as cache_info shows nothing); "0" = cold.
+        "@cc-cache-exp": (whole(pc.get("expires_at")) if pc.get("warm") else "0")
+        if pc.get("caching_observed") else "",
     }
     glob = {"@cc-7d": whole(seven.get("used_percentage")), "@cc-7d-reset": whole(seven.get("resets_at"))}
     glob = {k: v for k, v in glob.items() if v}

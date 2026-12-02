@@ -427,6 +427,10 @@ class RemoteTests(unittest.TestCase):
             state = vtabs.widget_state([live, ended], live, {}, 0)
         self.assertEqual([bool(w["claude"]) for w in state["windows"]], [True, False])
 
+    def test_remote_target_survives_a_pipe_in_the_session_name(self):
+        t = vtabs.remote_target("box", remote_pane(session_name="a|b", window_id="@5"), "$0:@1")
+        self.assertEqual(vtabs.parse_remote_target(t), ("box", "a|b", "@5", "$0:@1"))
+
     def test_widget_output_is_per_window(self):
         w = vtabs.Widget()
         self.assertNotEqual(w.path("@1"), w.path("@2"))
