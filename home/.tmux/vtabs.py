@@ -1003,14 +1003,19 @@ class Remotes:
     def lost(self, p, now):
         """The disconnected view of a tagged pane, or None once it is used again."""
         host, ckey, session = (p["@vtabs-ssh"].split("|", 2) + ["", ""])[:3]
-        mark = " ".join(
+        # Size first: a resize reflows the grid (history_size, cursor_y) and
+        # the shell redraws its prompt, which is not the pane being used.
+        size = f"{p.get('pane_width', '')}x{p.get('pane_height', '')}"
+        screen = " ".join(
             p.get(f, "") for f in ("pane_current_command", "history_size", "history_bytes", "cursor_y")
         )
         at, _, seen = p.get("@vtabs-ssh-lost", "").partition(" ")
-        if not at.isdigit() or (now - int(at) < LOST_SETTLE and seen != mark):
-            first = at if at.isdigit() else str(now)
-            tmux("set-option", "-p", "-t", p["pane_id"], "@vtabs-ssh-lost", f"{first} {mark}")
-        elif seen != mark:
+        seen_size, _, seen_screen = seen.partition(" ")
+        if not at.isdigit() or seen_size != size:  # (re)baseline, settle again
+            tmux("set-option", "-p", "-t", p["pane_id"], "@vtabs-ssh-lost", f"{now} {size} {screen}")
+        elif seen_screen != screen and now - int(at) < LOST_SETTLE:
+            tmux("set-option", "-p", "-t", p["pane_id"], "@vtabs-ssh-lost", f"{at} {size} {screen}")
+        elif seen_screen != screen:
             tmux(
                 "set-option", "-pu", "-t", p["pane_id"], "@vtabs-ssh", ";",
                 "set-option", "-pu", "-t", p["pane_id"], "@vtabs-ssh-lost",

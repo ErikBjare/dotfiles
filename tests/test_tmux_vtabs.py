@@ -442,29 +442,36 @@ class RemoteTests(unittest.TestCase):
 
             info = view(1000)  # first seen disconnected: remember the screen
             tmux.assert_called_once_with("set-option", "-p", "-t", "%1", "@vtabs-ssh-lost",
-                                         "1000 fish 10 100 5")
+                                         "1000 32x20 fish 10 100 5")
             self.assertTrue(info["lost"])
             self.assertEqual([p["window_id"] for p in info["panes"]], ["@5"])
-            local["@vtabs-ssh-lost"] = "1000 fish 10 100 5"
+            local["@vtabs-ssh-lost"] = "1000 32x20 fish 10 100 5"
             info = view(1001, cursor_y="6")  # the prompt settling
-            self.assertEqual(tmux.call_args.args[-1], "1000 fish 10 100 6")
-            local["@vtabs-ssh-lost"] = "1000 fish 10 100 6"
+            self.assertEqual(tmux.call_args.args[-1], "1000 32x20 fish 10 100 6")
+            local["@vtabs-ssh-lost"] = "1000 32x20 fish 10 100 6"
             self.assertTrue(view(1060)["lost"])
             tmux.assert_not_called()
-            rows = vtabs.build([local], local, 40, 20, now=1060, remotes={key(local): info})
+            # A resize reflows the grid: a new baseline, not the pane being used.
+            self.assertTrue(view(1070, pane_width="40", history_size="8", cursor_y="9")["lost"])
+            self.assertEqual(tmux.call_args.args[-1], "1070 40x20 fish 8 100 9")
+            local["@vtabs-ssh-lost"] = "1070 40x20 fish 8 100 9"
+            self.assertTrue(view(1071, cursor_y="7")["lost"])  # prompt redrawn after it
+            local["@vtabs-ssh-lost"] = "1070 40x20 fish 8 100 7"
+            rows = vtabs.build([local], local, 40, 20, now=1080, remotes={key(local): info})
             lines = text(rows)
             self.assertIn("⇄ box · work", lines[1])
             self.assertFalse(lines[0].endswith("+") or lines[1].endswith("+"))  # no stale state
             self.assertIn("box: disconnected", lines[2])
             self.assertIn("Remote task", lines[3])
             self.assertEqual([r[1] for r in rows[2:]], [None, None])  # not clickable
-            self.assertIsNone(view(1061, cursor_y="7"))  # used again: forgotten
+            self.assertTrue(view(1080)["lost"])
+            self.assertIsNone(view(1081, cursor_y="8"))  # used again: forgotten
             self.assertIn("@vtabs-ssh", tmux.call_args.args)
             # Reconnecting tags the pane afresh and drops the lost mark.
             r.hosts = {local["pane_pid"]: ("box", ("--", "box"))}
             local.update(pane_current_command="ssh", pane_title="[work:1] x")
             tmux.reset_mock()
-            self.assertFalse(r.view([local], 1062)[key(local)].get("lost"))
+            self.assertFalse(r.view([local], 1082)[key(local)].get("lost"))
             args = tmux.call_args.args
             self.assertEqual(args[args.index("@vtabs-ssh") + 1].split("|")[0::2], ["box", "work"])
             self.assertIn("@vtabs-ssh-lost", args)
