@@ -1033,8 +1033,12 @@ class Remotes:
             tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {now} 0 {size} {screen}"))
         elif settled == "1":
             used = seen_screen != screen
-        elif command not in SHELLS and command != seen_screen.split(" ", 1)[0]:
-            used = True  # a program started while settling: no prompt redraw
+        elif command not in SHELLS and (
+            command != seen_screen.split(" ", 1)[0] or now - int(since) >= LOST_SETTLE
+        ):
+            # A program started while settling, or was already running when
+            # first seen (a shell's prompt helpers take milliseconds).
+            used = True
         elif now - int(since) >= LOST_SETTLE:
             tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {since} 1 {size} {screen}"))
         elif seen_screen != screen:
@@ -1159,7 +1163,9 @@ class Widget:
                 pass
             proc.stdout.close()
             path = self.path()
-            try:  # collected late (hidden meanwhile): a newer run has published
+            # Published files carry their run's start time as mtime, so a run
+            # started later wins whatever order they finish in.
+            try:
                 stale = path.stat().st_mtime > self.started_at
             except OSError:
                 stale = False
@@ -1169,6 +1175,7 @@ class Widget:
                 tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
                 try:
                     tmp.write_bytes(out)
+                    os.utime(tmp, (self.started_at, self.started_at))
                     os.replace(tmp, path)
                 except OSError:
                     tmp.unlink(missing_ok=True)

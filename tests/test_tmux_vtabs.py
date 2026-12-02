@@ -520,6 +520,13 @@ class RemoteTests(unittest.TestCase):
         r.view([local], 1000)
         self.assertTrue(r.view([dict(local, pane_current_command="fish")], 1001)[key(local)]["lost"])
         self.assertEqual(r.view([dict(local, pane_current_command="vim")], 1001), {})
+        # Already running when first seen: `ssh box; vim`.
+        local = self.lost_fixture()
+        local["pane_id"], local["pane_current_command"] = "%7", "vim"
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+        r = vtabs.Remotes()
+        self.assertTrue(r.view([local], 2000)[key(local)]["lost"])
+        self.assertEqual(r.view([local], 2003), {})
 
     def test_sidebar_with_an_older_snapshot_cannot_drop_the_tree(self):
         local = self.lost_fixture()
@@ -614,6 +621,14 @@ class RemoteTests(unittest.TestCase):
             os.utime(w.path(), (w.started_at + 5, w.started_at + 5))
             w.maybe_run({}, "sig")  # collect: stale, dropped
             self.assertEqual(w.path().read_text(), "newer\n")
+            # A run started later wins even if an older one published after it started.
+            w.sig = None
+            w.maybe_run({}, "sig2")
+            w.proc.wait(timeout=5)
+            os.utime(w.path(), (w.started_at - 1, w.started_at - 1))  # older run, finished later
+            w.maybe_run({}, "sig2")
+            self.assertEqual(w.path().read_text(), "old\n")
+            self.assertEqual(w.path().stat().st_mtime, w.started_at)
 
     def test_first_kept_tree_wins(self):
         tmp = tempfile.mkdtemp()
