@@ -467,7 +467,7 @@ class RemoteTests(unittest.TestCase):
             return r.view([local], now).get(key(local))
 
         info = view(1000)  # first seen disconnected: remember the screen
-        self.assertEqual(local["@vtabs-ssh-lost"], "1000 0 32x20 fish 10 100 5")
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1000 0 32x20 fish 10 100 5")
         self.assertTrue(info["lost"])
         self.assertEqual([p["window_id"] for p in info["panes"]], ["@5"])
         # The tree is kept as it was, even while another pane connected the
@@ -475,14 +475,16 @@ class RemoteTests(unittest.TestCase):
         (vtabs.cache_dir() / "remote-box-k.tsv").write_text("")
         self.assertEqual([p["window_id"] for p in view(1000)["panes"]], ["@5"])
         view(1001, cursor_y="6")  # the prompt settling
-        self.assertEqual(local["@vtabs-ssh-lost"], "1000 0 32x20 fish 10 100 6")
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1000 0 32x20 fish 10 100 6")
         self.assertTrue(view(1060)["lost"])  # baseline after settling
-        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1 32x20 fish 10 100 6")
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1000 1 32x20 fish 10 100 6")
         # A resize reflows the grid: a new baseline, not the pane being used.
         self.assertTrue(view(1070, pane_width="40", history_size="8", cursor_y="9")["lost"])
-        self.assertEqual(local["@vtabs-ssh-lost"], "1070 0 40x20 fish 8 100 9")
+        self.assertEqual(local["@vtabs-ssh-lost"], "1000 1070 0 40x20 fish 8 100 9")
         self.assertTrue(view(1071, cursor_y="7")["lost"])  # prompt redrawn after it
         self.assertTrue(view(1080)["lost"])
+        # Still the tree kept at the first sighting, not the emptied host cache.
+        self.assertEqual([p["window_id"] for p in view(1080)["panes"]], ["@5"])
         rows = vtabs.build([local], local, 40, 20, now=1080, remotes={key(local): info})
         lines = text(rows)
         self.assertIn("⇄ box · work", lines[1])
@@ -519,10 +521,10 @@ class RemoteTests(unittest.TestCase):
         vtabs.Remotes().view([dict(store)], 1000)  # first sighting
         new = dict(store, cursor_y="6")  # sidebar B, after the redraw
         vtabs.Remotes().view([new], 1000)
-        self.assertEqual(store["@vtabs-ssh-lost"], "1000 0 32x20 fish 10 100 6")
-        old["@vtabs-ssh-lost"] = "1000 0 32x20 fish 10 100 5"  # what A read earlier
+        self.assertEqual(store["@vtabs-ssh-lost"], "1000 1000 0 32x20 fish 10 100 6")
+        old["@vtabs-ssh-lost"] = "1000 1000 0 32x20 fish 10 100 5"  # what A read earlier
         vtabs.Remotes().view([old], 1000)  # A's late write must not land
-        self.assertEqual(store["@vtabs-ssh-lost"], "1000 0 32x20 fish 10 100 6")
+        self.assertEqual(store["@vtabs-ssh-lost"], "1000 1000 0 32x20 fish 10 100 6")
         vtabs.Remotes().view([dict(store, cursor_y="6")], 1005)  # settled baseline
         # Settled: the real screen still matches, so the tree stays.
         self.assertTrue(vtabs.Remotes().view([dict(store, cursor_y="6")], 1010)[key(local)]["lost"])

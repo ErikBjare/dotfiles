@@ -1003,9 +1003,10 @@ class Remotes:
     def lost(self, p, now):
         """The disconnected view of a tagged pane, or None once it is used again.
 
-        @vtabs-ssh-lost is "AT SETTLED SIZE SCREEN": first sighting, whether
-        a baseline was taken after LOST_SETTLE (the shell's redraw is done),
-        and the pane's size and screen then. Only a screen change after that
+        @vtabs-ssh-lost is "FIRST SINCE SETTLED SIZE SCREEN": the first
+        sighting (names the kept tree), when settling (re)started, whether a
+        baseline was taken LOST_SETTLE after that (the shell's redraw is
+        done), and the pane's size and screen then. Only a screen change after that
         baseline, at the same size, is the pane being used. Sidebars observe
         sparsely (hidden ones every HIDDEN_EVERY s), so the baseline is one
         observation, not a deadline.
@@ -1021,19 +1022,19 @@ class Remotes:
             p.get(f, "") for f in ("pane_current_command", "history_size", "history_bytes", "cursor_y")
         ))  # fmt: skip
         old = p.get("@vtabs-ssh-lost", "")
-        at, settled, seen_size, seen_screen = (old.split(" ", 3) + ["", "", ""])[:4]
+        first, since, settled, seen_size, seen_screen = (old.split(" ", 4) + [""] * 4)[:5]
         pane = p["pane_id"]
-        if not at.isdigit():  # first sighting: keep the tree as it was
+        if not (first.isdigit() and since.isdigit()):  # first sighting: keep the tree
             snapshot_tree(ckey, pane, now)
-            tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{now} 0 {size} {screen}"))
-            at = str(now)
-        elif seen_size != size:  # resized: settle again
-            tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{now} 0 {size} {screen}"))
+            first = str(now)
+            tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{now} {now} 0 {size} {screen}"))
+        elif seen_size != size:  # resized: settle again, same kept tree
+            tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {now} 0 {size} {screen}"))
         elif settled != "1":
-            if now - int(at) >= LOST_SETTLE:
-                tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{at} 1 {size} {screen}"))
+            if now - int(since) >= LOST_SETTLE:
+                tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {since} 1 {size} {screen}"))
             elif seen_screen != screen:
-                tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{at} 0 {size} {screen}"))
+                tmux(*set_if(pane, "@vtabs-ssh-lost", old, f"{first} {since} 0 {size} {screen}"))
         elif seen_screen != screen:
             # Clear the tag first, while the lost mark still proves it current.
             tmux(
@@ -1041,7 +1042,7 @@ class Remotes:
                 ";", *set_if(pane, "@vtabs-ssh-lost", old, ""),
             )  # fmt: skip
             return None
-        tree = lost_path(pane, at)
+        tree = lost_path(pane, first)
         panes = load_remote(host, now, tree.stem.removeprefix("remote-"), stale_ok=True)
         if panes is None:  # copy missing (e.g. no cache then): the host's own
             panes = load_remote(host, now, ckey, stale_ok=True)
