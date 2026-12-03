@@ -410,7 +410,11 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                 idx_w = max(len(w["index"]) for w in wins)
                 for win in wins:
                     sel = win["id"] == key(me)
-                    out.extend(window_rows(win, sel, idx_w, cols, now))
+                    remote = remotes.get(win["id"])
+                    # Inside an ssh window, the remote window shown is the
+                    # selection; its local parent gets a softer highlight.
+                    inner = sel and remote and remote_active(remote)
+                    out.extend(window_rows(win, "parent" if inner else sel, idx_w, cols, now))
                     if win["id"] in remotes:
                         out.extend(remote_rows(remotes[win["id"]], sel, idx_w, cols, now, win["id"]))
         return out
@@ -526,9 +530,11 @@ def remote_rows(info, selected, idx_w, cols, now, local=""):
             others.setdefault(first["session_name"], []).append(win["state"])
             continue
         win.update(id=remote_target(host, first, local), index="↳" + first["window_index"], bell=False)
-        for segs, _, _ in window_rows(win, False, idx_w + 2, cols, now):
-            segs[1] = (segs[1][0], "38;5;242")  # dim nested index
-            out.append((segs, win["id"], False))
+        hit = bool(selected) and wid.rsplit(":", 1)[-1] == remote_active(info)
+        for segs, _, _ in window_rows(win, hit, idx_w + 2, cols, now):
+            if not hit:
+                segs[1] = (segs[1][0], "38;5;242")  # dim nested index
+            out.append((segs, win["id"], hit))
     if others:
         names = " ".join(others)
         state = rollup(st for states in others.values() for st in states)
@@ -540,8 +546,21 @@ def remote_rows(info, selected, idx_w, cols, now, local=""):
 REMOTE_SGR = {"live": "38;5;116", "lost": "38;5;244"}  # ssh window labels
 
 
+def remote_active(info):
+    """Window id of the remote session's current window: what the local ssh
+    pane shows. None while disconnected or unknown."""
+    if info.get("lost") or not info["panes"]:
+        return None
+    return next((
+        p["window_id"] for p in info["panes"]
+        if p["session_name"] == info["session"] and p["window_active"] == "1" and not p["sidebar"]
+    ), None)  # fmt: skip
+
+
 def window_rows(win, selected, idx_w, cols, now=0):
-    """One row per window: titles never wrap; a cut title keeps its +N."""
+    """One row per window: titles never wrap; a cut title keeps its +N.
+    `selected` is True, False or "parent" (an ssh window whose remote window
+    is the selection: a softer highlight, see paint)."""
     idx_sgr = "38;5;203" if win["bell"] else "38;5;245"
     text_sgr = REMOTE_SGR.get(win.get("remote"), "38;5;255" if selected else "38;5;252")
     if selected:
@@ -556,7 +575,7 @@ def window_rows(win, selected, idx_w, cols, now=0):
     glyph, colour = BADGES.get(win["state"], (" ", 0))
     fresh = win["state"] in ATTENTION  # blocked/error/unseen done
     segs = [
-        ("▌" if selected else " ", "38;5;39" if selected else ""),
+        ("▌" if selected else " ", "38;5;67" if selected == "parent" else "38;5;39" if selected else ""),
         (win["index"].rjust(idx_w), idx_sgr),
         (" " + label, text_sgr),
         (extra, "38;5;242"),
@@ -571,7 +590,10 @@ def window_rows(win, selected, idx_w, cols, now=0):
 def paint(rows, cols, focused):
     lines = []
     for segs, _, selected in rows:
-        base = ("48;5;31" if focused else "48;5;25") if selected else "48;5;233"
+        if selected == "parent":
+            base = "48;5;236"
+        else:
+            base = ("48;5;31" if focused else "48;5;25") if selected else "48;5;233"
         line = f"\x1b[0;{base}m"
         used = 0
         for text, sgr in segs:
@@ -1100,13 +1122,37 @@ def set_if(pane, name, old, new, when=None):
 
 
 def remote_select(target, conn):
-    """Select a remote window (from a remote_target) over the pane's connection."""
-    _, session, wid, _ = parse_remote_target(target)
+    """Select a remote window (from a remote_target) over the pane's connection.
+
+    The host's cache is updated at once, so the highlight follows the click
+    in every sidebar (the next poll confirms it) instead of up to
+    REMOTE_EVERY seconds later."""
+    host, session, wid, _ = parse_remote_target(target)
+    mark_remote_active(conn_key(host, conn), session, wid)
     subprocess.Popen(
         ssh_command(conn, f"tmux select-window -t {shlex.quote(session + ':' + wid)}"),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )  # fmt: skip
+
+
+def mark_remote_active(ckey, session, wid):
+    """Make `wid` the current window of `session` in a host's cache file."""
+    path = cache_dir() / f"remote-{ckey}.tsv"
+    i_s, i_w, i_a = (FIELDS.index(f) for f in ("session_name", "window_id", "window_active"))
+    try:
+        lines = path.read_text().splitlines()
+        out = []
+        for line in lines:
+            values = line.split(SEP)
+            if len(values) == len(FIELDS) and values[i_s] == session:
+                values[i_a] = "1" if values[i_w] == wid else "0"
+            out.append(SEP.join(values))
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
+        tmp.write_text("".join(line + "\n" for line in out))
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- widget
