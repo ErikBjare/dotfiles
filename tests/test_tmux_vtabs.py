@@ -547,6 +547,52 @@ class RemoteTests(unittest.TestCase):
         vtabs.Remotes().view([old], 1010)
         self.assertEqual(store["@vtabs-ssh"], "box|box-k|work")
 
+    def test_shown_remote_window_is_the_selection(self):
+        local = pane(pane_current_command="ssh", pane_title="[work:2] x")
+        rpanes = [
+            remote_pane(session_name="work", window_id="@5", window_index="1", window_active="0",
+                        pane_title="✳ One"),
+            remote_pane(session_name="work", window_id="@6", window_index="2", pane_id="%9",
+                        window_active="1", pane_title="✳ Two"),
+            remote_pane(session_name="other", window_id="@7", window_index="1", pane_id="%8",
+                        window_active="1"),
+        ]  # fmt: skip
+        remotes = {key(local): {"host": "box", "session": "work", "panes": rpanes}}
+        rows = vtabs.build([local], local, 40, 20, remotes=remotes)
+        self.assertEqual([r[2] for r in rows[:4]], [False, "parent", False, True])
+        self.assertIn("Two", text(rows)[3])
+        frame = vtabs.paint(rows, 40, False)
+        self.assertIn("48;5;236", frame)  # the parent's softer background
+        # Another window shown: nothing under the ssh window is highlighted.
+        other = pane(window_id="@2", window_index="2", pane_id="%2", sidebar=True, window_active="0")
+        rows = vtabs.build([local, other], other, 40, 20, remotes=remotes)
+        self.assertFalse(any(r[2] for r in rows[1:5]))
+        # Unknown remote state: the ssh window itself is the selection.
+        remotes[key(local)]["panes"] = None
+        rows = vtabs.build([local], local, 40, 20, remotes=remotes)
+        self.assertIs(rows[1][2], True)
+
+    def test_click_marks_remote_window_current_at_once(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        rows = [
+            remote_pane(session_name="work", window_id="@5", window_active="1"),
+            remote_pane(session_name="work", window_id="@6", window_active="0", pane_id="%9"),
+            remote_pane(session_name="other", window_id="@6", window_active="1", pane_id="%8"),
+        ]
+        conn = ("--", "box")
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                patch.object(vtabs.subprocess, "Popen") as popen:
+            cache = vtabs.cache_dir()
+            cache.mkdir(parents=True)
+            path = cache / f"remote-{vtabs.conn_key('box', conn)}.tsv"
+            path.write_text("".join(vtabs.SEP.join(r.get(f, "") for f in vtabs.FIELDS) + "\n" for r in rows))
+            vtabs.remote_select("remote|box|work|@6|$0:@1", conn)
+            got = vtabs.load_remote("box", time.time(), vtabs.conn_key("box", conn))
+        self.assertEqual([(p["session_name"], p["window_id"], p["window_active"]) for p in got],
+                         [("work", "@5", "0"), ("work", "@6", "1"), ("other", "@6", "1")])
+        self.assertIn("select-window -t work:@6", popen.call_args.args[0][-1])
+
     def test_rediscovers_hosts_when_an_ssh_pane_changes_title(self):
         calls = []
         fake = lambda panes: calls.append(1) or {"10": (f"host{len(calls)}", ())}  # noqa: E731
