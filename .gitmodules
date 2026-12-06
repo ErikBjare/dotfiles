@@ -19,3 +19,6 @@
 [submodule "home/.tmux/plugins/tmux-continuum"]
 	path = home/.tmux/plugins/tmux-continuum
 	url = https://github.com/tmux-plugins/tmux-continuum
+[submodule "home/.tmux/plugins/rex-process-tree"]
+	path = home/.tmux/plugins/rex-process-tree
+	url = https://github.com/iloveitaly/rex-process-tree.git
