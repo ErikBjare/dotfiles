@@ -431,8 +431,8 @@ class RemoteTests(unittest.TestCase):
         other = [remote_pane(session_name="ops", window_id="@9", pane_id="%9", pane_pid="9")]
         remotes = {
             key(a): {"host": "box", "conn": ("--", "box"), "session": "work", "panes": host},
-            # Another way to reach the same server (its own, slightly older poll).
-            key(b): {"host": "box", "conn": ("-A", "--", "me@box"), "session": "erb",
+            # Another way (an alias) to reach the same server: its own, slightly older poll.
+            key(b): {"host": "box-alias", "conn": ("-A", "--", "me@box-alias"), "session": "erb",
                      "panes": host[1:]},
             key(c): {"host": "gone", "session": "ops", "panes": other, "lost": True},
         }  # fmt: skip

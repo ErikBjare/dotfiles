@@ -565,22 +565,26 @@ def remote_elsewhere(remotes):
     """{label: {session: (windows, state)}} for remote sessions that no local
     ssh window shows, from the hosts' live polls.
 
-    One group per remote tmux server. Polls of one host that share a pane
-    pid (unique per machine) are the same server, however ssh was invoked
-    (ssh box, ssh me@box, ssh -A box, an alias); me@box and you@box running
-    their own servers stay apart. The label is the host, or the ssh
-    destination when two servers share a host name.
+    One group per remote tmux server. Polls that share a pane (its pid,
+    unique per machine, with pane id and session) are the same server,
+    however ssh was invoked (ssh box, ssh me@box, ssh -A box, any alias);
+    me@box and you@box running their own servers stay apart. The label is
+    the host, or the ssh destination when two servers share a host name.
     """
-    servers = []  # [host, pids, polls]
+    servers = []  # [host, pane keys, polls]
     for info in remotes.values():
         if info.get("lost") or not info["panes"]:
             continue
-        pids = {p["pane_pid"] for p in info["panes"] if p.get("pane_pid")}
+        pids = {
+            (p["pane_pid"], p["pane_id"], p["session_name"])
+            for p in info["panes"] if p.get("pane_pid")
+        }
         group = [info["host"], pids, [info]]
-        for other in [s for s in servers if s[0] == info["host"] and s[1] & pids]:
+        for other in [s for s in servers if s[1] & pids]:
             servers.remove(other)
+            group[0] = other[0]  # named as first seen
             group[1] |= other[1]
-            group[2] += other[2]
+            group[2] = other[2] + group[2]
         servers.append(group)
     names = [host for host, _, _ in servers]
     out = {}
