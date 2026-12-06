@@ -802,7 +802,12 @@ class StallTests(unittest.TestCase):
         self.assertFalse(run([side, lost], 1010))  # another sidebar checked just now
         self.assertTrue(run([side, lost], 2000))
         self.assertFalse(run([side, lost], 2030))  # once per HEAL_EVERY per server
-        self.assertTrue(run([side, lost], 2061))
+        # Still missing after a try (e.g. too narrow to split): back off.
+        self.assertFalse(run([side, lost], 2061))
+        lost2 = pane(pane_id="%4", window_id="@4")
+        self.assertTrue(run([side, lost, lost2], 2062))  # a new loss: try again
+        self.assertFalse(run([side, lost, lost2], 2200))
+        self.assertTrue(run([side, lost, lost2], 2663))
 
 
 class ProcsTests(unittest.TestCase):

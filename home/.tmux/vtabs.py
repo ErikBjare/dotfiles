@@ -997,6 +997,7 @@ class Sidebar:
 
 HIDDEN_EVERY = 30  # seconds between repaints of a hidden sidebar
 HEAL_EVERY = 60  # seconds between re-adding missing sidebars (any sidebar, per server)
+HEAL_RETRY = 600  # the same windows still missing after a try (e.g. too narrow)
 REMOTE_EVERY = 5  # seconds between polls of one host, while a sidebar is visible
 REMOTE_STALE = 60  # older results count as no answer
 REDISCOVER = 60  # seconds between re-reading which host each ssh pane is on
@@ -1035,20 +1036,24 @@ def heal(panes, now):
     Every sidebar checks, hidden ones too: the visible window's own sidebar
     is the likeliest to be gone (it polls most). At most one ensure() per
     HEAL_EVERY per server, and none when only zoomed windows lack one
-    (ensure() skips them: splitting would unzoom).
+    (ensure() skips them: splitting would unzoom). The same windows missing
+    again after a try (e.g. too narrow to split) wait HEAL_RETRY instead.
     """
     missing = set(missing_sidebars(panes))
     if not missing:
         return
     server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
     stamp = cache_dir() / f"heal-{server}"
+    key = " ".join(sorted(missing))
     try:
-        if now - stamp.stat().st_mtime < HEAL_EVERY:
+        tried = stamp.read_text()
+        wait = HEAL_RETRY if tried == key else HEAL_EVERY
+        if now - stamp.stat().st_mtime < wait:
             return
     except OSError:
         pass
     cache_dir().mkdir(parents=True, exist_ok=True)
-    stamp.touch()
+    stamp.write_text(key)
     os.utime(stamp, (now, now))
     zoomed = tmux("list-windows", "-a", "-F", "#{window_id} #{window_zoomed_flag}").stdout
     if not missing <= {line.split()[0] for line in zoomed.splitlines() if line.endswith(" 1")}:
