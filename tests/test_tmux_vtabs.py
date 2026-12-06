@@ -434,6 +434,20 @@ class RemoteTests(unittest.TestCase):
             key(c): {"host": "gone", "session": "ops", "panes": other, "lost": True},
         }
         self.assertEqual(vtabs.remote_elsewhere(remotes), {"box": {"scout": (2, "done")}})
+        # Same host name, other user: another tmux server, its own group.
+        d = pane(pane_id="%4", window_id="@4", window_index="4", pane_current_command="ssh")
+        theirs = [
+            remote_pane(session_name="work", window_id="@5"),  # same ids, other server
+            remote_pane(session_name="scout", window_id="@7", pane_id="%7"),
+        ]
+        two = {
+            key(a): {"host": "box", "conn": ("--", "me@box"), "session": "work", "panes": host},
+            key(d): {"host": "box", "conn": ("--", "you@box"), "session": "scout", "panes": theirs},
+        }
+        self.assertEqual(vtabs.remote_elsewhere(two), {
+            "me@box": {"erb": (1, ""), "scout": (2, "done")},
+            "you@box": {"work": (1, "")},
+        })
         lines = text(vtabs.build([a, b, c], a, 40, 30, now=1000, remotes=remotes))
         self.assertEqual(sum("scout" in line for line in lines), 1)
         self.assertFalse(any("▾ ⇄ gone" in line for line in lines))  # lost: no fresh poll

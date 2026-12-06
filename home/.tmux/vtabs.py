@@ -562,27 +562,39 @@ def remote_rows(info, selected, idx_w, cols, now, local=""):
 
 
 def remote_elsewhere(remotes):
-    """{host: {session: (windows, state)}} for remote sessions that no local
-    ssh window shows, from the hosts' live polls."""
-    shown, found = {}, {}
+    """{label: {session: (windows, state)}} for remote sessions that no local
+    ssh window shows, from the hosts' live polls.
+
+    One group per tmux server, i.e. per host and ssh options (me@h and you@h
+    are different servers). The label is the host, or the ssh destination
+    and options when two servers share a host name.
+    """
+    shown, found, hosts = {}, {}, {}
     for info in remotes.values():
         if info.get("lost") or info["panes"] is None:
             continue
-        host = info["host"]
-        shown.setdefault(host, set()).add(info["session"])
+        server = (info["host"], tuple(info.get("conn") or ()))
+        hosts[server] = info["host"]
+        shown.setdefault(server, set()).add(info["session"])
         for wpanes in windows(info["panes"], per_session=True).values():
             win = window_info(wpanes)
             if win:
-                session = found.setdefault(host, {}).setdefault(wpanes[0]["session_name"], {})
+                session = found.setdefault(server, {}).setdefault(wpanes[0]["session_name"], {})
                 session[wpanes[0]["window_id"]] = win["state"]
-    return {
-        host: {
+    names = [hosts[server] for server in found]
+    out = {}
+    for server, sessions in found.items():
+        rest = {
             name: (len(wins), rollup(wins.values()))
-            for name, wins in sessions.items() if name not in shown[host]
+            for name, wins in sessions.items() if name not in shown[server]
         }
-        for host, sessions in found.items()
-        if set(sessions) - shown[host]
-    }
+        if rest:
+            host, conn = server
+            label = host
+            if names.count(host) > 1 and conn:
+                label = " ".join(a for a in conn if a != "--")
+            out[label] = rest
+    return out
 
 
 def proc_rows(win, idx_w):
