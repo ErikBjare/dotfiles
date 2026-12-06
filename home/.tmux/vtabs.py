@@ -565,15 +565,15 @@ def remote_elsewhere(remotes):
     """{label: {session: (windows, state)}} for remote sessions that no local
     ssh window shows, from the hosts' live polls.
 
-    One group per tmux server, i.e. per host and ssh options (me@h and you@h
-    are different servers). The label is the host, or the ssh destination
-    and options when two servers share a host name.
+    One group per tmux server (remote_server(): me@h and you@h differ, ssh -A
+    h and ssh h do not). The label is the host, or user@host:port when two
+    servers share a host name.
     """
     shown, found, hosts = {}, {}, {}
     for info in remotes.values():
         if info.get("lost") or info["panes"] is None:
             continue
-        server = (info["host"], tuple(info.get("conn") or ()))
+        server = remote_server(info)
         hosts[server] = info["host"]
         shown.setdefault(server, set()).add(info["session"])
         for wpanes in windows(info["panes"], per_session=True).values():
@@ -589,12 +589,30 @@ def remote_elsewhere(remotes):
             for name, wins in sessions.items() if name not in shown[server]
         }
         if rest:
-            host, conn = server
+            host, user, port = server
             label = host
-            if names.count(host) > 1 and conn:
-                label = " ".join(a for a in conn if a != "--")
+            if names.count(host) > 1:  # e.g. me@box and you@box
+                label = (f"{user}@" if user else "") + host + (f":{port}" if port else "")
             out[label] = rest
     return out
+
+
+def remote_server(info):
+    """(host, user, port): which tmux server an ssh window reaches. Other
+    ssh options (-A, -X, -i, -J) reach the same one."""
+    conn = list(info.get("conn") or ())
+    user = port = ""
+    if "--" in conn:
+        dest = conn[conn.index("--") + 1 :][:1]
+        if dest and "@" in dest[0]:
+            user = dest[0].rsplit("@", 1)[0]
+        conn = conn[: conn.index("--")]
+    for opt, value in zip(conn, conn[1:]):
+        if opt == "-l" and not user:
+            user = value
+        elif opt == "-p":
+            port = "" if value == "22" else value
+    return info["host"], user, port
 
 
 def proc_rows(win, idx_w):

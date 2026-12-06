@@ -448,6 +448,17 @@ class RemoteTests(unittest.TestCase):
             "me@box": {"erb": (1, ""), "scout": (2, "done")},
             "you@box": {"work": (1, "")},
         })
+        # Options that reach the same server (-A, -i, -p 22) do not split it.
+        same = {
+            key(a): {"host": "box", "conn": ("-A", "--", "box"), "session": "work", "panes": host},
+            key(b): {"host": "box", "conn": ("-p", "22", "-i", "k", "--", "box"),
+                     "session": "erb", "panes": host},
+        }  # fmt: skip
+        self.assertEqual(vtabs.remote_elsewhere(same), {"box": {"scout": (2, "done")}})
+        self.assertEqual(
+            vtabs.remote_server({"host": "h", "conn": ("-l", "u", "-p", "2222", "--", "h")}),
+            ("h", "u", "2222"),
+        )
         lines = text(vtabs.build([a, b, c], a, 40, 30, now=1000, remotes=remotes))
         self.assertEqual(sum("scout" in line for line in lines), 1)
         self.assertFalse(any("▾ ⇄ gone" in line for line in lines))  # lost: no fresh poll
