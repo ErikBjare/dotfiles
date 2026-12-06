@@ -1575,7 +1575,9 @@ def render():
                 if bar.visible():  # e.g. agy exited (it has no session-end hook)
                     if not watching:
                         at_shell.clear()  # hidden meanwhile: unseen changes, time afresh
-                    clear_stale(bar.panes, now, at_shell, bar.procs, scan.mtime or 0)
+                    # Only a fresh scan counts as evidence (view() returns {} when stale).
+                    fresh = scan.mtime if scan.mtime and now - scan.mtime <= PROC_STALE else 0
+                    clear_stale(bar.panes, now, at_shell, bar.procs, fresh)
                 watching = bar.visible()
             except Exception:
                 bar.remotes, bar.widget, bar.procs = {}, [], {}
