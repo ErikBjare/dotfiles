@@ -1,0 +1,96 @@
+"""Links and screenshots across ssh panes (home/.tmux/remote.py)."""
+
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "home/.tmux"))
+import remote  # noqa: E402
+
+
+class UrlTests(unittest.TestCase):
+    def test_urls_in_a_line(self):
+        found = [u for _, _, u in remote.urls_in(
+            "see https://example.com/a?b=1, then (http://x.org/p) and localhost:5173/app. "
+            "Wiki: https://en.wikipedia.org/wiki/Foo_(bar) 0.0.0.0:8000"
+        )]  # fmt: skip
+        self.assertEqual(found, [
+            "https://example.com/a?b=1",
+            "http://x.org/p",
+            "localhost:5173/app",
+            "https://en.wikipedia.org/wiki/Foo_(bar)",
+            "0.0.0.0:8000",
+        ])  # fmt: skip
+        self.assertEqual(remote.urls_in("port 8000, a/b:c, http:// alone"), [])
+
+    def test_url_at_position_and_across_wrapped_lines(self):
+        width = 20
+        url = "http://localhost:5173/some/long/path"
+        lines = ["open " + url[:15], url[15:35], url[35:] + " ok", "plain"]
+        self.assertEqual(len(lines[0]), width)
+        self.assertEqual(remote.url_at(lines, 0, 7, width), url)  # first part
+        self.assertEqual(remote.url_at(lines, 2, 0, width), url)  # last part
+        self.assertIsNone(remote.url_at(lines, 0, 1, width))  # "open"
+        self.assertIsNone(remote.url_at(lines, 3, 1, width))
+        self.assertIsNone(remote.url_at(lines, 9, 1, width))
+
+    def test_local_url_forwards_only_a_remote_loopback(self):
+        ssh = ("box", ("--", "box"))
+        self.assertEqual(
+            remote.local_url("localhost:5173/x", ssh), ("http://localhost:5173/x", ("127.0.0.1", 5173))
+        )
+        self.assertEqual(remote.local_url("https://0.0.0.0/x", ssh)[1], ("127.0.0.1", 443))
+        self.assertEqual(remote.local_url("http://[::1]:8080/", ssh)[1], ("::1", 8080))
+        self.assertIsNone(remote.local_url("http://localhost:5173/", None)[1])  # local pane
+        self.assertIsNone(remote.local_url("https://example.com/", ssh)[1])
+        self.assertIsNone(remote.local_url("file://localhost/etc/hosts", ssh)[1])
+
+    def test_rewrite_port(self):
+        self.assertEqual(
+            remote.rewrite_port("http://0.0.0.0:5173/a?b#c", 6001), "http://localhost:6001/a?b#c"
+        )
+        self.assertEqual(remote.rewrite_port("http://u:p@localhost/x", 6002), "http://u:p@localhost:6002/x")
+
+
+class OpenTests(unittest.TestCase):
+    def run_open(self, url, ssh, client_remote=False):
+        calls = []
+
+        def fake_tmux(*args):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(remote, "pane_remote", return_value=ssh), \
+                patch.object(remote, "forward", return_value=6001) as fwd, \
+                patch.object(remote, "client_is_remote", return_value=client_remote), \
+                patch.object(remote, "tmux", side_effect=fake_tmux), \
+                patch.object(remote.subprocess, "Popen") as popen:  # fmt: skip
+            remote.open_url("%1", url)
+        opened = popen.call_args.args[0][-1] if popen.called else None
+        return opened, fwd.call_args, calls
+
+    def test_remote_localhost_is_forwarded_then_opened_here(self):
+        ssh = ("box", ("-p", "2222", "--", "me@box"))
+        opened, fwd, _ = self.run_open("localhost:5173/app", ssh)
+        self.assertEqual(opened, "http://localhost:6001/app")
+        self.assertEqual(fwd.args, ("box", ("-p", "2222", "--", "me@box"), "127.0.0.1", 5173))
+
+    def test_other_urls_open_as_they_are(self):
+        opened, fwd, _ = self.run_open("https://example.com/", ("box", ("--", "box")))
+        self.assertEqual(opened, "https://example.com/")
+        self.assertIsNone(fwd)
+        opened, fwd, _ = self.run_open("http://localhost:8000/", None)  # a local pane
+        self.assertEqual(opened, "http://localhost:8000/")
+        self.assertIsNone(fwd)
+
+    def test_a_remote_client_gets_the_url_on_its_clipboard(self):
+        opened, _, calls = self.run_open("https://example.com/", None, client_remote=True)
+        self.assertIsNone(opened)
+        self.assertIn(("set-buffer", "-w", "https://example.com/"), calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

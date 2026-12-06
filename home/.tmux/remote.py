@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Links and screenshots across ssh panes (bound in remote.conf).
+
+    remote.py SOCKET click PANE X Y      open the URL at a pane position
+    remote.py SOCKET urls PANE           pick a URL from the pane (fzf), open it
+    remote.py SOCKET open PANE URL       open URL as seen from PANE
+    remote.py SOCKET paste-image PANE    clipboard image -> file where PANE runs,
+                                         and type its path
+
+A pane running ssh shows the remote host's screen, so its localhost is the
+remote one: opening http://localhost:5173 from it first forwards that port
+over ssh (the pane's own ssh options; the same local port if free), then
+opens the forwarded URL here. A client attached over ssh (or from a phone)
+gets the URL copied to its clipboard instead: a browser here is not theirs.
+"""
+
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import vtabs  # noqa: E402  (ssh target discovery and options, cache dir)
+
+URL = re.compile(
+    r"""(?:https?://|file://)[^\s<>"'`]+"""
+    r"""|(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d+(?:/[^\s<>"'`]*)?"""
+)
+TRAILING = ".,;:!?)]}'\""  # sentence punctuation after a URL is not part of it
+LOOPBACK = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"}
+FORWARD_WAIT = 8  # seconds for a new ssh forward to listen
+
+
+def tmux(*args):
+    return vtabs.tmux(*args)
+
+
+def message(text):
+    tmux("display-message", text)
+
+
+# ---------------------------------------------------------------- finding URLs
+
+
+def urls_in(text):
+    """(start, end, url) for each URL in a line, trailing punctuation cut
+    (a closing bracket stays when the URL opened one)."""
+    found = []
+    for m in URL.finditer(text):
+        url, end = m.group(), m.end()
+        while url and url[-1] in TRAILING:
+            if url[-1] == ")" and url.count("(") >= url.count(")"):
+                break
+            url, end = url[:-1], end - 1
+        if url:
+            found.append((m.start(), end, url))
+    return found
+
+
+def url_at(lines, row, col, width):
+    """The URL under (row, col) of the visible lines, if any. Lines filled to
+    the pane's width wrap on into the next one, so a URL may span them.
+    (Columns assume one cell per character: wide characters shift them.)"""
+    if not 0 <= row < len(lines):
+        return None
+    first = row
+    while first > 0 and len(lines[first - 1]) >= width:
+        first -= 1
+    last = row
+    while last + 1 < len(lines) and len(lines[last]) >= width:
+        last += 1
+    joined = "".join(lines[first : last + 1])
+    offset = sum(len(line) for line in lines[first:row]) + col
+    for start, end, url in urls_in(joined):
+        if start <= offset < end:
+            return url
+    return None
+
+
+def pane_lines(pane):
+    out = tmux("capture-pane", "-p", "-t", pane).stdout
+    return out.split("\n")
+
+
+# ---------------------------------------------------------------- where a pane runs
+
+
+def pane_remote(pane):
+    """(host, conn) when the pane runs ssh, else None."""
+    fmt = "#{pane_pid}\t#{pane_current_command}"
+    pid, _, cmd = tmux("display-message", "-p", "-t", pane, fmt).stdout.strip().partition("\t")
+    if cmd != "ssh":  # mosh has no port forwarding
+        return None
+    found = vtabs.ssh_children([{"pane_pid": pid, "pane_current_command": cmd}])
+    return found.get(pid)
+
+
+def client_is_remote():
+    """Whether the client using this pane reached tmux over ssh (or mosh):
+    its process descends from sshd/mosh-server. Then a browser here is not
+    the user's."""
+    pid = tmux("display-message", "-p", "#{client_pid}").stdout.strip()
+    table = subprocess.run(
+        ["ps", "-ax", "-o", "pid=,ppid=,comm="], capture_output=True, text=True
+    ).stdout
+    parent, name = {}, {}
+    for line in table.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3:
+            parent[fields[0]], name[fields[0]] = fields[1], os.path.basename(fields[2])
+    seen = set()
+    while pid and pid not in seen and pid in parent:
+        seen.add(pid)
+        if name[pid].startswith(("sshd", "mosh-server")):
+            return True
+        pid = parent[pid]
+    return False
+
+
+# ---------------------------------------------------------------- forwards
+
+
+def free(port):
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def listening(port):
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def forwards_path():
+    return vtabs.cache_dir() / "forwards.json"
+
+
+def load_forwards():
+    try:
+        return json.loads(forwards_path().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def forward(host, conn, rhost, rport):
+    """Local port forwarding to rhost:rport on the remote side; an existing
+    forward of ours is reused. Raises RuntimeError when ssh fails."""
+    key = f"{vtabs.conn_key(host, conn)}|{rhost}|{rport}"
+    table = load_forwards()
+    entry = table.get(key)
+    if entry and alive(entry["pid"]) and listening(entry["lport"]):
+        return entry["lport"]
+    lport = rport if rport >= 1024 and free(rport) else 0
+    if not lport:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            lport = s.getsockname()[1]
+    argv = [
+        "ssh", "-N", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+        "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
+        "-o", "RemoteCommand=none", "-o", "RequestTTY=no",
+        # Its own connection: a shared ControlMaster exits with its last
+        # session and would take the forward with it.
+        "-o", "ControlMaster=no", "-o", "ControlPath=none",
+        "-L", f"127.0.0.1:{lport}:{rhost}:{rport}",
+        *conn,
+    ]  # fmt: skip
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE, start_new_session=True,
+    )  # fmt: skip
+    deadline = time.monotonic() + FORWARD_WAIT
+    while not listening(lport):
+        if proc.poll() is not None:
+            err = proc.stderr.read().decode(errors="replace").strip().splitlines()
+            raise RuntimeError(err[-1] if err else f"ssh exited {proc.returncode}")
+        if time.monotonic() > deadline:
+            proc.kill()
+            raise RuntimeError("ssh forward timed out")
+        time.sleep(0.1)
+    proc.stderr.close()
+    table = {k: v for k, v in load_forwards().items() if alive(v["pid"])}
+    table[key] = {"pid": proc.pid, "lport": lport, "host": host, "rport": rport}
+    vtabs.cache_dir().mkdir(parents=True, exist_ok=True)
+    tmp = forwards_path().with_suffix(f".{os.getpid()}")
+    tmp.write_text(json.dumps(table, indent=1))
+    os.replace(tmp, forwards_path())
+    return lport
+
+
+# ---------------------------------------------------------------- opening
+
+
+def normalize(url):
+    """A bare localhost:5173/x gets a scheme."""
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", url):
+        url = "http://" + url
+    return url
+
+
+def local_url(url, remote):
+    """(url to open here, (rhost, rport) to forward or None)."""
+    url = normalize(url)
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if not remote or host not in LOOPBACK or parts.scheme not in ("http", "https", "ws", "wss"):
+        return url, None
+    rport = parts.port or (443 if parts.scheme in ("https", "wss") else 80)
+    rhost = "127.0.0.1" if host in ("0.0.0.0", "localhost") else host.strip("[]")
+    return url, (rhost, rport)
+
+
+def rewrite_port(url, lport):
+    parts = urllib.parse.urlsplit(url)
+    netloc = f"localhost:{lport}"
+    if parts.username or parts.password:
+        netloc = parts.netloc.rsplit("@", 1)[0] + "@" + netloc
+    return urllib.parse.urlunsplit(parts._replace(netloc=netloc))
+
+
+def open_url(pane, url):
+    remote = pane_remote(pane)
+    url, target = local_url(url, remote)
+    if target:
+        host, conn = remote
+        try:
+            lport = forward(host, conn, *target)
+        except RuntimeError as e:
+            message(f"forward {host}:{target[1]} failed: {e}")
+            return
+        url = rewrite_port(url, lport)
+        note = f" (forwarded {host}:{target[1]})"
+    else:
+        note = ""
+    if client_is_remote():
+        tmux("set-buffer", "-w", url)  # to the client's clipboard (OSC 52)
+        message(f"copied {url}{note}")
+        return
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    subprocess.Popen(
+        [opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )  # fmt: skip
+    message(f"opened {url}{note}")
+
+
+def click(pane, x, y, link=""):
+    """A double-click at (x, y): open the hyperlink there (OSC 8, e.g. from
+    Claude Code), else the URL in the text."""
+    width = int(tmux("display-message", "-p", "-t", pane, "#{pane_width}").stdout.strip() or 0)
+    url = link or url_at(pane_lines(pane), int(y), int(x), width)
+    if url:
+        open_url(pane, url)
+
+
+def urls(pane):
+    """Pick one of the pane's URLs (newest first) in fzf; runs in a popup."""
+    lines = tmux("capture-pane", "-p", "-J", "-S", "-2000", "-t", pane).stdout.splitlines()
+    seen, items = set(), []
+    for line in reversed(lines):
+        for _, _, url in reversed(urls_in(line)):
+            if url not in seen:
+                seen.add(url)
+                items.append(url)
+    if not items:
+        message("no URLs in this pane")
+        return
+    pick = subprocess.run(
+        ["fzf", "--no-sort", "--prompt", "open> "], input="\n".join(items),
+        stdout=subprocess.PIPE, text=True,
+    ).stdout.strip()  # fmt: skip
+    if pick:
+        open_url(pane, pick)
+
+
+# ---------------------------------------------------------------- screenshots
+
+
+def clipboard_png(dest):
+    """Write the clipboard's image to dest (PNG); False if it holds none."""
+    if sys.platform == "darwin":
+        script = (
+            "try\n"
+            "  set png to (the clipboard as «class PNGf»)\n"
+            "on error\n"
+            "  return \"none\"\n"
+            "end try\n"
+            f"set f to open for access POSIX file {json.dumps(str(dest))} with write permission\n"
+            "set eof f to 0\n"
+            "write png to f\n"
+            "close access f\n"
+            "return \"ok\""
+        )
+        out = subprocess.run(["osascript", "-e", script], capture_output=True, text=True).stdout
+        return out.strip() == "ok"
+    for argv in (["wl-paste", "-t", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
+        try:
+            data = subprocess.run(argv, capture_output=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if data.startswith(b"\x89PNG"):
+            dest.write_bytes(data)
+            return True
+    return False
+
+
+def upload(conn, path):
+    """Copy a local file to the remote cache dir over the pane's ssh; its
+    remote path. Through sh: the login shell may be fish."""
+    script = (
+        'd="${XDG_CACHE_HOME:-$HOME/.cache}/pasted" && mkdir -p "$d" && '
+        f'cat > "$d/{path.name}" && printf %s "$d/{path.name}"'
+    )
+    with open(path, "rb") as data:
+        done = subprocess.run(
+            vtabs.ssh_command(conn, "sh -c " + shlex.quote(script)),
+            stdin=data, capture_output=True, timeout=60,
+        )  # fmt: skip
+    out = done.stdout.decode(errors="replace").strip()
+    if done.returncode or not out:
+        raise RuntimeError(done.stderr.decode(errors="replace").strip()[-80:] or "no path")
+    return out
+
+
+def paste_image(pane):
+    """Save the clipboard image where the pane runs (over its ssh when it
+    runs ssh) and type the file's path into the pane, e.g. for an agent."""
+    name = time.strftime("paste-%Y%m%d-%H%M%S.png")
+    local = vtabs.cache_dir() / "pasted"
+    local.mkdir(parents=True, exist_ok=True)
+    path = local / name
+    if not clipboard_png(path):
+        message("no image on the clipboard")
+        return
+    remote = pane_remote(pane)
+    if remote:
+        host, conn = remote
+        try:
+            typed = upload(conn, path)
+        except RuntimeError as e:
+            message(f"upload to {host} failed: {e}")
+            return
+        path.unlink(missing_ok=True)
+    else:
+        typed = str(path)
+    tmux("send-keys", "-t", pane, "-l", shlex.quote(typed) + " ")
+    message(f"pasted image as {typed}" + (f" on {remote[0]}" if remote else ""))
+
+
+def main(argv):
+    if len(argv) < 4:
+        raise SystemExit(__doc__)
+    vtabs.SOCKET = argv[1] if argv[1] != "-" else os.environ.get("TMUX", "").split(",", 1)[0]
+    command, args = argv[2], argv[3:]
+    commands = {"click": click, "urls": urls, "open": open_url, "paste-image": paste_image}
+    if command not in commands:
+        raise SystemExit(__doc__)
+    commands[command](*args)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
