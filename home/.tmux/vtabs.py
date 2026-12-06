@@ -1552,6 +1552,7 @@ def render():
     bar = Sidebar(pane)
     remotes, widget, scan = Remotes(), Widget(), Procs()
     at_shell = {}  # clear_stale(): pane id -> first seen back at a shell
+    watching = False  # visible on the previous pass: at_shell is continuous
     waiter, channel, last = None, None, None
     try:
         while bar.update():
@@ -1572,7 +1573,10 @@ def render():
                     scan.maybe_run()
                 bar.procs = scan.view(now)
                 if bar.visible():  # e.g. agy exited (it has no session-end hook)
+                    if not watching:
+                        at_shell.clear()  # hidden meanwhile: unseen changes, time afresh
                     clear_stale(bar.panes, now, at_shell, bar.procs, scan.mtime or 0)
+                watching = bar.visible()
             except Exception:
                 bar.remotes, bar.widget, bar.procs = {}, [], {}
                 try:  # the guard keeps the sidebar up; keep the error findable
