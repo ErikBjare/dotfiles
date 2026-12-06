@@ -808,6 +808,9 @@ class StallTests(unittest.TestCase):
         self.assertTrue(run([side, lost, lost2], 2062))  # a new loss: try again
         self.assertFalse(run([side, lost, lost2], 2200))
         self.assertTrue(run([side, lost, lost2], 2663))
+        # Healed, then lost again: a new loss, not a failed try.
+        self.assertFalse(run([side], 2700))
+        self.assertTrue(run([side, lost, lost2], 2724))
 
 
 class ProcsTests(unittest.TestCase):

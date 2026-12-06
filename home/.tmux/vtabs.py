@@ -1036,14 +1036,22 @@ def heal(panes, now):
     Every sidebar checks, hidden ones too: the visible window's own sidebar
     is the likeliest to be gone (it polls most). At most one ensure() per
     HEAL_EVERY per server, and none when only zoomed windows lack one
-    (ensure() skips them: splitting would unzoom). The same windows missing
-    again after a try (e.g. too narrow to split) wait HEAL_RETRY instead.
+    (ensure() skips them: splitting would unzoom). The same windows still
+    missing after a try, never seen healed (e.g. too narrow to split), wait
+    HEAL_RETRY instead.
     """
     missing = set(missing_sidebars(panes))
-    if not missing:
-        return
     server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
     stamp = cache_dir() / f"heal-{server}"
+    if not missing:
+        try:  # healed: a later loss of the same windows is a new one
+            st = stamp.stat()
+            if st.st_size:
+                stamp.write_text("")
+                os.utime(stamp, (st.st_mtime, st.st_mtime))  # keep the last try's time
+        except OSError:
+            pass
+        return
     key = " ".join(sorted(missing))
     try:
         tried = stamp.read_text()
