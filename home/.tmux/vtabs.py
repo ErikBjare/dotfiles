@@ -976,10 +976,18 @@ class Sidebar:
         return self.visible() and self.me["pane_active"] == "1"
 
     def update(self):
-        try:
-            self.panes = snapshot()
-        except (SystemExit, subprocess.TimeoutExpired):
-            return False  # server gone
+        """Refresh the snapshot; False when this sidebar should exit."""
+        while True:
+            try:
+                self.panes = snapshot()
+                break
+            except subprocess.TimeoutExpired:
+                # A busy server (load, a stalled client) is not a gone one:
+                # exiting here closed the pane, and the window lost its
+                # sidebar for good. Wait it out (each try waits 5 s).
+                note_error()
+            except SystemExit:
+                return False  # server gone
         self.me = own_record(self.panes, self.pane)
         return self.me is not None
 
@@ -988,6 +996,8 @@ class Sidebar:
 
 
 HIDDEN_EVERY = 30  # seconds between repaints of a hidden sidebar
+HEAL_EVERY = 60  # seconds between re-adding missing sidebars (any sidebar, per server)
+HEAL_RETRY = 600  # the same windows still missing after a try (e.g. too narrow)
 REMOTE_EVERY = 5  # seconds between polls of one host, while a sidebar is visible
 REMOTE_STALE = 60  # older results count as no answer
 REDISCOVER = 60  # seconds between re-reading which host each ssh pane is on
@@ -1003,6 +1013,69 @@ REMOTE_SESSION = (
     re.compile(r"^\[([^\]:]+):[^\]]*\]"),
     re.compile(r'^([^:\s"]+):\d+:\S+ - "'),
 )
+
+
+def note_error():
+    """Keep the current exception findable (the last one wins)."""
+    try:
+        cache_dir().mkdir(parents=True, exist_ok=True)
+        text = time.strftime("%Y-%m-%d %H:%M:%S ") + traceback.format_exc()
+        (cache_dir() / "sidebar-error.log").write_text(text)
+    except OSError:
+        pass
+
+
+def missing_sidebars(panes):
+    """Windows without a sidebar."""
+    return [wid for wid, wpanes in windows(panes).items() if not any(p["sidebar"] for p in wpanes)]
+
+
+def heal(panes, now):
+    """Put back sidebars that died (a crash, a kill).
+
+    Every sidebar checks, hidden ones too: the visible window's own sidebar
+    is the likeliest to be gone (it polls most). At most one ensure() per
+    HEAL_EVERY per server, and none when only zoomed windows lack one
+    (ensure() skips them: splitting would unzoom). The same windows still
+    missing after a try, never seen healed (e.g. too narrow to split), wait
+    HEAL_RETRY instead.
+    """
+    missing = set(missing_sidebars(panes))
+    server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
+    stamp = cache_dir() / f"heal-{server}"
+    if not missing:
+        try:  # healed: a later loss of the same windows is a new one
+            st = stamp.stat()
+            if st.st_size:
+                stamp.write_text("")
+                os.utime(stamp, (st.st_mtime, st.st_mtime))  # keep the last try's time
+        except OSError:
+            pass
+        return
+    key = " ".join(sorted(missing))
+    try:
+        tried = stamp.read_text()
+        wait = HEAL_RETRY if tried == key else HEAL_EVERY
+        if now - stamp.stat().st_mtime < wait:
+            return
+    except OSError:
+        pass
+    cache_dir().mkdir(parents=True, exist_ok=True)
+    # The time rate-limits every sidebar's check; which windows were tried is
+    # recorded only once the try really started (a timeout here is no try).
+    stamp.write_text("")
+    os.utime(stamp, (now, now))
+    zoomed = tmux("list-windows", "-a", "-F", "#{window_id} #{window_zoomed_flag}").stdout
+    if not missing <= {line.split()[0] for line in zoomed.splitlines() if line.endswith(" 1")}:
+        # In the background: ensure() makes several tmux calls, and this
+        # process must keep answering keys meanwhile.
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), SOCKET, "ensure"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    stamp.write_text(key)
+    os.utime(stamp, (now, now))
 
 
 def cache_dir():
@@ -1556,76 +1629,79 @@ def render():
     waiter, channel, last = None, None, None
     try:
         while bar.update():
-            now = int(time.time())
-            if bar.visible():
-                mark_seen(bar.panes)  # e.g. a turn finishing while watched
-            try:  # extras: a failure here must never take the sidebar down
-                remotes.discover(bar.panes)
+            try:  # a busy server must never close the sidebar
+                now = int(time.time())
                 if bar.visible():
-                    remotes.poll()
-                bar.remotes = remotes.view(bar.panes, now)
-                if bar.visible():
-                    state = widget_state(bar.panes, bar.me, bar.remotes, now)
-                    sig = json.dumps([state["windows"], state["width"]], sort_keys=True)
-                    widget.maybe_run(state, sig)
-                bar.widget = widget.lines(bar.size()[0] - 1)
-                if bar.visible():
-                    scan.maybe_run()
-                bar.procs = scan.view(now)
-                if bar.visible():  # e.g. agy exited (it has no session-end hook)
-                    if not watching:
-                        at_shell.clear()  # hidden meanwhile: unseen changes, time afresh
-                    # Only a fresh scan counts as evidence (view() returns {} when stale).
-                    fresh = scan.mtime if scan.mtime and now - scan.mtime <= PROC_STALE else 0
-                    clear_stale(bar.panes, now, at_shell, bar.procs, fresh)
-                watching = bar.visible()
-            except Exception:
-                bar.remotes, bar.widget, bar.procs = {}, [], {}
-                try:  # the guard keeps the sidebar up; keep the error findable
-                    cache_dir().mkdir(parents=True, exist_ok=True)
-                    (cache_dir() / "sidebar-error.log").write_text(traceback.format_exc())
-                except OSError:
-                    pass
-            chan = f"vtabs-{bar.me['window_id']}"
-            if waiter is None or waiter.poll() is not None or chan != channel:
-                if waiter and waiter.poll() is None:
-                    waiter.kill()
-                    waiter.wait()
-                channel = chan
-                waiter = subprocess.Popen(
-                    ["tmux", "-S", SOCKET, "wait-for", channel],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    mark_seen(bar.panes)  # e.g. a turn finishing while watched
+                try:  # extras: a failure here must never take the sidebar down
+                    remotes.discover(bar.panes)
+                    if bar.visible():
+                        remotes.poll()
+                    bar.remotes = remotes.view(bar.panes, now)
+                    if bar.visible():
+                        state = widget_state(bar.panes, bar.me, bar.remotes, now)
+                        sig = json.dumps([state["windows"], state["width"]], sort_keys=True)
+                        widget.maybe_run(state, sig)
+                    bar.widget = widget.lines(bar.size()[0] - 1)
+                    if bar.visible():
+                        scan.maybe_run()
+                    bar.procs = scan.view(now)
+                    if bar.visible():  # e.g. agy exited (it has no session-end hook)
+                        if not watching:
+                            at_shell.clear()  # hidden meanwhile: unseen changes, time afresh
+                        # Only a fresh scan counts as evidence (view() returns {} when stale).
+                        fresh = scan.mtime if scan.mtime and now - scan.mtime <= PROC_STALE else 0
+                        clear_stale(bar.panes, now, at_shell, bar.procs, fresh)
+                    watching = bar.visible()
+                except Exception:
+                    bar.remotes, bar.widget, bar.procs = {}, [], {}
+                    note_error()  # the guard keeps the sidebar up; keep the error findable
+                try:  # maintenance: a failure must not blank the extras above
+                    heal(bar.panes, now)
+                except Exception:
+                    note_error()
+                chan = f"vtabs-{bar.me['window_id']}"
+                if waiter is None or waiter.poll() is not None or chan != channel:
+                    if waiter and waiter.poll() is None:
+                        waiter.kill()
+                        waiter.wait()
+                    channel = chan
+                    waiter = subprocess.Popen(
+                        ["tmux", "-S", SOCKET, "wait-for", channel],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                    )
+                focused = bar.focused()
+                rows = build(
+                    bar.panes, bar.me, *bar.size(), focused, now, bar.remotes, bar.widget, bar.procs
                 )
-            focused = bar.focused()
-            rows = build(
-                bar.panes, bar.me, *bar.size(), focused, now, bar.remotes, bar.widget, bar.procs
-            )
-            frame = paint(rows, bar.size()[0], focused)
-            if frame != last:
-                out.write(frame)
-                out.flush()
-                last = frame
-            # A hidden sidebar's last frame is what tmux shows the moment its
-            # window is selected, before this process can react: keep it
-            # current (ages, widget) instead of sleeping until woken.
-            timeout = 0.05 if bar.pending.endswith(b"\x1b") else (1 if bar.visible() else HIDDEN_EVERY)
-            ready = select.select([0, waiter.stdout, wake_r], [], [], timeout)[0]
-            if not ready and bar.pending:
-                bar.keys(b"", flush=True)
-            if 0 in ready:
-                try:
-                    data = os.read(0, 4096)
-                except BlockingIOError:
-                    data = b""
-                if data:
-                    bar.keys(data)
-            if waiter.stdout in ready:
-                waiter.stdout.read()
-                waiter.wait()
-            if wake_r in ready:
-                os.read(wake_r, 512)
-                last = None  # resized: repaint
+                frame = paint(rows, bar.size()[0], focused)
+                if frame != last:
+                    out.write(frame)
+                    out.flush()
+                    last = frame
+                # A hidden sidebar's last frame is what tmux shows the moment its
+                # window is selected, before this process can react: keep it
+                # current (ages, widget) instead of sleeping until woken.
+                timeout = 0.05 if bar.pending.endswith(b"\x1b") else (1 if bar.visible() else HIDDEN_EVERY)
+                ready = select.select([0, waiter.stdout, wake_r], [], [], timeout)[0]
+                if not ready and bar.pending:
+                    bar.keys(b"", flush=True)
+                if 0 in ready:
+                    try:
+                        data = os.read(0, 4096)
+                    except BlockingIOError:
+                        data = b""
+                    if data:
+                        bar.keys(data)
+                if waiter.stdout in ready:
+                    waiter.stdout.read()
+                    waiter.wait()
+                if wake_r in ready:
+                    os.read(wake_r, 512)
+                    last = None  # resized: repaint
+            except subprocess.TimeoutExpired:
+                note_error()  # tmux busy (5 s): skip this pass
     finally:
         if waiter and waiter.poll() is None:
             waiter.kill()

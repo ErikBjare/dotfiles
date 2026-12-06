@@ -746,6 +746,79 @@ class StaleStateTests(unittest.TestCase):
         self.assertNotIn("%1", at_shell)
 
 
+class StallTests(unittest.TestCase):
+    """A busy tmux server (a 5 s timeout) must not close sidebars."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, {"XDG_CACHE_HOME": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.log = Path(tmp.name, "tmux-vtabs", "sidebar-error.log")
+
+    def test_update_waits_out_a_busy_server(self):
+        bar = vtabs.Sidebar("%0")
+        busy = subprocess.TimeoutExpired(["tmux"], 5)
+        side = pane(pane_id="%0", sidebar=True)
+        with patch.object(vtabs, "snapshot", side_effect=[busy, busy, [side]]):
+            self.assertTrue(bar.update())
+        self.assertEqual(bar.me, side)
+        self.assertIn("TimeoutExpired", self.log.read_text())
+
+    def test_update_exits_when_server_or_pane_is_gone(self):
+        bar = vtabs.Sidebar("%0")
+        with patch.object(vtabs, "snapshot", side_effect=SystemExit("no server running")):
+            self.assertFalse(bar.update())
+        with patch.object(vtabs, "snapshot", return_value=[pane(pane_id="%1")]):
+            self.assertFalse(bar.update())
+
+    def test_missing_sidebars(self):
+        panes = [
+            pane(pane_id="%0", window_id="@1", sidebar=True),
+            pane(pane_id="%1", window_id="@1"),
+            pane(pane_id="%2", window_id="@2"),  # its sidebar died
+            pane(pane_id="%3", window_id="@3", sidebar=True),
+            pane(pane_id="%4", window_id="@3"),
+        ]
+        self.assertEqual(vtabs.missing_sidebars(panes), ["@2"])
+
+    def test_heal_once_per_interval_per_server_and_not_for_zoomed(self):
+        side = pane(pane_id="%0", window_id="@1", sidebar=True)
+        lost = pane(pane_id="%2", window_id="@2")  # its sidebar died
+        zoom = pane(pane_id="%3", window_id="@3")  # zoomed: ensure() skips it
+
+        def run(panes, now, zoomed="@1 0\n@2 0\n@3 1\n"):
+            result = subprocess.CompletedProcess([], 0, zoomed, "")
+            with patch.object(vtabs, "tmux", return_value=result), \
+                    patch.object(vtabs.subprocess, "Popen") as spawn:
+                vtabs.heal(panes, now)
+            if spawn.called:
+                self.assertEqual(spawn.call_args.args[0][-1], "ensure")
+            return spawn.called
+
+        self.assertFalse(run([side], 1000))  # nothing missing
+        self.assertFalse(run([side, zoom], 1000))  # only a zoomed window
+        self.assertFalse(run([side, lost], 1010))  # another sidebar checked just now
+        self.assertTrue(run([side, lost], 2000))
+        self.assertFalse(run([side, lost], 2030))  # once per HEAL_EVERY per server
+        # Still missing after a try (e.g. too narrow to split): back off.
+        self.assertFalse(run([side, lost], 2061))
+        lost2 = pane(pane_id="%4", window_id="@4")
+        self.assertTrue(run([side, lost, lost2], 2062))  # a new loss: try again
+        self.assertFalse(run([side, lost, lost2], 2200))
+        self.assertTrue(run([side, lost, lost2], 2663))
+        # Healed, then lost again: a new loss, not a failed try.
+        self.assertFalse(run([side], 2700))
+        self.assertTrue(run([side, lost, lost2], 2724))
+        # A busy server times out the check: nothing was tried, so no backoff.
+        lost3 = pane(pane_id="%5", window_id="@5")
+        busy = subprocess.TimeoutExpired(["tmux"], 5)
+        with patch.object(vtabs, "tmux", side_effect=busy), self.assertRaises(subprocess.TimeoutExpired):
+            vtabs.heal([side, lost3], 2800)
+        self.assertTrue(run([side, lost3], 2861))
+
+
 class ProcsTests(unittest.TestCase):
     PS = "\n".join([
         "  100     1 Ss   -fish",
