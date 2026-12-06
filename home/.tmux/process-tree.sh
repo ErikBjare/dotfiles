@@ -1,8 +1,9 @@
 #!/bin/sh
 # Popup body for prefix+P (process-tree.conf): the process tree under a pane's
-# shell, with the pane's foreground job highlighted.
-root=$1
-title=$2
+# shell (argument: its pane id), with the pane's foreground job highlighted.
+pane=$1
+root=$(tmux display-message -p -t "$pane" '#{pane_pid}')
+title=$(tmux display-message -p -t "$pane" '#{session_name}:#{window_index}.#{pane_index} #{pane_current_command}')
 script="$HOME/.tmux/plugins/rex-process-tree/process_tree.py"
 if [ ! -f "$script" ]; then
     echo "Process tree is not installed. Run:"
