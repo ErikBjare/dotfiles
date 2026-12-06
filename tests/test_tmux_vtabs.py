@@ -457,6 +457,14 @@ class RemoteTests(unittest.TestCase):
             "me@box": {"erb": (1, ""), "scout": (2, "done")},
             "you@box": {"work": (1, "")},
         })
+        # Same destination, separate servers (e.g. -p 2222): both kept.
+        two[key(d)]["conn"] = ("-p", "2222", "--", "me@box")
+        self.assertEqual(set(vtabs.remote_elsewhere(two)), {"me@box", "me@box (2)"})
+        # A session only the alias's (fresher) poll has is listed too.
+        remotes[key(b)]["panes"] = host[1:] + [
+            remote_pane(session_name="new", window_id="@20", pane_id="%20", pane_pid="120")
+        ]
+        self.assertEqual(set(vtabs.remote_elsewhere(remotes)["box"]), {"scout", "new"})
 
     def test_ssh_window_is_labelled_by_host_and_session(self):
         local = pane(pane_current_command="ssh", pane_title="[work:1] ✳ Some remote title")

@@ -590,18 +590,25 @@ def remote_elsewhere(remotes):
     out = {}
     for host, _, polls in servers:
         shown = {info["session"] for info in polls}
-        found = {}
-        for wpanes in windows(polls[0]["panes"], per_session=True).values():
-            win = window_info(wpanes)
-            name = wpanes[0]["session_name"]
-            if win and name not in shown:
-                found.setdefault(name, []).append(win["state"])
+        found = {}  # session -> {window id: state}, from every poll of this server
+        for info in polls:  # each polled on its own (cache per ssh options)
+            for wpanes in windows(info["panes"], per_session=True).values():
+                win = window_info(wpanes)
+                name = wpanes[0]["session_name"]
+                if win and name not in shown:
+                    found.setdefault(name, {})[wpanes[0]["window_id"]] = win["state"]
         if found:
             label = host
             if names.count(host) > 1:  # e.g. me@box and you@box
                 conn = polls[0].get("conn") or ()
                 label = conn[-1] if conn else host
-            out[label] = {name: (len(states), rollup(states)) for name, states in found.items()}
+            base, n = label, 1
+            while label in out:  # same destination, other server (e.g. another port)
+                n += 1
+                label = f"{base} ({n})"
+            out[label] = {
+                name: (len(wins), rollup(wins.values())) for name, wins in found.items()
+            }
     return out
 
 
