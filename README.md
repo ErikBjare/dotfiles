@@ -102,6 +102,13 @@ sidebar is visible). When ssh exits, the last tree seen stays, dimmed, under
 rows show `@vtabs-widget` output (default `vtabs-widget.py`: 7-day limit, open
 Claude sessions and their spend, ActivityWatch time today).
 
+A window gets one extra row only when one of its panes has something rare and
+worth knowing: a listening TCP port below 49152 (`↳ :5173 vite`; OS-assigned
+ports, like every Claude Code session's own server, are skipped) or a stopped
+job (`stopped: vim`, a forgotten Ctrl-Z). Clicking that row, or `P` in the
+focused sidebar, opens the `prefix+P` process tree for the pane. The visible
+sidebar scans with one `ps` and one `lsof` every 10 s.
+
 ## tmux session saves
 
 `home/.tmux/autosave.sh` runs tmux-resurrect's save every 15 minutes from a loop

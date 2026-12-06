@@ -9,6 +9,9 @@ with the OSC 7501 agent state rolled up per window (see agent-status.py). A
 window running ssh is labelled "⇄ host · session" in its own colour; once ssh
 exits, the host's last tree stays, dimmed, under "disconnected" until the pane
 is used again.
+A pane serving a port below 49152 or holding a stopped job gets a row under
+its window ("↳ :5173 vite · stopped: vim"); P or a click opens its process
+tree (process-tree.sh).
 
 A sidebar always highlights its own window, so a hidden sidebar is already
 correct the moment its window is shown: switching never waits on a redraw.
@@ -354,16 +357,18 @@ def window_info(panes):
 # ---------------------------------------------------------------- layout
 
 
-def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=None):
+def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=None, procs=None):
     """Rows of the sidebar in pane `me`: [(segments, target, selected)].
 
     segments are (text, sgr) pairs; target is a session/window id, a remote
     window target (see remote_target) or None. The selected row is the
     sidebar's own window. All sessions are expanded; if that overflows, other
     sessions collapse. `remotes` maps a local "$s:@w" to remote_rows() input;
-    `widget` is a list of segment lines shown at the bottom if they fit.
+    `widget` is a list of segment lines shown at the bottom if they fit;
+    `procs` maps pane ids to pane_procs() findings, shown under their window.
     """
     remotes = remotes or {}
+    procs = procs or {}
     now = int(time.time()) if now is None else now
     if rows <= 0:
         return []
@@ -379,7 +384,11 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                 id=wid,
                 index=first["window_index"],
                 bell=first["window_bell_flag"] == "1",
-            )
+                procs=next((
+                    {**procs[p["pane_id"]], "pane": p["pane_id"]}
+                    for p in wpanes if not p["sidebar"] and p["pane_id"] in procs
+                ), None),
+            )  # fmt: skip
             if wid in remotes and not info["state"]:
                 # An ssh window is labelled by where it is connected; while
                 # connected it shows the remote session's state, also in its
@@ -415,6 +424,7 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                     # selection; its local parent gets a softer highlight.
                     inner = sel and remote and remote_active(remote)
                     out.extend(window_rows(win, "parent" if inner else sel, idx_w, cols, now))
+                    out.extend(proc_rows(win, idx_w))
                     if win["id"] in remotes:
                         out.extend(remote_rows(remotes[win["id"]], sel, idx_w, cols, now, win["id"]))
         return out
@@ -441,7 +451,7 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
             out += [([], None, False)] * (budget - len(out) - len(lines))
             out += [(line, None, False) for line in lines]
     if focused:
-        hint = " ↑↓ switch  1-9  g latest  ⏎ back"
+        hint = " ↑↓ switch  1-9  g latest  ⏎ back  P procs"
         out.append(([(hint[:cols], "38;5;245")], None, False))
     return out
 
@@ -543,6 +553,181 @@ def remote_rows(info, selected, idx_w, cols, now, local=""):
     return out
 
 
+def proc_rows(win, idx_w):
+    """One row under a window whose pane serves a port or has a stopped job:
+    ↳ :5173 vite · :8000 python · stopped: vim. Click: its process tree."""
+    found = win.get("procs")
+    if not found:
+        return []
+    ports = {}
+    for port, name in found["ports"]:
+        ports.setdefault(name, []).append(str(port))
+    parts = [(f":{','.join(nums)} {name}", "38;5;73") for name, nums in ports.items()]
+    if found["stopped"]:
+        parts.append(("stopped: " + " ".join(found["stopped"]), "38;5;179"))
+    segs = [(" " * (idx_w + 2) + "↳ ", "38;5;242")]
+    for i, part in enumerate(parts):
+        segs += [(" · ", "38;5;242")] * bool(i) + [part]
+    return [(segs, f"procs|{found['pane']}|{win['id']}", False)]
+
+
+# Listening ports from here up are OS-assigned (49152+ is the IANA dynamic
+# range, and macOS's), e.g. every Claude Code session's own local server:
+# never shown. Servers someone starts bind lower, fixed ports.
+EPHEMERAL = 49152
+PROC_EVERY = 10  # seconds between process scans, while a sidebar is visible
+PROC_STALE = 60
+
+
+INTERPRETER = re.compile(r"(node|bun|deno|python[\d.]*|ruby|php|perl|java|npx|npm|pnpm|yarn|uvx?)")
+
+
+def proc_name(args):
+    """A short name for a command line; under an interpreter, its script or
+    module (node …/.bin/vite → vite, python -m http.server → http.server)."""
+    argv = args.split()
+    if not argv:
+        return "?"
+    base = os.path.basename(argv[0])
+    if not INTERPRETER.fullmatch(base.lower()):
+        return base
+    rest = argv[1:]
+    for i, arg in enumerate(rest):
+        if arg == "-m" and i + 1 < len(rest):
+            return rest[i + 1]
+        if not arg.startswith("-") and arg not in ("run", "exec", "x", "tool"):
+            return re.sub(r"\.(m?js|cjs|ts|py|rb)$", "", os.path.basename(arg))
+    return base.lower()
+
+
+def pane_procs(ps_text, lsof_text, panes):
+    """What is worth knowing about panes' processes, rarely there:
+    {pane_id: {"ports": [(port, name)], "stopped": [name]}}.
+
+    ps_text: `ps -ax -o pid=,ppid=,stat=,args=`; lsof_text: `lsof -nP -iTCP
+    -sTCP:LISTEN -F pn`; panes: {pane_pid: pane_id}. A process belongs to the
+    pane whose shell it descends from."""
+    parent, stat, name = {}, {}, {}
+    for line in ps_text.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4:
+            pid, ppid, st, args = parts
+            parent[pid], stat[pid], name[pid] = ppid, st, proc_name(args)
+
+    def owner(pid):
+        seen = set()
+        while pid and pid not in seen:
+            if pid in panes:
+                return panes[pid]
+            seen.add(pid)
+            pid = parent.get(pid)
+        return None
+
+    out = {}
+    listening, pid = {}, None
+    for line in lsof_text.splitlines():
+        if line[:1] == "p":
+            pid = line[1:]
+        elif line[:1] == "n" and pid:
+            port = line.rsplit(":", 1)[-1]
+            if port.isdigit() and int(port) < EPHEMERAL:
+                listening.setdefault(pid, set()).add(int(port))  # v4 and v6: once
+    for pid, ports in listening.items():
+        if pane := owner(pid):
+            entry = out.setdefault(pane, {"ports": [], "stopped": []})
+            entry["ports"] += [(port, name.get(pid, "?")) for port in sorted(ports)]
+    for pid, st in stat.items():
+        # T: stopped (job control), e.g. a forgotten Ctrl-Z; t is a tracer stop.
+        if st.startswith("T") and pid not in panes and (pane := owner(pid)):
+            stopped = out.setdefault(pane, {"ports": [], "stopped": []})["stopped"]
+            if name[pid] not in stopped:
+                stopped.append(name[pid])
+    for entry in out.values():
+        entry["ports"].sort()
+    return out
+
+
+def procs():
+    """Scan processes once and publish pane_procs() for every sidebar (run in
+    the background by the visible sidebar, every PROC_EVERY seconds)."""
+
+    def run(*argv):
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    panes = dict(
+        line.split(" ", 1)
+        for line in tmux("list-panes", "-a", "-F", "#{pane_pid} #{pane_id}").stdout.splitlines()
+        if " " in line
+    )
+    found = pane_procs(
+        run("ps", "-ax", "-o", "pid=,ppid=,stat=,args="),
+        run("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"),
+        panes,
+    )
+    path = Procs.path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
+    tmp.write_text(json.dumps(found))
+    os.replace(tmp, path)
+
+
+class Procs:
+    """Runs `vtabs.py procs` in the background and reads what it published."""
+
+    def __init__(self):
+        self.proc = None
+        self.started = -1e9
+        self.mtime = None
+        self.data = {}
+
+    @staticmethod
+    def path():
+        server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
+        return cache_dir() / f"procs-{server}.json"
+
+    def maybe_run(self):
+        now = time.monotonic()
+        if self.proc and self.proc.poll() is None:
+            if now - self.started > 20:
+                self.proc.kill()
+            return
+        self.proc = None
+        if now - self.started < PROC_EVERY:
+            return
+        self.started = now
+        self.proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), SOCKET, "procs"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )  # fmt: skip
+
+    def view(self, now):
+        try:
+            mtime = self.path().stat().st_mtime
+            if now - mtime > PROC_STALE:
+                return {}
+            if mtime != self.mtime:
+                self.data, self.mtime = json.loads(self.path().read_text()), mtime
+        except (OSError, ValueError):
+            return {}
+        return self.data
+
+
+def process_popup(pane):
+    """The process tree of `pane` in a popup (process-tree.sh, prefix+P)."""
+    script = Path(__file__).with_name("process-tree.sh")
+    if not script.exists():
+        tmux("display-message", "vtabs: process-tree.sh not installed")
+        return
+    tmux(
+        "display-popup", "-E", "-w", "90%", "-h", "85%", "-t", pane,
+        "-d", "#{pane_current_path}", f"{shlex.quote(str(script))} {shlex.quote(pane)}",
+    )  # fmt: skip
+
+
 REMOTE_SGR = {"live": "38;5;116", "lost": "38;5;244"}  # ssh window labels
 
 
@@ -624,6 +809,7 @@ class Sidebar:
         self.me = None
         self.remotes = {}
         self.widget = []
+        self.procs = {}
         self.pending = b""
         self.pending_rows = None
 
@@ -657,7 +843,8 @@ class Sidebar:
         rows = self.pending_rows
         if rows is None:
             rows = build(
-                self.panes, self.me, *self.size(), self.focused(), None, self.remotes, self.widget
+                self.panes, self.me, *self.size(), self.focused(), None, self.remotes, self.widget,
+                self.procs,
             )
         self.pending = b""
         self.pending_rows = None
@@ -670,7 +857,7 @@ class Sidebar:
             # A completed exit already discards all following input, so it
             # need not wait for a trailing sequence that will never be used.
             exits = any(
-                m.group() in BACK or m.group() == b"g" or (
+                m.group() in BACK or m.group() in (b"g", b"P") or (
                     m.group(1) == b"0" and m.group(4) == b"M"
                     and 0 <= int(m.group(3)) - 1 < len(rows)
                     and rows[int(m.group(3)) - 1][1]
@@ -708,7 +895,14 @@ class Sidebar:
                     if 0 <= y < len(rows) and rows[y][1]:
                         target = rows[y][1]
                         self.back()  # the click focused this sidebar; undo that
-                        if target.startswith("remote|"):
+                        if target.startswith("procs|"):
+                            _, pane, local = target.split("|", 2)
+                            if local != key(self.me):
+                                self.go(local, stay=False)
+                            elif local != keyboard_target:
+                                tmux("switch-client", "-t", local)
+                            process_popup(pane)
+                        elif target.startswith("remote|"):
                             local = parse_remote_target(target)[3]
                             if local in self.remotes:
                                 remote_select(target, self.remotes[local]["conn"])
@@ -739,6 +933,17 @@ class Sidebar:
                         self.back()
                     # Exiting discards the rest of this read, including a
                     # buffered suffix that would otherwise exit again later.
+                    self.pending = b""
+                    break
+                elif k == b"P":  # process tree of this window's (notable) pane
+                    real = [p for p in self.window(key(self.me)) if not p["sidebar"]]
+                    pick = next((p for p in real if p["pane_id"] in self.procs), None)
+                    pick = pick or next((p for p in real if p["pane_active"] == "1"), None)
+                    pick = pick or (real[0] if real else None)
+                    if self.me["sidebar"]:
+                        self.back()
+                    if pick:
+                        process_popup(pick["pane_id"])
                     self.pending = b""
                     break
                 elif k == b"g":  # jump to the newest unseen finished window
@@ -1345,7 +1550,7 @@ def render():
     signal.set_wakeup_fd(wake_w)
 
     bar = Sidebar(pane)
-    remotes, widget = Remotes(), Widget()
+    remotes, widget, scan = Remotes(), Widget(), Procs()
     waiter, channel, last = None, None, None
     try:
         while bar.update():
@@ -1362,8 +1567,11 @@ def render():
                     sig = json.dumps([state["windows"], state["width"]], sort_keys=True)
                     widget.maybe_run(state, sig)
                 bar.widget = widget.lines(bar.size()[0] - 1)
+                if bar.visible():
+                    scan.maybe_run()
+                bar.procs = scan.view(now)
             except Exception:
-                bar.remotes, bar.widget = {}, []
+                bar.remotes, bar.widget, bar.procs = {}, [], {}
                 try:  # the guard keeps the sidebar up; keep the error findable
                     cache_dir().mkdir(parents=True, exist_ok=True)
                     (cache_dir() / "sidebar-error.log").write_text(traceback.format_exc())
@@ -1382,7 +1590,7 @@ def render():
                 )
             focused = bar.focused()
             rows = build(
-                bar.panes, bar.me, *bar.size(), focused, now, bar.remotes, bar.widget
+                bar.panes, bar.me, *bar.size(), focused, now, bar.remotes, bar.widget, bar.procs
             )
             frame = paint(rows, bar.size()[0], focused)
             if frame != last:
@@ -1618,6 +1826,7 @@ def main(argv):
         "seen": seen,
         "adopt": adopt,
         "render": render,
+        "procs": procs,
     }
     if command not in commands:
         raise SystemExit(__doc__)

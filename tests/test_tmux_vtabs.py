@@ -715,6 +715,68 @@ def key(p):
     return vtabs.key(p)
 
 
+class ProcsTests(unittest.TestCase):
+    PS = "\n".join([
+        "  100     1 Ss   -fish",
+        "  110   100 S+   /opt/homebrew/bin/node /app/node_modules/.bin/vite --port 5173",
+        "  120   100 T    vim notes.md",
+        "  121   120 T    vim notes.md",
+        "  200     1 Ss   -fish",
+        "  210   200 S+   claude",
+        "  300     1 S    /usr/sbin/sshd",
+    ])  # fmt: skip
+    LSOF = "\n".join([
+        "p110", "n127.0.0.1:5173", "n[::1]:5173",  # v4 and v6: one port
+        "p210", "n127.0.0.1:50289",  # Claude Code's own OS-assigned port
+        "p300", "n*:22",  # not under any pane
+    ])  # fmt: skip
+
+    def test_ports_and_stopped_jobs_by_pane(self):
+        got = vtabs.pane_procs(self.PS, self.LSOF, {"100": "%1", "200": "%2"})
+        self.assertEqual(got, {"%1": {"ports": [(5173, "vite")], "stopped": ["vim"]}})
+
+    def test_names_under_interpreters(self):
+        for args, want in [
+            ("/opt/homebrew/bin/node /app/node_modules/.bin/vite --port 5173", "vite"),
+            (".../Python.app/Contents/MacOS/Python -m http.server 8765", "http.server"),
+            ("/venv/bin/python3 /venv/bin/uvicorn app:app", "uvicorn"),
+            ("postgres -D /data", "postgres"),
+            ("node", "node"),
+        ]:  # fmt: skip
+            self.assertEqual(vtabs.proc_name(args), want, args)
+
+    def test_row_under_window_opens_its_process_tree(self):
+        panes = [pane(pane_id="%0", sidebar=True), pane(pane_id="%1", pane_title="✳ Dev"),
+                 pane(window_id="@2", window_index="2", pane_id="%2", window_active="0")]
+        found = {"%1": {"ports": [[5173, "vite"], [5174, "vite"], [8000, "api"]], "stopped": ["vim"]}}
+        rows = vtabs.build(panes, panes[0], 50, 20, procs=found)
+        lines = text(rows)
+        self.assertEqual(lines[2], "   ↳ :5173,5174 vite · :8000 api · stopped: vim")
+        self.assertEqual(rows[2][1], "procs|%1|$0:@1")
+        self.assertEqual(lines[3].strip()[:1], "2")  # nothing under a quiet window
+        bar = vtabs.Sidebar("%0")
+        bar.panes, bar.me, bar.procs = panes, panes[0], found
+        with patch.object(vtabs, "tmux") as tmux, patch.object(vtabs, "process_popup") as popup:
+            tmux.return_value.returncode = 0
+            bar.keys(b"\x1b[<0;5;3M")  # click the row
+            popup.assert_called_once_with("%1")
+            popup.reset_mock()
+            bar.keys(b"P")  # P on the selected window: its notable pane
+            popup.assert_called_once_with("%1")
+
+    def test_published_scan_is_read_until_stale(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+            scan = vtabs.Procs()
+            self.assertEqual(scan.view(time.time()), {})
+            path = vtabs.Procs.path()
+            path.parent.mkdir(parents=True)
+            path.write_text('{"%1": {"ports": [[3000, "next"]], "stopped": []}}')
+            self.assertEqual(scan.view(time.time())["%1"]["ports"], [[3000, "next"]])
+            self.assertEqual(scan.view(time.time() + vtabs.PROC_STALE + 1), {})
+
+
 class WidgetTests(unittest.TestCase):
     def test_sgr_segments(self):
         segs = vtabs.sgr_segments("a\x1b[1;38;5;80mbc\x1b[0md\x07e", 4)
