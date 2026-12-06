@@ -780,9 +780,27 @@ class StallTests(unittest.TestCase):
             pane(pane_id="%2", window_id="@2"),  # its sidebar died
             pane(pane_id="%3", window_id="@3", sidebar=True),
             pane(pane_id="%4", window_id="@3"),
-            pane(pane_id="%5", window_id="@4", window_zoomed_flag="1"),  # ensure() skips it
         ]
         self.assertEqual(vtabs.missing_sidebars(panes), ["@2"])
+
+    def test_heal_once_per_interval_per_server_and_not_for_zoomed(self):
+        side = pane(pane_id="%0", window_id="@1", sidebar=True)
+        lost = pane(pane_id="%2", window_id="@2")  # its sidebar died
+        zoom = pane(pane_id="%3", window_id="@3")  # zoomed: ensure() skips it
+
+        def run(panes, now, zoomed="@1 0\n@2 0\n@3 1\n"):
+            result = subprocess.CompletedProcess([], 0, zoomed, "")
+            with patch.object(vtabs, "tmux", return_value=result), \
+                    patch.object(vtabs, "ensure") as ensure:
+                vtabs.heal(panes, now)
+            return ensure.called
+
+        self.assertFalse(run([side], 1000))  # nothing missing
+        self.assertFalse(run([side, zoom], 1000))  # only a zoomed window
+        self.assertFalse(run([side, lost], 1010))  # another sidebar checked just now
+        self.assertTrue(run([side, lost], 2000))
+        self.assertFalse(run([side, lost], 2030))  # once per HEAL_EVERY per server
+        self.assertTrue(run([side, lost], 2061))
 
 
 class ProcsTests(unittest.TestCase):

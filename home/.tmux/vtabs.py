@@ -103,7 +103,7 @@ ATTENTION = {"blocked", "error", "done"}
 PRIORITY = {state: i for i, state in enumerate(BADGES)}
 FIELDS = (
     "session_id session_name session_attached window_id window_index "
-    "window_active window_zoomed_flag window_bell_flag pane_id pane_pid pane_active "
+    "window_active window_bell_flag pane_id pane_pid pane_active "
     "pane_width pane_height pane_current_command pane_current_path "
     "pane_title pane_start_command @agent-state @agent-state-since "
     "@agent-seen @vtabs @cc-ctx @cc-cost @cc-cache-exp @cc-model "
@@ -996,7 +996,7 @@ class Sidebar:
 
 
 HIDDEN_EVERY = 30  # seconds between repaints of a hidden sidebar
-HEAL_EVERY = 60  # seconds between checks for windows missing a sidebar, while visible
+HEAL_EVERY = 60  # seconds between re-adding missing sidebars (any sidebar, per server)
 REMOTE_EVERY = 5  # seconds between polls of one host, while a sidebar is visible
 REMOTE_STALE = 60  # older results count as no answer
 REDISCOVER = 60  # seconds between re-reading which host each ssh pane is on
@@ -1025,12 +1025,34 @@ def note_error():
 
 
 def missing_sidebars(panes):
-    """Windows without a sidebar that ensure() would add one to (not zoomed:
-    splitting would unzoom it)."""
-    return [
-        wid for wid, wpanes in windows(panes).items()
-        if not any(p["sidebar"] for p in wpanes) and wpanes[0]["window_zoomed_flag"] != "1"
-    ]
+    """Windows without a sidebar."""
+    return [wid for wid, wpanes in windows(panes).items() if not any(p["sidebar"] for p in wpanes)]
+
+
+def heal(panes, now):
+    """Put back sidebars that died (a crash, a kill).
+
+    Every sidebar checks, hidden ones too: the visible window's own sidebar
+    is the likeliest to be gone (it polls most). At most one ensure() per
+    HEAL_EVERY per server, and none when only zoomed windows lack one
+    (ensure() skips them: splitting would unzoom).
+    """
+    missing = set(missing_sidebars(panes))
+    if not missing:
+        return
+    server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
+    stamp = cache_dir() / f"heal-{server}"
+    try:
+        if now - stamp.stat().st_mtime < HEAL_EVERY:
+            return
+    except OSError:
+        pass
+    cache_dir().mkdir(parents=True, exist_ok=True)
+    stamp.touch()
+    os.utime(stamp, (now, now))
+    zoomed = tmux("list-windows", "-a", "-F", "#{window_id} #{window_zoomed_flag}").stdout
+    if not missing <= {line.split()[0] for line in zoomed.splitlines() if line.endswith(" 1")}:
+        ensure()
 
 
 def cache_dir():
@@ -1581,7 +1603,6 @@ def render():
     remotes, widget, scan = Remotes(), Widget(), Procs()
     at_shell = {}  # clear_stale(): pane id -> first seen back at a shell
     watching = False  # visible on the previous pass: at_shell is continuous
-    healed = 0  # last missing_sidebars() check
     waiter, channel, last = None, None, None
     try:
         while bar.update():
@@ -1609,10 +1630,7 @@ def render():
                         fresh = scan.mtime if scan.mtime and now - scan.mtime <= PROC_STALE else 0
                         clear_stale(bar.panes, now, at_shell, bar.procs, fresh)
                     watching = bar.visible()
-                    if bar.visible() and now - healed >= HEAL_EVERY:
-                        healed = now
-                        if missing_sidebars(bar.panes):
-                            ensure()  # a sidebar died (crash, kill): put it back
+                    heal(bar.panes, now)
                 except Exception:
                     bar.remotes, bar.widget, bar.procs = {}, [], {}
                     note_error()  # the guard keeps the sidebar up; keep the error findable
