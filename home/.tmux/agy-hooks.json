@@ -1,0 +1,28 @@
+{
+  "tmux-agent-status": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"$HOME/.claude/scripts/tmux-agent-status.sh\" idle"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"$HOME/.claude/scripts/tmux-agent-status.sh\" working"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "type": "command",
+        "command": "\"$HOME/.claude/scripts/tmux-agent-status.sh\" working"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"$HOME/.claude/scripts/tmux-agent-status.sh\" done"
+      }
+    ]
+  }
+}

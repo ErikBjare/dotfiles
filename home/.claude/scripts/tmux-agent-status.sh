@@ -1,12 +1,14 @@
 #!/bin/sh
-# Claude Code hook -> tmux agent badge (see ~/.tmux/agent-status.conf).
+# Agent hook -> tmux agent badge (see ~/.tmux/agent-status.conf), for Claude
+# Code (~/.claude/settings.json), Codex (~/.codex/hooks.json) and Antigravity's
+# agy (~/.gemini/config/hooks.json -> ~/.tmux/agy-hooks.json).
 #
 # gptme reports state as OSC 7501 on its terminal, which agent-status.py reads
-# through pipe-pane. Claude Code runs hooks without a controlling terminal
+# through pipe-pane. These agents run hooks without a controlling terminal
 # (/dev/tty is unavailable), so an OSC write can't reach the pane. Instead set
 # the same @agent-state pane option the bridge sets. No-op outside tmux.
 #
-# usage (from settings.json hooks): tmux-agent-status.sh STATE
+# usage (from the agent's hooks): tmux-agent-status.sh STATE
 #   STATE: idle | working | done | blocked | error | clear
 #
 # "done" (the Stop hook) becomes "waiting" while the session still has
@@ -32,8 +34,23 @@ background_running() {
     return 1
 }
 
+# agy reports Stop for subagents too ("conversationId" differs from its
+# "rootConversationId"): only the root conversation finishing is a finish.
+json_field() {
+    printf '%s' "$input" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
 state=$1
-[ "$state" = done ] && background_running && state=waiting
+if [ "$state" = "done" ]; then
+    conv=$(json_field conversationId)
+    root=$(json_field rootConversationId)
+    [ -n "$root" ] && [ -n "$conv" ] && [ "$conv" != "$root" ] && exit 0
+    if background_running; then
+        state=waiting
+    elif printf '%s' "$input" | grep -q '"fullyIdle"[[:space:]]*:[[:space:]]*false'; then
+        state=waiting # agy: the turn ended with its own background work still running
+    fi
+fi
 set -- "$state"
 
 # @agent-state-since: epoch of the last state *change*, kept across repeats

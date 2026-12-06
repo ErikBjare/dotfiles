@@ -237,5 +237,33 @@ class SinceTests(unittest.TestCase):
         self.assertEqual(stop(), "done")
 
 
+    def test_agy_stop_payloads(self):
+        # agy's Stop hook: subagents report it too, and fullyIdle=false means
+        # the turn ended with its own background work still running.
+        env = {**os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane, "VTABS": "/nonexistent"}
+
+        def hook(state, payload):
+            subprocess.run(["sh", str(self.HOOK), state], env=env, check=True,
+                           input=json.dumps(payload), text=True)  # fmt: skip
+            return self.read().split(" ")[0]
+
+        root = {"conversationId": "c1", "rootConversationId": "c1", "hookEventName": "Stop"}
+        self.assertEqual(hook("working", {"hookEventName": "PreInvocation"}), "working")
+        sub = {**root, "conversationId": "c2"}
+        self.assertEqual(hook("done", {**sub, "fullyIdle": True}), "working")  # ignored
+        self.assertEqual(hook("done", {**root, "fullyIdle": False}), "waiting")
+        self.assertEqual(hook("done", {**root, "fullyIdle": True}), "done")
+
+    def test_agy_hooks_config_is_agys_named_format(self):
+        cfg = json.loads(PATH.with_name("agy-hooks.json").read_text())
+        hooks = cfg["tmux-agent-status"]
+        # agy's events (agy plugin validate): no UserPromptSubmit, no SessionEnd.
+        self.assertLessEqual(set(hooks), {"SessionStart", "PreInvocation", "PostInvocation",
+                                          "PreToolUse", "PostToolUse", "Stop"})  # fmt: skip
+        for entries in hooks.values():
+            for entry in entries:
+                self.assertEqual(entry["type"], "command")
+                self.assertIn("tmux-agent-status.sh", entry["command"])
+
 if __name__ == "__main__":
     unittest.main()

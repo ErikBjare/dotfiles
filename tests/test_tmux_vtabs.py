@@ -715,6 +715,27 @@ def key(p):
     return vtabs.key(p)
 
 
+class StaleStateTests(unittest.TestCase):
+    def test_agent_state_dropped_once_pane_is_back_at_a_shell(self):
+        panes = [
+            pane(pane_id="%1", pane_current_command="fish", state="done", since="100"),
+            pane(pane_id="%2", pane_current_command="fish", state="idle", since="998"),  # just set
+            pane(pane_id="%3", pane_current_command="agy", state="working", since="100"),
+            pane(pane_id="%4", pane_current_command="fish"),  # nothing to clear
+            pane(pane_id="%0", pane_current_command="fish", state="done", since="1", sidebar=True),
+        ]
+        with patch.object(vtabs, "tmux") as tmux:
+            vtabs.clear_stale(panes, 1000)
+        args = tmux.call_args.args
+        targets = {args[i + 1] for i, a in enumerate(args) if a == "-t"}
+        self.assertEqual(targets, {"%1"})
+        self.assertIn("@agent-state", args)
+        self.assertIn("@cc-cost", args)
+        with patch.object(vtabs, "tmux") as tmux:
+            vtabs.clear_stale(panes[1:], 1000)
+        tmux.assert_not_called()
+
+
 class ProcsTests(unittest.TestCase):
     PS = "\n".join([
         "  100     1 Ss   -fish",

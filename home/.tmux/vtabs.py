@@ -1557,6 +1557,7 @@ def render():
             now = int(time.time())
             if bar.visible():
                 mark_seen(bar.panes)  # e.g. a turn finishing while watched
+                clear_stale(bar.panes, now)  # e.g. agy exited (no end hook)
             try:  # extras: a failure here must never take the sidebar down
                 remotes.discover(bar.panes)
                 if bar.visible():
@@ -1716,6 +1717,30 @@ def unseen(pane):
         not pane["sidebar"] and effective(pane) in ATTENTION
         and since and pane["@agent-seen"] != since
     )  # fmt: skip
+
+
+# An agent's state outlives it when it has no session-end hook (agy) or
+# crashed: once its pane is back at a shell, the state is dropped. Not within
+# this many seconds of the last state change, so an agent that has only just
+# started (its pane may still show the shell for a moment) keeps its state.
+STALE_AFTER = 5
+AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen",
+                 "@cc-model", "@cc-ctx", "@cc-cost", "@cc-cache-exp")  # fmt: skip
+
+
+def clear_stale(panes, now):
+    """Drop agent state from local panes whose foreground is a shell again."""
+    args = []
+    for p in panes:
+        if p["sidebar"] or not p["@agent-state"] or p["pane_current_command"] not in SHELLS:
+            continue
+        since = p["@agent-state-since"]
+        if since.isdigit() and now - int(since) < STALE_AFTER:
+            continue
+        for name in AGENT_OPTIONS:
+            args += ["set-option", "-pu", "-t", p["pane_id"], name, ";"]
+    if args:
+        tmux(*args, "refresh-client", "-S")
 
 
 def mark_seen(panes, windows_shown=None):
