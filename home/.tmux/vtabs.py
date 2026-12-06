@@ -103,7 +103,7 @@ ATTENTION = {"blocked", "error", "done"}
 PRIORITY = {state: i for i, state in enumerate(BADGES)}
 FIELDS = (
     "session_id session_name session_attached window_id window_index "
-    "window_active window_bell_flag pane_id pane_pid pane_active "
+    "window_active window_zoomed_flag window_bell_flag pane_id pane_pid pane_active "
     "pane_width pane_height pane_current_command pane_current_path "
     "pane_title pane_start_command @agent-state @agent-state-since "
     "@agent-seen @vtabs @cc-ctx @cc-cost @cc-cache-exp @cc-model "
@@ -1025,8 +1025,12 @@ def note_error():
 
 
 def missing_sidebars(panes):
-    """Windows without a sidebar (ensure() itself skips zoomed ones)."""
-    return [wid for wid, wpanes in windows(panes).items() if not any(p["sidebar"] for p in wpanes)]
+    """Windows without a sidebar that ensure() would add one to (not zoomed:
+    splitting would unzoom it)."""
+    return [
+        wid for wid, wpanes in windows(panes).items()
+        if not any(p["sidebar"] for p in wpanes) and wpanes[0]["window_zoomed_flag"] != "1"
+    ]
 
 
 def cache_dir():

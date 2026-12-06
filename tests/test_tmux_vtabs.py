@@ -780,6 +780,7 @@ class StallTests(unittest.TestCase):
             pane(pane_id="%2", window_id="@2"),  # its sidebar died
             pane(pane_id="%3", window_id="@3", sidebar=True),
             pane(pane_id="%4", window_id="@3"),
+            pane(pane_id="%5", window_id="@4", window_zoomed_flag="1"),  # ensure() skips it
         ]
         self.assertEqual(vtabs.missing_sidebars(panes), ["@2"])
 
