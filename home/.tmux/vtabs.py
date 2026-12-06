@@ -1061,7 +1061,9 @@ def heal(panes, now):
     except OSError:
         pass
     cache_dir().mkdir(parents=True, exist_ok=True)
-    stamp.write_text(key)
+    # The time rate-limits every sidebar's check; which windows were tried is
+    # recorded only once the try really started (a timeout here is no try).
+    stamp.write_text("")
     os.utime(stamp, (now, now))
     zoomed = tmux("list-windows", "-a", "-F", "#{window_id} #{window_zoomed_flag}").stdout
     if not missing <= {line.split()[0] for line in zoomed.splitlines() if line.endswith(" 1")}:
@@ -1072,6 +1074,8 @@ def heal(panes, now):
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+    stamp.write_text(key)
+    os.utime(stamp, (now, now))
 
 
 def cache_dir():

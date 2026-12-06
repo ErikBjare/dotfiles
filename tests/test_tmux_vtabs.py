@@ -811,6 +811,12 @@ class StallTests(unittest.TestCase):
         # Healed, then lost again: a new loss, not a failed try.
         self.assertFalse(run([side], 2700))
         self.assertTrue(run([side, lost, lost2], 2724))
+        # A busy server times out the check: nothing was tried, so no backoff.
+        lost3 = pane(pane_id="%5", window_id="@5")
+        busy = subprocess.TimeoutExpired(["tmux"], 5)
+        with patch.object(vtabs, "tmux", side_effect=busy), self.assertRaises(subprocess.TimeoutExpired):
+            vtabs.heal([side, lost3], 2800)
+        self.assertTrue(run([side, lost3], 2861))
 
 
 class ProcsTests(unittest.TestCase):
