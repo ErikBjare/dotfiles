@@ -1734,8 +1734,9 @@ def unseen(pane):
 # no stopped job in it.
 STALE_AFTER = 15
 SHELL_FORMAT = "#{m/r:^(" + "|".join(sorted(SHELLS)) + ")$,#{pane_current_command}}"
-AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen",
-                 "@cc-model", "@cc-ctx", "@cc-cost", "@cc-cache-exp")  # fmt: skip
+# Not @cc-*: the widget already ignores them without @agent-state, and
+# statusline.py's export cache assumes only SessionEnd unsets them.
+AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen")
 
 
 def clear_stale(panes, now, at_shell, procs, procs_at):
