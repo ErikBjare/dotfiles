@@ -1052,7 +1052,13 @@ def heal(panes, now):
     os.utime(stamp, (now, now))
     zoomed = tmux("list-windows", "-a", "-F", "#{window_id} #{window_zoomed_flag}").stdout
     if not missing <= {line.split()[0] for line in zoomed.splitlines() if line.endswith(" 1")}:
-        ensure()
+        # In the background: ensure() makes several tmux calls, and this
+        # process must keep answering keys meanwhile.
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), SOCKET, "ensure"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
 
 
 def cache_dir():
@@ -1630,10 +1636,13 @@ def render():
                         fresh = scan.mtime if scan.mtime and now - scan.mtime <= PROC_STALE else 0
                         clear_stale(bar.panes, now, at_shell, bar.procs, fresh)
                     watching = bar.visible()
-                    heal(bar.panes, now)
                 except Exception:
                     bar.remotes, bar.widget, bar.procs = {}, [], {}
                     note_error()  # the guard keeps the sidebar up; keep the error findable
+                try:  # maintenance: a failure must not blank the extras above
+                    heal(bar.panes, now)
+                except Exception:
+                    note_error()
                 chan = f"vtabs-{bar.me['window_id']}"
                 if waiter is None or waiter.poll() is not None or chan != channel:
                     if waiter and waiter.poll() is None:

@@ -791,9 +791,11 @@ class StallTests(unittest.TestCase):
         def run(panes, now, zoomed="@1 0\n@2 0\n@3 1\n"):
             result = subprocess.CompletedProcess([], 0, zoomed, "")
             with patch.object(vtabs, "tmux", return_value=result), \
-                    patch.object(vtabs, "ensure") as ensure:
+                    patch.object(vtabs.subprocess, "Popen") as spawn:
                 vtabs.heal(panes, now)
-            return ensure.called
+            if spawn.called:
+                self.assertEqual(spawn.call_args.args[0][-1], "ensure")
+            return spawn.called
 
         self.assertFalse(run([side], 1000))  # nothing missing
         self.assertFalse(run([side, zoom], 1000))  # only a zoomed window
