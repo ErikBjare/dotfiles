@@ -565,54 +565,40 @@ def remote_elsewhere(remotes):
     """{label: {session: (windows, state)}} for remote sessions that no local
     ssh window shows, from the hosts' live polls.
 
-    One group per tmux server (remote_server(): me@h and you@h differ, ssh -A
-    h and ssh h do not). The label is the host, or user@host:port when two
-    servers share a host name.
+    One group per remote tmux server. Polls of one host that share a pane
+    pid (unique per machine) are the same server, however ssh was invoked
+    (ssh box, ssh me@box, ssh -A box, an alias); me@box and you@box running
+    their own servers stay apart. The label is the host, or the ssh
+    destination when two servers share a host name.
     """
-    shown, found, hosts = {}, {}, {}
+    servers = []  # [host, pids, polls]
     for info in remotes.values():
-        if info.get("lost") or info["panes"] is None:
+        if info.get("lost") or not info["panes"]:
             continue
-        server = remote_server(info)
-        hosts[server] = info["host"]
-        shown.setdefault(server, set()).add(info["session"])
-        for wpanes in windows(info["panes"], per_session=True).values():
-            win = window_info(wpanes)
-            if win:
-                session = found.setdefault(server, {}).setdefault(wpanes[0]["session_name"], {})
-                session[wpanes[0]["window_id"]] = win["state"]
-    names = [hosts[server] for server in found]
+        pids = {p["pane_pid"] for p in info["panes"] if p.get("pane_pid")}
+        group = [info["host"], pids, [info]]
+        for other in [s for s in servers if s[0] == info["host"] and s[1] & pids]:
+            servers.remove(other)
+            group[1] |= other[1]
+            group[2] += other[2]
+        servers.append(group)
+    names = [host for host, _, _ in servers]
     out = {}
-    for server, sessions in found.items():
-        rest = {
-            name: (len(wins), rollup(wins.values()))
-            for name, wins in sessions.items() if name not in shown[server]
-        }
-        if rest:
-            host, user, port = server
+    for host, _, polls in servers:
+        shown = {info["session"] for info in polls}
+        found = {}
+        for wpanes in windows(polls[0]["panes"], per_session=True).values():
+            win = window_info(wpanes)
+            name = wpanes[0]["session_name"]
+            if win and name not in shown:
+                found.setdefault(name, []).append(win["state"])
+        if found:
             label = host
             if names.count(host) > 1:  # e.g. me@box and you@box
-                label = (f"{user}@" if user else "") + host + (f":{port}" if port else "")
-            out[label] = rest
+                conn = polls[0].get("conn") or ()
+                label = conn[-1] if conn else host
+            out[label] = {name: (len(states), rollup(states)) for name, states in found.items()}
     return out
-
-
-def remote_server(info):
-    """(host, user, port): which tmux server an ssh window reaches. Other
-    ssh options (-A, -X, -i, -J) reach the same one."""
-    conn = list(info.get("conn") or ())
-    user = port = ""
-    if "--" in conn:
-        dest = conn[conn.index("--") + 1 :][:1]
-        if dest and "@" in dest[0]:
-            user = dest[0].rsplit("@", 1)[0]
-        conn = conn[: conn.index("--")]
-    for opt, value in zip(conn, conn[1:]):
-        if opt == "-l" and not user:
-            user = value
-        elif opt == "-p":
-            port = "" if value == "22" else value
-    return info["host"], user, port
 
 
 def proc_rows(win, idx_w):
