@@ -9,6 +9,9 @@ with the OSC 7501 agent state rolled up per window (see agent-status.py). A
 window running ssh is labelled "⇄ host · session" in its own colour; once ssh
 exits, the host's last tree stays, dimmed, under "disconnected" until the pane
 is used again.
+A pane serving a port below 49152 or holding a stopped job gets a row under
+its window ("↳ :5173 vite · stopped: vim"); P or a click opens its process
+tree (process-tree.sh).
 
 A sidebar always highlights its own window, so a hidden sidebar is already
 correct the moment its window is shown: switching never waits on a redraw.
