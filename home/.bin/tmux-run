@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""tmux-run: run a command in a new tmux pane and wait for its exit status.
+
+Intended for agents (Claude Code, Codex, gptme): start a long command where the
+human can watch it, then learn when it exited and with what status, without
+scraping terminal output.
+
+  tmux-run [-t TARGET] [-d DIR] -- CMD...   start CMD, print its pane id (%12)
+  tmux-run --wait %12                       block until done, exit with CMD's status
+  tmux-run --status %12                     print the exit status, or "running"
+
+CMD as one argument runs with `sh -c` (pipes, &&); several arguments run as
+given. The pane opens without stealing focus: by default a new window in the
+caller's session, `-t SESSION:` a new window in that session, any other -t
+target is split. Outside tmux, -t is required. DIR defaults to the current
+directory. The pane gets the tmux server's environment, not the caller's.
+
+When CMD exits the pane stays open (remain-on-exit) with its output, records
+pane options @run-status (exit code) and @run-done (epoch seconds), and signals
+`tmux wait-for run-<pane id without %>`. --wait exits 255 if the pane was closed
+before CMD finished.
+"""
+
+import os
+import shlex
+import subprocess
+import sys
+
+# Runs in the new pane as `sh -c WRAPPER tmux-run DISPLAY CMD...`.
+WRAPPER = r"""p=$TMUX_PANE
+tmux set -p -t "$p" remain-on-exit on \; set -pu -t "$p" @run-status \; set -pu -t "$p" @run-done
+printf '\033[2m$ %s\033[0m\n' "$1"
+shift
+trap : INT HUP TERM
+if [ $# -eq 1 ]; then sh -c "$1"; else "$@"; fi
+s=$?
+tmux set -p -t "$p" @run-done "$(date +%s)" \; set -p -t "$p" @run-status "$s"
+tmux wait-for -S "run-${p#%}"
+exit "$s"
+"""
+
+USAGE = "usage: tmux-run [-t TARGET] [-d DIR] -- CMD... | --wait PANE | --status PANE"
+
+
+def die(msg, code=2):
+    print(f"tmux-run: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def tmux(*args, check=True):
+    r = subprocess.run(["tmux", *args], capture_output=True, text=True)
+    if check and r.returncode:
+        die(r.stderr.strip() or f"tmux {args[0]} failed")
+    return r
+
+
+def tmux_arg(arg):
+    # tmux reads an argument ending in ";" as a command separator, and one
+    # ending in "\;" as that argument with a literal ";".
+    return arg[:-1] + "\\;" if arg.endswith(";") else arg
+
+
+def status(pane):
+    """Exit status string, None while running; exits if the pane is unknown."""
+    r = tmux("display", "-p", "-t", pane, "#{pane_id}\t#{@run-cmd}\t#{@run-status}", check=False)
+    if r.returncode or not r.stdout.startswith("%"):
+        return False
+    _, cmd, st = r.stdout.rstrip("\n").split("\t")
+    if not cmd:
+        die(f"{pane} was not started by tmux-run")
+    return st or None
+
+
+def wait(pane):
+    while True:
+        st = status(pane)
+        if st is False:
+            die(f"{pane} closed before its command finished", 255)
+        if st is not None:
+            print(f"{pane} exited {st}")
+            sys.exit(int(st))
+        # The status check above is the truth; wait-for only wakes us early. A
+        # signal sent while no one waits is remembered by tmux, and the timeout
+        # catches a pane killed before it could signal.
+        w = subprocess.Popen(["tmux", "wait-for", f"run-{pane.lstrip('%')}"])
+        try:
+            w.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            w.kill()
+            w.wait()
+
+
+def start(target, cwd, cmd):
+    display = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
+    argv = ["sh", "-c", WRAPPER, "tmux-run", display, *cmd]
+    common = ["-d", "-P", "-F", "#{pane_id}", "-c", cwd]
+    if target is None:
+        if not os.environ.get("TMUX"):
+            die("not inside tmux; pass -t TARGET")
+        pane = os.environ.get("TMUX_PANE")
+        if pane:
+            sess = tmux("display", "-p", "-t", pane, "#{session_id}").stdout.strip()
+            common += ["-t", f"{sess}:"]
+        new = ["new-window", *common]
+    elif target.endswith(":"):
+        new = ["new-window", *common, "-t", target]
+    else:
+        new = ["split-window", *common, "-t", target]
+    pane = tmux(*new, "--", *map(tmux_arg, argv)).stdout.strip()
+    tmux("set", "-p", "-t", pane, "@run-cmd", display)
+    print(pane)
+
+
+def main(args):
+    target, cwd = None, os.getcwd()
+    while args:
+        a = args.pop(0)
+        if a in ("--wait", "--status"):
+            if len(args) != 1:
+                die(USAGE)
+            pane = args[0]
+            if a == "--wait":
+                wait(pane)
+            st = status(pane)
+            if st is False:
+                die(f"no such pane: {pane}", 1)
+            print("running" if st is None else st)
+            return
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return
+        if a in ("-t", "-d"):
+            if not args:
+                die(USAGE)
+            if a == "-t":
+                target = args.pop(0)
+            else:
+                cwd = os.path.abspath(args.pop(0))
+        elif a == "--":
+            break
+        elif a.startswith("-"):
+            die(USAGE)
+        else:
+            args.insert(0, a)
+            break
+    if not args:
+        die(USAGE)
+    start(target, cwd, args)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
