@@ -84,7 +84,7 @@ Codex and Antigravity's `agy` call the same script from their own hooks:
 An agent's state is also dropped by the visible vtabs sidebar once its pane's
 foreground has been a shell for 15 s and a process scan since shows no stopped
 job there (a Ctrl-Z'd agent keeps its state), for agents without a session-end
-hook and for crashed ones. Remote direct SSH output
+hook and for crashed ones. An unseen finish or error stays bright until seen. Remote direct SSH output
 works if it carries reports; nested remote tmux consumes unknown OSC sequences
 and needs a bridge on that server (not enabled automatically).
 

@@ -717,7 +717,7 @@ def key(p):
 
 class StaleStateTests(unittest.TestCase):
     def test_agent_state_dropped_once_pane_stays_at_a_shell(self):
-        gone = pane(pane_id="%1", pane_current_command="fish", state="done", since="100")
+        gone = pane(pane_id="%1", pane_current_command="fish", state="done", since="100", seen="100")
         suspended = pane(pane_id="%2", pane_current_command="fish", state="blocked", since="100")
         running = pane(pane_id="%3", pane_current_command="agy", state="working", since="100")
         side = pane(pane_id="%0", pane_current_command="fish", state="done", sidebar=True)
@@ -737,6 +737,9 @@ class StaleStateTests(unittest.TestCase):
         self.assertEqual(run(1010, 1005), set())  # not long enough yet
         self.assertEqual(run(1020, 999), set())  # no process scan since then
         self.assertEqual(run(1020, 1012), {"%1"})  # gone; suspended one kept
+        gone["@agent-seen"] = ""  # a finish nobody has seen yet stays until it is
+        self.assertEqual(run(1021, 1012), set())
+        gone["@agent-seen"] = "100"
         self.assertEqual(set(at_shell), {"%1", "%2"})
         gone["pane_current_command"] = "claude"  # an agent again: timer resets
         run(1030, 1025)

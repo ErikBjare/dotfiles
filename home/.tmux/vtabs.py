@@ -1753,6 +1753,8 @@ def clear_stale(panes, now, at_shell, procs, procs_at):
             continue
         if procs.get(p["pane_id"], {}).get("stopped"):
             continue  # suspended agent (or another job): keep its state
+        if unseen(p):
+            continue  # e.g. `agy -p` finished in a hidden window: keep the bright + until seen
         # Decided from a snapshot that may be seconds old: tmux re-checks at
         # write time that the state is unchanged (a new session's hook may
         # have just set it) and the pane is still at a shell.
