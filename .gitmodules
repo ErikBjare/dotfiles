@@ -22,3 +22,6 @@
 [submodule "home/.tmux/plugins/rex-process-tree"]
 	path = home/.tmux/plugins/rex-process-tree
 	url = https://github.com/iloveitaly/rex-process-tree.git
+[submodule "home/.tmux/plugins/tmux-fingers"]
+	path = home/.tmux/plugins/tmux-fingers
+	url = https://github.com/Morantron/tmux-fingers.git
