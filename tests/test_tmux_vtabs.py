@@ -716,24 +716,31 @@ def key(p):
 
 
 class StaleStateTests(unittest.TestCase):
-    def test_agent_state_dropped_once_pane_is_back_at_a_shell(self):
-        panes = [
-            pane(pane_id="%1", pane_current_command="fish", state="done", since="100"),
-            pane(pane_id="%2", pane_current_command="fish", state="idle", since="998"),  # just set
-            pane(pane_id="%3", pane_current_command="agy", state="working", since="100"),
-            pane(pane_id="%4", pane_current_command="fish"),  # nothing to clear
-            pane(pane_id="%0", pane_current_command="fish", state="done", since="1", sidebar=True),
-        ]
-        with patch.object(vtabs, "tmux") as tmux:
-            vtabs.clear_stale(panes, 1000)
-        args = tmux.call_args.args
-        targets = {args[i + 1] for i, a in enumerate(args) if a == "-t"}
-        self.assertEqual(targets, {"%1"})
-        self.assertIn("@agent-state", args)
-        self.assertIn("@cc-cost", args)
-        with patch.object(vtabs, "tmux") as tmux:
-            vtabs.clear_stale(panes[1:], 1000)
-        tmux.assert_not_called()
+    def test_agent_state_dropped_once_pane_stays_at_a_shell(self):
+        gone = pane(pane_id="%1", pane_current_command="fish", state="done", since="100")
+        suspended = pane(pane_id="%2", pane_current_command="fish", state="blocked", since="100")
+        running = pane(pane_id="%3", pane_current_command="agy", state="working", since="100")
+        side = pane(pane_id="%0", pane_current_command="fish", state="done", sidebar=True)
+        panes = [gone, suspended, running, side]
+        procs = {"%2": {"ports": [], "stopped": ["claude"]}}  # Ctrl-Z'd agent
+        at_shell = {}
+
+        def run(now, procs_at):
+            with patch.object(vtabs, "tmux") as tmux:
+                vtabs.clear_stale(panes, now, at_shell, procs, procs_at)
+            if not tmux.called:
+                return set()
+            args = tmux.call_args.args
+            return {args[i + 1] for i, a in enumerate(args) if a == "-t"}
+
+        self.assertEqual(run(1000, 999), set())  # just seen at the shell
+        self.assertEqual(run(1010, 1005), set())  # not long enough yet
+        self.assertEqual(run(1020, 999), set())  # no process scan since then
+        self.assertEqual(run(1020, 1012), {"%1"})  # gone; suspended one kept
+        self.assertEqual(set(at_shell), {"%1", "%2"})
+        gone["pane_current_command"] = "claude"  # an agent again: timer resets
+        run(1030, 1025)
+        self.assertNotIn("%1", at_shell)
 
 
 class ProcsTests(unittest.TestCase):

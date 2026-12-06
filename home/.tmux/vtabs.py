@@ -1551,13 +1551,13 @@ def render():
 
     bar = Sidebar(pane)
     remotes, widget, scan = Remotes(), Widget(), Procs()
+    at_shell = {}  # clear_stale(): pane id -> first seen back at a shell
     waiter, channel, last = None, None, None
     try:
         while bar.update():
             now = int(time.time())
             if bar.visible():
                 mark_seen(bar.panes)  # e.g. a turn finishing while watched
-                clear_stale(bar.panes, now)  # e.g. agy exited (no end hook)
             try:  # extras: a failure here must never take the sidebar down
                 remotes.discover(bar.panes)
                 if bar.visible():
@@ -1571,6 +1571,8 @@ def render():
                 if bar.visible():
                     scan.maybe_run()
                 bar.procs = scan.view(now)
+                if bar.visible():  # e.g. agy exited (it has no session-end hook)
+                    clear_stale(bar.panes, now, at_shell, bar.procs, scan.mtime or 0)
             except Exception:
                 bar.remotes, bar.widget, bar.procs = {}, [], {}
                 try:  # the guard keeps the sidebar up; keep the error findable
@@ -1720,25 +1722,34 @@ def unseen(pane):
 
 
 # An agent's state outlives it when it has no session-end hook (agy) or
-# crashed: once its pane is back at a shell, the state is dropped. Not within
-# this many seconds of the last state change, so an agent that has only just
-# started (its pane may still show the shell for a moment) keeps its state.
-STALE_AFTER = 5
+# crashed: once its pane is back at a shell, the state is dropped. A pane at a
+# shell may also hold the agent suspended (Ctrl-Z), so it must have stayed at
+# the shell this long, and a process scan taken since (PROC_EVERY) must show
+# no stopped job in it.
+STALE_AFTER = 15
 AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen",
                  "@cc-model", "@cc-ctx", "@cc-cost", "@cc-cache-exp")  # fmt: skip
 
 
-def clear_stale(panes, now):
-    """Drop agent state from local panes whose foreground is a shell again."""
+def clear_stale(panes, now, at_shell, procs, procs_at):
+    """Drop agent state from local panes whose foreground is a shell again.
+
+    at_shell: {pane_id: first seen at a shell}, kept by the caller across
+    calls; procs/procs_at: the latest pane_procs() scan and when it ran."""
     args = []
     for p in panes:
-        if p["sidebar"] or not p["@agent-state"] or p["pane_current_command"] not in SHELLS:
+        if p["sidebar"] or p["pane_current_command"] not in SHELLS:
+            at_shell.pop(p["pane_id"], None)
             continue
-        since = p["@agent-state-since"]
-        if since.isdigit() and now - int(since) < STALE_AFTER:
+        since = at_shell.setdefault(p["pane_id"], now)
+        if not p["@agent-state"] or now - since < STALE_AFTER or procs_at <= since:
             continue
+        if procs.get(p["pane_id"], {}).get("stopped"):
+            continue  # suspended agent (or another job): keep its state
         for name in AGENT_OPTIONS:
             args += ["set-option", "-pu", "-t", p["pane_id"], name, ";"]
+    for gone in set(at_shell) - {p["pane_id"] for p in panes}:
+        del at_shell[gone]
     if args:
         tmux(*args, "refresh-client", "-S")
 

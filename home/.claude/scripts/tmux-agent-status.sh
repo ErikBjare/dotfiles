@@ -34,17 +34,18 @@ background_running() {
     return 1
 }
 
-# agy reports Stop for subagents too ("conversationId" differs from its
-# "rootConversationId"): only the root conversation finishing is a finish.
+# agy runs hooks for subagents too ("conversationId" differs from its
+# "rootConversationId"): only the root conversation's events set the state,
+# or a background subagent's tool call would turn a waiting turn into working.
 json_field() {
     printf '%s' "$input" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
 }
 
 state=$1
+conv=$(json_field conversationId)
+root=$(json_field rootConversationId)
+[ -n "$root" ] && [ -n "$conv" ] && [ "$conv" != "$root" ] && exit 0
 if [ "$state" = "done" ]; then
-    conv=$(json_field conversationId)
-    root=$(json_field rootConversationId)
-    [ -n "$root" ] && [ -n "$conv" ] && [ "$conv" != "$root" ] && exit 0
     if background_running; then
         state=waiting
     elif printf '%s' "$input" | grep -q '"fullyIdle"[[:space:]]*:[[:space:]]*false'; then

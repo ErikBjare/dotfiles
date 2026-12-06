@@ -252,6 +252,8 @@ class SinceTests(unittest.TestCase):
         sub = {**root, "conversationId": "c2"}
         self.assertEqual(hook("done", {**sub, "fullyIdle": True}), "working")  # ignored
         self.assertEqual(hook("done", {**root, "fullyIdle": False}), "waiting")
+        # A background subagent's tool call must not turn the waiting turn into working.
+        self.assertEqual(hook("working", {**sub, "hookEventName": "PreToolUse"}), "waiting")
         self.assertEqual(hook("done", {**root, "fullyIdle": True}), "done")
 
     def test_agy_hooks_config_is_agys_named_format(self):

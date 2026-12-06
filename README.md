@@ -76,13 +76,15 @@ Codex and Antigravity's `agy` call the same script from their own hooks:
   and is not linked). agy's events are SessionStart `idle`, PreInvocation and
   PreToolUse `working`, Stop `done`: a Stop with `fullyIdle: false` (its own
   background work still running) is `waiting`, and subagents' Stops are
-  ignored. agy has no permission or session-end event, so a pending approval
+  ignored (agy runs every hook for subagents too, so only the root
+  conversation's events count). agy has no permission or session-end event, so a pending approval
   shows as `working`, and the state is cleared once the pane is back at its
   shell (below). agy reloads this file in running sessions.
 
 An agent's state is also dropped by the visible vtabs sidebar once its pane's
-foreground is a shell again (5 s after the last change), for agents without a
-session-end hook and for crashed ones. Remote direct SSH output
+foreground has been a shell for 15 s and a process scan since shows no stopped
+job there (a Ctrl-Z'd agent keeps its state), for agents without a session-end
+hook and for crashed ones. Remote direct SSH output
 works if it carries reports; nested remote tmux consumes unknown OSC sequences
 and needs a bridge on that server (not enabled automatically).
 
