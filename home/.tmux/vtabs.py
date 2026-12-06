@@ -1733,6 +1733,7 @@ def unseen(pane):
 # the shell this long, and a process scan taken since (PROC_EVERY) must show
 # no stopped job in it.
 STALE_AFTER = 15
+SHELL_FORMAT = "#{m/r:^(" + "|".join(sorted(SHELLS)) + ")$,#{pane_current_command}}"
 AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen",
                  "@cc-model", "@cc-ctx", "@cc-cost", "@cc-cache-exp")  # fmt: skip
 
@@ -1752,8 +1753,13 @@ def clear_stale(panes, now, at_shell, procs, procs_at):
             continue
         if procs.get(p["pane_id"], {}).get("stopped"):
             continue  # suspended agent (or another job): keep its state
-        for name in AGENT_OPTIONS:
-            args += ["set-option", "-pu", "-t", p["pane_id"], name, ";"]
+        # Decided from a snapshot that may be seconds old: tmux re-checks at
+        # write time that the state is unchanged (a new session's hook may
+        # have just set it) and the pane is still at a shell.
+        pane_id = p["pane_id"]
+        unset = " ; ".join(f"set-option -pu -t {pane_id} {name}" for name in AGENT_OPTIONS)
+        same = f"#{{==:#{{@agent-state-since}},{p['@agent-state-since']}}}"
+        args += ["if-shell", "-F", "-t", pane_id, f"#{{&&:{same},{SHELL_FORMAT}}}", unset, ";"]
     for gone in set(at_shell) - {p["pane_id"] for p in panes}:
         del at_shell[gone]
     if args:
