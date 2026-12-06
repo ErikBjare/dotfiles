@@ -746,6 +746,44 @@ class StaleStateTests(unittest.TestCase):
         self.assertNotIn("%1", at_shell)
 
 
+class StallTests(unittest.TestCase):
+    """A busy tmux server (a 5 s timeout) must not close sidebars."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, {"XDG_CACHE_HOME": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.log = Path(tmp.name, "tmux-vtabs", "sidebar-error.log")
+
+    def test_update_waits_out_a_busy_server(self):
+        bar = vtabs.Sidebar("%0")
+        busy = subprocess.TimeoutExpired(["tmux"], 5)
+        side = pane(pane_id="%0", sidebar=True)
+        with patch.object(vtabs, "snapshot", side_effect=[busy, busy, [side]]):
+            self.assertTrue(bar.update())
+        self.assertEqual(bar.me, side)
+        self.assertIn("TimeoutExpired", self.log.read_text())
+
+    def test_update_exits_when_server_or_pane_is_gone(self):
+        bar = vtabs.Sidebar("%0")
+        with patch.object(vtabs, "snapshot", side_effect=SystemExit("no server running")):
+            self.assertFalse(bar.update())
+        with patch.object(vtabs, "snapshot", return_value=[pane(pane_id="%1")]):
+            self.assertFalse(bar.update())
+
+    def test_missing_sidebars(self):
+        panes = [
+            pane(pane_id="%0", window_id="@1", sidebar=True),
+            pane(pane_id="%1", window_id="@1"),
+            pane(pane_id="%2", window_id="@2"),  # its sidebar died
+            pane(pane_id="%3", window_id="@3", sidebar=True),
+            pane(pane_id="%4", window_id="@3"),
+        ]
+        self.assertEqual(vtabs.missing_sidebars(panes), ["@2"])
+
+
 class ProcsTests(unittest.TestCase):
     PS = "\n".join([
         "  100     1 Ss   -fish",
