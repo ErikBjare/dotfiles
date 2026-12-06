@@ -47,8 +47,8 @@ ActivityWatch naming stays unchanged. Python 3 is required.
 
 The bridge reads raw pane output through `pipe-pane`, retaining no logs. It does
 not scrape agent text and does not require `allow-passthrough`. Programs that do
-not emit OSC 7501 have no status: Claude Code/Codex need their own event hooks or
-adapters; installing this does not magically add protocol support to them.
+not emit OSC 7501 have no status unless their hooks set it (Claude Code, Codex
+and agy below); installing this does not add protocol support to anything else.
 
 Reload with `tmux source-file ~/.tmux/master.conf`. Reports begin with the next
 state change, not by reconstructing history. Existing logging pipes take
@@ -61,7 +61,30 @@ Claude Code runs hooks without a controlling terminal, so it can't emit OSC 7501
 Its hooks (`home/.claude/settings.json`) call
 `home/.claude/scripts/tmux-agent-status.sh STATE`, which sets the same pane
 option directly: idle on start, working on prompt and after each tool, blocked on
-permission prompts and AskUserQuestion, done on Stop, cleared on exit. Remote direct SSH output
+permission prompts and AskUserQuestion, done on Stop, cleared on exit.
+
+Codex and Antigravity's `agy` call the same script from their own hooks:
+
+- **Codex**: `~/.codex/hooks.json` (local, untracked; it also holds machine
+  hooks such as moshi-hook). Add `"$HOME/.claude/scripts/tmux-agent-status.sh"
+  STATE` command hooks: SessionStart `idle`, UserPromptSubmit/PreToolUse/
+  PostToolUse `working`, PermissionRequest `blocked`, Stop `done`, SessionEnd
+  `clear`. Hooks run only in the interactive TUI (not `codex exec`), and Codex
+  asks you to review and trust new hooks on its next start.
+- **agy**: `home/.tmux/agy-hooks.json`, linked as `~/.gemini/config/hooks.json`
+  by `setup.sh` (section `agent_hooks`; `~/.gemini` itself holds credentials
+  and is not linked). agy's events are SessionStart `idle`, PreInvocation and
+  PreToolUse `working`, Stop `done`: a Stop with `fullyIdle: false` (its own
+  background work still running) is `waiting`, and subagents' Stops are
+  ignored (agy runs every hook for subagents too, so only the root
+  conversation's events count). agy has no permission or session-end event, so a pending approval
+  shows as `working`, and the state is cleared once the pane is back at its
+  shell (below). agy reloads this file in running sessions.
+
+An agent's state is also dropped by the visible vtabs sidebar once its pane's
+foreground has been a shell for 15 s and a process scan since shows no stopped
+job there (a Ctrl-Z'd agent keeps its state), for agents without a session-end
+hook and for crashed ones. An unseen finish or error stays bright until seen. Remote direct SSH output
 works if it carries reports; nested remote tmux consumes unknown OSC sequences
 and needs a bridge on that server (not enabled automatically).
 

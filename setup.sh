@@ -128,9 +128,25 @@ macos () {
     cd $REPO_DIR
 }
 
+agent_hooks () {
+    # Per-file hook configs for agents whose config dir must not be symlinked
+    # whole (it holds credentials). Codex's ~/.codex/hooks.json is local: see
+    # the README (tmux agent status).
+    target=~/.gemini/config/hooks.json  # Antigravity (agy) user-level hooks
+    if [ -h "$target" ]; then
+        echo_yellow "Symlink already existed at $target"
+    elif [ -e "$target" ]; then
+        echo_red "Not replacing existing $target: merge ~/.tmux/agy-hooks.json into it"
+    else
+        mkdir -p "$(dirname "$target")"
+        echo_green "Creating symlink to $target"
+        ln -s ~/.tmux/agy-hooks.json "$target"
+    fi
+}
+
 echo_bold "Welcome to my dotfiles setup script!"
 
-SECTIONS=(submodules symlinks fortunes macos)
+SECTIONS=(submodules symlinks fortunes macos agent_hooks)
 
 for section in "${SECTIONS[@]}"; do
     ask "Would you like to setup $section?"

@@ -715,6 +715,37 @@ def key(p):
     return vtabs.key(p)
 
 
+class StaleStateTests(unittest.TestCase):
+    def test_agent_state_dropped_once_pane_stays_at_a_shell(self):
+        gone = pane(pane_id="%1", pane_current_command="fish", state="done", since="100", seen="100")
+        suspended = pane(pane_id="%2", pane_current_command="fish", state="blocked", since="100")
+        running = pane(pane_id="%3", pane_current_command="agy", state="working", since="100")
+        side = pane(pane_id="%0", pane_current_command="fish", state="done", sidebar=True)
+        panes = [gone, suspended, running, side]
+        procs = {"%2": {"ports": [], "stopped": ["claude"]}}  # Ctrl-Z'd agent
+        at_shell = {}
+
+        def run(now, procs_at):
+            with patch.object(vtabs, "tmux") as tmux:
+                vtabs.clear_stale(panes, now, at_shell, procs, procs_at)
+            if not tmux.called:
+                return set()
+            args = tmux.call_args.args
+            return {args[i + 1] for i, a in enumerate(args) if a == "-t"}
+
+        self.assertEqual(run(1000, 999), set())  # just seen at the shell
+        self.assertEqual(run(1010, 1005), set())  # not long enough yet
+        self.assertEqual(run(1020, 999), set())  # no process scan since then
+        self.assertEqual(run(1020, 1012), {"%1"})  # gone; suspended one kept
+        gone["@agent-seen"] = ""  # a finish nobody has seen yet stays until it is
+        self.assertEqual(run(1021, 1012), set())
+        gone["@agent-seen"] = "100"
+        self.assertEqual(set(at_shell), {"%1", "%2"})
+        gone["pane_current_command"] = "claude"  # an agent again: timer resets
+        run(1030, 1025)
+        self.assertNotIn("%1", at_shell)
+
+
 class ProcsTests(unittest.TestCase):
     PS = "\n".join([
         "  100     1 Ss   -fish",
