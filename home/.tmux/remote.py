@@ -179,7 +179,8 @@ def ours(entry):
     """Whether the recorded forward process still is our ssh (pids get
     reused, and forwards.json outlives reboots)."""
     command = subprocess.run(
-        ["ps", "-o", "command=", "-p", str(entry["pid"])], capture_output=True, text=True
+        # -ww: BSD ps cuts lines to 79 columns without a terminal.
+        ["ps", "-ww", "-o", "command=", "-p", str(entry["pid"])], capture_output=True, text=True
     ).stdout
     return command.startswith("ssh ") and f"localhost:{entry['lport']}:" in command
 
@@ -227,14 +228,15 @@ def _forward(host, conn, rhost, rport):
             lport = s.getsockname()[1]
         lport = lport if free(lport) else 0
     argv = [
-        "ssh", "-N", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+        "ssh", "-N",
+        # localhost: both loopbacks (see free()); an IPv6 host needs brackets.
+        "-L", f"localhost:{lport}:{forward_host(rhost)}:{rport}",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
         "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
         "-o", "RemoteCommand=none", "-o", "RequestTTY=no",
         # Its own connection: a shared ControlMaster exits with its last
         # session and would take the forward with it.
         "-o", "ControlMaster=no", "-o", "ControlPath=none",
-        # localhost: both loopbacks (see free()); an IPv6 host needs brackets.
-        "-L", f"localhost:{lport}:{forward_host(rhost)}:{rport}",
         *conn,
     ]  # fmt: skip
     proc = subprocess.Popen(
