@@ -159,7 +159,9 @@ tmux server's environment, not the caller's.
 On SSH logins with a forwarded agent, interactive fish links `~/.ssh/agent.sock`
 to the newest agent socket and sets `SSH_AUTH_SOCK` to the link
 (`home/.config/fish/config.fish`). Shells and tmux panes opened before a
-reconnect keep a working agent without reattaching. tmux's default
+reconnect keep a working agent without reattaching. With concurrent logins the
+newest wins; when it disconnects, the next prompt in a shell of a login that is
+still connected points the link back at that login's agent. tmux's default
 `update-environment` still copies the login's real socket into the session
 environment on attach; new panes relink to it, which is the same socket.
 
