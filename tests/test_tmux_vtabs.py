@@ -952,6 +952,81 @@ class WidgetTests(unittest.TestCase):
         self.assertEqual(rows[1:], ["▌1 One", "", "w1"])
         self.assertNotIn("w1", text(vtabs.build(panes, panes[0], 32, 3, widget=widget)))
 
+    def test_widget_plugins_run_in_background_and_show_cached_line(self):
+        spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
+        widget = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(widget)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": f"{tmp}/cfg", "XDG_CACHE_HOME": f"{tmp}/cache"}
+        ):
+            plugdir = widget.plugin_dir()
+            plugdir.mkdir(parents=True)
+            exe = plugdir / "10-hello"
+            exe.write_text("#!/bin/sh\necho 'hello 1h'\necho second\n")
+            exe.chmod(0o755)
+            (plugdir / "20-not-executable").write_text("#!/bin/sh\necho nope\n")
+            now = time.time()
+            self.assertEqual(widget.plugins(now), [])
+            out = widget.cache_dir() / "widget.d" / "10-hello.txt"
+            for _ in range(100):
+                if out.exists():
+                    break
+                time.sleep(0.05)
+            lock = out.with_suffix(".lock")
+            for _ in range(100):
+                if not lock.exists():
+                    break
+                time.sleep(0.05)
+            self.assertEqual([vtabs.SGR.sub("", line) for line in widget.plugins(time.time())], ["hello 1h"])
+            # A stale line is dropped, and a run attempted within PLUGIN_TTL is not retried.
+            old = now - widget.PLUGIN_MAX_AGE - 10
+            os.utime(out, (old, old))
+            self.assertEqual(widget.plugins(now), [])
+            self.assertFalse(lock.exists())
+
+    def test_widget_failing_plugin_is_not_respawned_every_render(self):
+        spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
+        widget = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(widget)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": f"{tmp}/cfg", "XDG_CACHE_HOME": f"{tmp}/cache"}
+        ), patch.object(widget.subprocess, "Popen") as popen:
+            plugdir = widget.plugin_dir()
+            plugdir.mkdir(parents=True)
+            exe = plugdir / "fails"
+            exe.write_text("#!/bin/sh\nexit 1\n")
+            exe.chmod(0o755)
+            now = time.time()
+            widget.plugins(now)
+            widget.plugins(now + 30)
+            self.assertEqual(popen.call_count, 1)
+            widget.plugins(now + widget.PLUGIN_TTL + 1)
+            self.assertEqual(popen.call_count, 2)
+
+    def test_widget_plugin_output_counts_at_exit_and_timeout_kills_its_children(self):
+        spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
+        widget = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(widget)
+        with tempfile.TemporaryDirectory() as tmp:
+            out, lock = Path(tmp, "p.txt"), Path(tmp, "p.lock")
+            quick = Path(tmp, "quick")
+            quick.write_text("#!/bin/sh\n(sleep 5 &)\necho ready\n")
+            quick.chmod(0o755)
+            began = time.time()
+            widget.run_plugin(str(quick), str(out), str(lock))
+            self.assertLess(time.time() - began, 3)
+            self.assertEqual(out.read_text().strip(), "ready")
+            self.assertFalse(lock.exists())
+            slow = Path(tmp, "slow")
+            marker = Path(tmp, "child-alive")
+            slow.write_text(f"#!/bin/sh\n(sleep 2; touch {marker}) &\nsleep 30\n")
+            slow.chmod(0o755)
+            with patch.object(widget, "PLUGIN_TIMEOUT", 0.5):
+                widget.run_plugin(str(slow), str(out), str(lock))
+            time.sleep(2.5)
+            self.assertFalse(marker.exists())
+            self.assertEqual(out.read_text().strip(), "ready")
+
     def test_widget_cost_never_rounds_to_zero(self):
         spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
         widget = importlib.util.module_from_spec(spec)
