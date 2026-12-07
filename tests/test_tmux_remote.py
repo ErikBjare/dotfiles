@@ -25,6 +25,7 @@ class UrlTests(unittest.TestCase):
             "0.0.0.0:8000",
         ])  # fmt: skip
         self.assertEqual(remote.urls_in("port 8000, a/b:c, http:// alone"), [])
+        self.assertEqual([u for _, _, u in remote.urls_in("(see http://[::1])")], ["http://[::1]"])
 
     def test_url_at_position_and_across_wrapped_lines(self):
         width = 20
@@ -108,6 +109,21 @@ class OpenTests(unittest.TestCase):
             opened, fwd, calls = self.run_open(url, None)
             self.assertIsNone(opened, url)
             self.assertTrue(any(c[0] == "display-message" for c in calls))
+
+    def test_bad_urls_and_mosh_panes_give_a_message(self):
+        opened, fwd, calls = self.run_open("http://localhost:${PORT}/", ("box", ("--", "box")))
+        self.assertIsNone(opened)
+        self.assertTrue(any("not a usable URL" in c[-1] for c in calls if c[0] == "display-message"))
+        mosh = remote.Unsupported("mosh-client pane: no forwarding or upload, only ssh")
+        calls = []
+        with patch.object(remote, "pane_remote", side_effect=mosh), \
+                patch.object(remote, "tmux", side_effect=lambda *a: calls.append(a)), \
+                patch.object(remote, "client_is_remote", return_value=False), \
+                patch.object(remote.subprocess, "Popen") as popen:  # fmt: skip
+            remote.open_url("%1", "http://localhost:5173/")  # the remote's localhost
+            self.assertFalse(popen.called)
+            remote.open_url("%1", "https://example.com/")  # fine from anywhere
+            self.assertEqual(popen.call_args.args[0][-1], "https://example.com/")
 
     def test_a_remote_client_gets_the_url_on_its_clipboard(self):
         opened, _, calls = self.run_open("https://example.com/", None, client_remote=True)

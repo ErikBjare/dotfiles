@@ -58,6 +58,8 @@ def urls_in(text):
         while url and url[-1] in TRAILING:
             if url[-1] == ")" and url.count("(") >= url.count(")"):
                 break
+            if url[-1] == "]" and url.count("[") >= url.count("]"):
+                break  # e.g. http://[::1]
             url, end = url[:-1], end - 1
         if url:
             found.append((m.start(), end, url))
@@ -92,11 +94,18 @@ def pane_lines(pane):
 # ---------------------------------------------------------------- where a pane runs
 
 
+class Unsupported(Exception):
+    """The pane runs on another host we cannot reach (mosh)."""
+
+
 def pane_remote(pane):
-    """(host, conn) when the pane runs ssh, else None."""
+    """(host, conn) when the pane runs ssh, else None (a local pane).
+    Raises Unsupported for mosh: no port forwarding or file transfer."""
     fmt = "#{pane_pid}\t#{pane_current_command}"
     pid, _, cmd = tmux("display-message", "-p", "-t", pane, fmt).stdout.strip().partition("\t")
-    if cmd != "ssh":  # mosh has no port forwarding
+    if cmd in vtabs.SSH_COMMANDS and cmd != "ssh":
+        raise Unsupported(f"{cmd} pane: no forwarding or upload, only ssh")
+    if cmd != "ssh":
         return None
     found = vtabs.ssh_children([{"pane_pid": pid, "pane_current_command": cmd}])
     return found.get(pid)
@@ -180,8 +189,13 @@ def forward(host, conn, rhost, rport):
     key = f"{vtabs.conn_key(host, conn)}|{rhost}|{rport}"
     table = load_forwards()
     entry = table.get(key)
-    if entry and alive(entry["pid"]) and listening(entry["lport"]):
-        return entry["lport"]
+    if entry and alive(entry["pid"]):
+        if listening(entry["lport"]):
+            return entry["lport"]
+        try:  # wedged: replace it, don't leave it holding its port
+            os.kill(entry["pid"], 15)
+        except OSError:
+            pass
     lport = rport if rport >= 1024 and free(rport) else 0
     while not lport:
         with socket.socket() as s:
@@ -255,14 +269,24 @@ def rewrite_port(url, lport):
 
 
 def open_url(pane, url):
-    url = normalize(url)
-    # Only web links: an OSC 8 target can differ from its text, and other
-    # schemes (file://, app handlers) would launch things on this machine.
-    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
-        message(f"not opening {url[:60]}: only http(s) links")
+    try:
+        url = normalize(url)
+        # Only web links: an OSC 8 target can differ from its text, and other
+        # schemes (file://, app handlers) would launch things on this machine.
+        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+            message(f"not opening {url[:60]}: only http(s) links")
+            return
+        try:
+            remote = pane_remote(pane)
+        except Unsupported as e:
+            if urllib.parse.urlsplit(url).hostname in LOOPBACK:
+                message(str(e))  # its localhost is not ours
+                return
+            remote = None
+        url, target = local_url(url, remote)
+    except ValueError as e:  # e.g. localhost:${PORT}, a broken [::1
+        message(f"not a usable URL: {url[:60]} ({e})")
         return
-    remote = pane_remote(pane)
-    url, target = local_url(url, remote)
     if target:
         host, conn = remote
         try:
@@ -399,7 +423,12 @@ def paste_image(pane):
     if not clipboard_png(path):
         message("no image on the clipboard")
         return
-    remote = pane_remote(pane)
+    try:
+        remote = pane_remote(pane)
+    except Unsupported as e:
+        path.unlink(missing_ok=True)
+        message(str(e))
+        return
     if remote:
         host, conn = remote
         try:
