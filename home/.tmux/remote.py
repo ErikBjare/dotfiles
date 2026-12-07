@@ -35,7 +35,8 @@ import vtabs  # noqa: E402  (ssh target discovery and options, cache dir)
 
 URL = re.compile(
     r"""https?://[^\s<>"'`]+"""
-    r"""|(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d+(?:/[^\s<>"'`]*)?"""
+    # A bare loopback host:port, but not inside another URI (postgres://u@localhost:5432).
+    r"""|(?<![\w@/:.])(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d+(?:/[^\s<>"'`]*)?"""
 )
 TRAILING = ".,;:!?)]}'\""  # sentence punctuation after a URL is not part of it
 LOOPBACK = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"}
@@ -351,8 +352,9 @@ def click(pane, x, y, link=""):
 
 def copy_word(pane, x, y):
     """tmux's own double-click: select the word at (x, y) and copy it."""
+    # top-line puts the cursor at column 0 of the top screen row (start-of-line
+    # would follow a wrapped line up into the history).
     args = ["copy-mode", "-H", "-t", pane, ";", "send-keys", "-t", pane, "-X", "top-line", ";"]
-    args += ["send-keys", "-t", pane, "-X", "start-of-line", ";"]
     if y:
         args += ["send-keys", "-t", pane, "-N", str(y), "-X", "cursor-down", ";"]
     if x:

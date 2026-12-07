@@ -27,6 +27,9 @@ class UrlTests(unittest.TestCase):
             "0.0.0.0:8000",
         ])  # fmt: skip
         self.assertEqual(remote.urls_in("port 8000, a/b:c, http:// alone"), [])
+        # Loopback inside another URI is not a web link.
+        for text in ("postgres://u:pw@localhost:5432/db", "redis://localhost:6379", "x.localhost:80"):
+            self.assertEqual(remote.urls_in(text), [], text)
         self.assertEqual([u for _, _, u in remote.urls_in("(see http://[::1])")], ["http://[::1]"])
 
     def test_url_at_position_and_across_wrapped_lines(self):
