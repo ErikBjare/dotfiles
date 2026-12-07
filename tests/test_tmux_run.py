@@ -89,6 +89,12 @@ class TmuxRunTests(unittest.TestCase):
         lines = self.output(pane).splitlines()
         self.assertEqual([l for l in lines if l.startswith("<")], [f"<{a}>" for a in args])
 
+    def test_command_with_tabs_and_newlines(self):
+        pane = self.start("--", "printf '%s\\n' 'a\tb'\nexit 6")
+        self.assertEqual(self.run_cli("--status", pane, timeout=10).returncode, 0)
+        self.assertEqual(self.run_cli("--wait", pane, timeout=10).returncode, 6)
+        self.assertIn(["a", "b"], [l.split() for l in self.output(pane).splitlines()])
+
     def test_single_argument_runs_in_shell(self):
         pane = self.start("--", "echo hi | tr a-z A-Z && exit 5")
         self.assertEqual(self.run_cli("--wait", pane).returncode, 5)
@@ -138,10 +144,10 @@ class FishAgentSockTests(unittest.TestCase):
         config = FISH_CONFIG.read_text()
         self.snippet = re.search(r"^# Stable SSH agent.*?^end$", config, re.M | re.S).group(0)
 
-    def fish(self, interactive=True, **env):
+    def fish(self, interactive=True, then="", **env):
         r = subprocess.run(
             ["fish", "--no-config", *(["-i"] if interactive else []), "-c",
-             self.snippet + "; echo $SSH_AUTH_SOCK"],
+             self.snippet + "; " + then + "; echo $SSH_AUTH_SOCK"],
             capture_output=True, text=True,
             env={"HOME": self.home, "PATH": os.environ["PATH"], **env},
         )
@@ -163,6 +169,18 @@ class FishAgentSockTests(unittest.TestCase):
         gone = os.path.join(self.home, "gone")
         self.assertEqual(self.fish(SSH_CONNECTION="x", SSH_AUTH_SOCK=gone), self.link)
         self.assertEqual(self.target(), a2)
+
+    def test_concurrent_login_repairs_link_after_newer_disconnects(self):
+        a1 = self.socks[0]
+        # A shell of login 1 sees login 2 relink and then disconnect (its
+        # socket gone); at the next prompt it points the link back at its own.
+        newer_gone = f"ln -sfn {self.home}/gone {self.link}; emit fish_prompt"
+        self.assertEqual(self.fish(then=newer_gone, SSH_CONNECTION="x", SSH_AUTH_SOCK=a1), self.link)
+        self.assertEqual(self.target(), a1)
+        # A live newer link is left alone.
+        newer_live = f"ln -sfn {self.socks[1]} {self.link}; emit fish_prompt"
+        self.fish(then=newer_live, SSH_CONNECTION="x", SSH_AUTH_SOCK=a1)
+        self.assertEqual(self.target(), self.socks[1])
 
     def test_non_interactive_does_not_relink(self):
         self.fish(interactive=False, SSH_CONNECTION="x", SSH_AUTH_SOCK=self.socks[0])

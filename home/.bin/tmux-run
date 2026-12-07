@@ -62,11 +62,13 @@ def tmux_arg(arg):
 
 def status(pane):
     """Exit status string, None while running; exits if the pane is unknown."""
-    r = tmux("display", "-p", "-t", pane, "#{pane_id}\t#{@run-cmd}\t#{@run-status}", check=False)
+    # Only whether @run-cmd is set: the command itself may hold tabs or newlines.
+    fmt = "#{pane_id} #{!=:#{@run-cmd},} #{@run-status}"
+    r = tmux("display", "-p", "-t", pane, fmt, check=False)
     if r.returncode or not r.stdout.startswith("%"):
         return False
-    _, cmd, st = r.stdout.rstrip("\n").split("\t")
-    if not cmd:
+    _, ours, st = (r.stdout.split() + [""])[:3]
+    if ours != "1":
         die(f"{pane} was not started by tmux-run")
     return st or None
 

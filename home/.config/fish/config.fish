@@ -174,7 +174,15 @@ end
 # would otherwise relink to a socket that is gone a moment later.
 if status is-interactive; and set -q SSH_CONNECTION; and set -q SSH_AUTH_SOCK; and test -d ~/.ssh
     if test "$SSH_AUTH_SOCK" != ~/.ssh/agent.sock; and test -S "$SSH_AUTH_SOCK"
-        ln -sfn "$SSH_AUTH_SOCK" ~/.ssh/agent.sock
+        set -g __agent_sock_own $SSH_AUTH_SOCK
+        ln -sfn $__agent_sock_own ~/.ssh/agent.sock
+    end
+    # With concurrent logins the newest wins; if it disconnects, the link
+    # dangles. Any shell whose own login is still connected points it back.
+    function __agent_sock_repair --on-event fish_prompt
+        if not test -S ~/.ssh/agent.sock; and set -q __agent_sock_own; and test -S $__agent_sock_own
+            ln -sfn $__agent_sock_own ~/.ssh/agent.sock
+        end
     end
     # Also covers a stale SSH_AUTH_SOCK inherited from an old tmux environment.
     test -S ~/.ssh/agent.sock; and set -gx SSH_AUTH_SOCK ~/.ssh/agent.sock
