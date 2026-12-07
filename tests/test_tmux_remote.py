@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -79,6 +80,29 @@ class UrlTests(unittest.TestCase):
             s6.listen()
             self.assertFalse(remote.free(port))
         self.assertTrue(remote.free(port))
+
+    def test_forward_runs_one_at_a_time(self):
+        import tempfile
+        import threading
+        active, peak = [0], [0]
+
+        def slow(*a):
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+            time.sleep(0.2)
+            active[0] -= 1
+            return 6001
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                patch.object(remote, "_forward", side_effect=slow):  # fmt: skip
+            runs = [threading.Thread(target=remote.forward, args=("h", (), "localhost", 80))
+                    for _ in range(3)]  # fmt: skip
+            for t in runs:
+                t.start()
+            for t in runs:
+                t.join()
+        self.assertEqual(peak[0], 1)
 
     def test_rewrite_port(self):
         self.assertEqual(

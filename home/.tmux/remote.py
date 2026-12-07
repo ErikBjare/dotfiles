@@ -18,6 +18,7 @@ gets the URL copied to its clipboard instead: a browser here is not theirs
 """
 
 import errno
+import fcntl
 import json
 import os
 import re
@@ -196,7 +197,15 @@ def forward_host(rhost):
 
 def forward(host, conn, rhost, rport):
     """Local port forwarding to rhost:rport on the remote side; an existing
-    forward of ours is reused. Raises RuntimeError when ssh fails."""
+    forward of ours is reused. Raises RuntimeError when ssh fails. One run
+    at a time (a lock): overlapping clicks would start rival ssh forwards."""
+    vtabs.cache_dir().mkdir(parents=True, exist_ok=True)
+    with open(vtabs.cache_dir() / "forwards.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _forward(host, conn, rhost, rport)
+
+
+def _forward(host, conn, rhost, rport):
     key = f"{vtabs.conn_key(host, conn)}|{rhost}|{rport}"
     table = load_forwards()
     entry = table.get(key)
