@@ -121,7 +121,9 @@ def pane_remote(pane):
     if cmd != "ssh":
         return None
     found = vtabs.ssh_children([{"pane_pid": pid, "pane_current_command": cmd}])
-    return found.get(pid)
+    if pid not in found:  # never guess "local" for a pane that runs ssh
+        raise Unsupported("can't tell where this ssh pane connects")
+    return found[pid]
 
 
 def client_is_remote():

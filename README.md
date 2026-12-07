@@ -142,7 +142,9 @@ sidebar scans with one `ps` and one `lsof` every 10 s.
   `localhost`/`127.0.0.1`/`0.0.0.0` URLs mean the remote host: the port is
   forwarded first (`ssh -N -L` with the pane's own ssh options, the same local
   port when free, reused while it lives), then the forwarded URL opens here.
-  Other double-clicks still select and copy a word. `prefix+u` picks any of the
+  This works in an ssh pane whose remote tmux takes the mouse too (the URL
+  row is handled here; other double-clicks go to the remote). Other
+  double-clicks still select and copy a word. `prefix+u` picks any of the
   pane's URLs (newest first, fzf). A client attached over ssh or mosh gets the
   URL on its clipboard instead of a browser on this machine.
 - `prefix+C-v` saves the clipboard image as a file where the pane runs (uploaded
