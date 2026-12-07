@@ -972,10 +972,36 @@ class WidgetTests(unittest.TestCase):
                 if out.exists():
                     break
                 time.sleep(0.05)
+            lock = out.with_suffix(".lock")
+            for _ in range(100):
+                if not lock.exists():
+                    break
+                time.sleep(0.05)
             self.assertEqual([vtabs.SGR.sub("", line) for line in widget.plugins(time.time())], ["hello 1h"])
+            # A stale line is dropped, and a run attempted within PLUGIN_TTL is not retried.
             old = now - widget.PLUGIN_MAX_AGE - 10
             os.utime(out, (old, old))
             self.assertEqual(widget.plugins(now), [])
+            self.assertFalse(lock.exists())
+
+    def test_widget_failing_plugin_is_not_respawned_every_render(self):
+        spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
+        widget = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(widget)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": f"{tmp}/cfg", "XDG_CACHE_HOME": f"{tmp}/cache"}
+        ), patch.object(widget.subprocess, "Popen") as popen:
+            plugdir = widget.plugin_dir()
+            plugdir.mkdir(parents=True)
+            exe = plugdir / "fails"
+            exe.write_text("#!/bin/sh\nexit 1\n")
+            exe.chmod(0o755)
+            now = time.time()
+            widget.plugins(now)
+            widget.plugins(now + 30)
+            self.assertEqual(popen.call_count, 1)
+            widget.plugins(now + widget.PLUGIN_TTL + 1)
+            self.assertEqual(popen.call_count, 2)
 
     def test_widget_cost_never_rounds_to_zero(self):
         spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)

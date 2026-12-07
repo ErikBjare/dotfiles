@@ -21,7 +21,8 @@ time are shown, never other category names.
 
 Extra lines: every executable in ~/.config/tmux-vtabs/widget.d/ (sorted by
 name) adds the first line of its output. Each runs detached in the background
-at most every PLUGIN_TTL seconds (killed after PLUGIN_TIMEOUT); the widget
+at most every PLUGIN_TTL seconds, failed runs included (killed after
+PLUGIN_TIMEOUT); the widget
 shows the cached line meanwhile, and drops it once older than PLUGIN_MAX_AGE.
 Lines without their own SGR colours are shown dim. Keep private numbers in the
 plugin, not here.
@@ -163,15 +164,17 @@ def plugins(now):
     cache = cache_dir() / "widget.d"
     lines = []
     for exe in exes:
-        out, lock = cache / f"{exe.name}.txt", cache / f"{exe.name}.lock"
+        out, lock, tried = (cache / f"{exe.name}.{ext}" for ext in ("txt", "lock", "tried"))
         made = mtime(out)
+        last = max(t for t in (made, mtime(tried), 0) if t is not None)
         locked = mtime(lock)
         if locked is not None and now - locked > PLUGIN_TIMEOUT + 60:
             lock.unlink(missing_ok=True)
             locked = None
-        if (made is None or now - made > PLUGIN_TTL) and locked is None:
+        if now - last > PLUGIN_TTL and locked is None:
             try:
                 cache.mkdir(parents=True, exist_ok=True)
+                tried.touch()
                 subprocess.Popen(
                     [sys.executable, __file__, "--run-plugin", str(exe), str(out), str(lock)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -199,7 +202,7 @@ def run_plugin(exe, out, lock):
         return
     os.close(fd)
     try:
-        res = subprocess.run([exe], capture_output=True, text=True, timeout=PLUGIN_TIMEOUT)
+        res = subprocess.run([exe], capture_output=True, text=True, errors="replace", timeout=PLUGIN_TIMEOUT)
         if res.returncode == 0 and res.stdout.strip():
             tmp = out.with_suffix(".tmp")
             tmp.write_text(res.stdout)
