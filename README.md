@@ -133,6 +133,26 @@ job (`stopped: vim`, a forgotten Ctrl-Z). Clicking that row, or `P` in the
 focused sidebar, opens the `prefix+P` process tree for the pane. The visible
 sidebar scans with one `ps` and one `lsof` every 10 s.
 
+## Links and screenshots across ssh
+
+`home/.tmux/remote.py` (bound in `remote.conf`):
+
+- Double-click a URL in a pane to open it (http/https only): an OSC 8 hyperlink
+  (e.g. from Claude Code) or a URL in the text, also when wrapped over lines (any
+  row but a short last one). In a pane running `ssh`,
+  `localhost`/`127.0.0.1`/`0.0.0.0` URLs mean the remote host: the port is
+  forwarded first (`ssh -N -L` with the pane's own ssh options, the same local
+  port when free, reused while it lives), then the forwarded URL opens here.
+  This works in an ssh pane whose remote tmux takes the mouse too (the URL
+  row is handled here; other double-clicks go to the remote). Other
+  double-clicks still select and copy a word. `prefix+u` picks any of the
+  pane's URLs (newest first, fzf). A client attached over ssh or mosh gets the
+  URL on its clipboard instead of a browser on this machine.
+- `prefix+C-v` saves the clipboard image as a file where the pane runs (uploaded
+  over ssh to `~/.cache/pasted/` for an ssh pane) and types its path, e.g. into
+  an agent's prompt on a remote host.
+- tmux passes OSC 8 hyperlinks through to Ghostty, so cmd-click works on them.
+
 ## tmux session saves
 
 `home/.tmux/autosave.sh` runs tmux-resurrect's save every 15 minutes from a loop
