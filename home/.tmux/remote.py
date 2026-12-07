@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -343,6 +344,8 @@ def click(pane, x, y, link=""):
     double-click does (remote.conf sends full-width rows here too: they may
     be part of a wrapped URL)."""
     width = int(tmux("display-message", "-p", "-t", pane, "#{pane_width}").stdout.strip() or 0)
+    if link and not re.match(r"https?://", link):
+        link = ""  # e.g. Claude Code's file:// paths: a double-click copies them
     url = link or url_at(pane_lines(pane), int(y), int(x), width)
     if url:
         open_url(pane, url)
@@ -376,6 +379,9 @@ def urls(pane):
                 items.append(url)
     if not items:
         message("no URLs in this pane")
+        return
+    if not shutil.which("fzf"):
+        message("prefix+u needs fzf; double-click a URL instead")
         return
     pick = subprocess.run(
         ["fzf", "--no-sort", "--prompt", "open> "], input="\n".join(items),

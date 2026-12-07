@@ -166,6 +166,20 @@ class OpenTests(unittest.TestCase):
             remote.open_url("%1", "https://example.com/")  # fine from anywhere
             self.assertEqual(popen.call_args.args[0][-1], "https://example.com/")
 
+    def test_click_on_a_non_web_hyperlink_copies_the_word(self):
+        def fake_tmux(*args):
+            out = "40" if "#{pane_width}" in args else "see /tmp/x.py here"
+            return subprocess.CompletedProcess(args, 0, out, "")
+
+        with patch.object(remote, "tmux", side_effect=fake_tmux), \
+                patch.object(remote, "open_url") as opened, \
+                patch.object(remote, "copy_word") as copied:  # fmt: skip
+            remote.click("%1", "5", "0", "file:///tmp/x.py")
+            self.assertFalse(opened.called)
+            self.assertTrue(copied.called)
+            remote.click("%1", "5", "0", "https://example.com/")
+            opened.assert_called_once_with("%1", "https://example.com/")
+
     def test_a_remote_client_gets_a_remote_localhost_unforwarded(self):
         opened, fwd, calls = self.run_open(
             "localhost:5173/app", ("box", ("--", "box")), client_remote=True
