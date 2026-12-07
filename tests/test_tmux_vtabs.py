@@ -1003,6 +1003,30 @@ class WidgetTests(unittest.TestCase):
             widget.plugins(now + widget.PLUGIN_TTL + 1)
             self.assertEqual(popen.call_count, 2)
 
+    def test_widget_plugin_output_counts_at_exit_and_timeout_kills_its_children(self):
+        spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
+        widget = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(widget)
+        with tempfile.TemporaryDirectory() as tmp:
+            out, lock = Path(tmp, "p.txt"), Path(tmp, "p.lock")
+            quick = Path(tmp, "quick")
+            quick.write_text("#!/bin/sh\n(sleep 5 &)\necho ready\n")
+            quick.chmod(0o755)
+            began = time.time()
+            widget.run_plugin(str(quick), str(out), str(lock))
+            self.assertLess(time.time() - began, 3)
+            self.assertEqual(out.read_text().strip(), "ready")
+            self.assertFalse(lock.exists())
+            slow = Path(tmp, "slow")
+            marker = Path(tmp, "child-alive")
+            slow.write_text(f"#!/bin/sh\n(sleep 2; touch {marker}) &\nsleep 30\n")
+            slow.chmod(0o755)
+            with patch.object(widget, "PLUGIN_TIMEOUT", 0.5):
+                widget.run_plugin(str(slow), str(out), str(lock))
+            time.sleep(2.5)
+            self.assertFalse(marker.exists())
+            self.assertEqual(out.read_text().strip(), "ready")
+
     def test_widget_cost_never_rounds_to_zero(self):
         spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
         widget = importlib.util.module_from_spec(spec)

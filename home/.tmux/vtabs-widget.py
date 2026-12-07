@@ -22,7 +22,7 @@ time are shown, never other category names.
 Extra lines: every executable in ~/.config/tmux-vtabs/widget.d/ (sorted by
 name) adds the first line of its output. Each runs detached in the background
 at most every PLUGIN_TTL seconds, failed runs included (killed after
-PLUGIN_TIMEOUT); the widget
+PLUGIN_TIMEOUT, with everything it started); the widget
 shows the cached line meanwhile, and drops it once older than PLUGIN_MAX_AGE.
 Lines without their own SGR colours are shown dim. Keep private numbers in the
 plugin, not here.
@@ -31,6 +31,7 @@ plugin, not here.
 import datetime
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -201,13 +202,21 @@ def run_plugin(exe, out, lock):
     except FileExistsError:
         return
     os.close(fd)
+    tmp = out.with_suffix(".tmp")
     try:
-        res = subprocess.run([exe], capture_output=True, text=True, errors="replace", timeout=PLUGIN_TIMEOUT)
-        if res.returncode == 0 and res.stdout.strip():
-            tmp = out.with_suffix(".tmp")
-            tmp.write_text(res.stdout)
+        with open(tmp, "wb") as fh:
+            proc = subprocess.Popen(
+                [exe], stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.DEVNULL, start_new_session=True
+            )
+            try:
+                code = proc.wait(timeout=PLUGIN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                return
+        if code == 0 and tmp.read_text(errors="replace").strip():
             tmp.replace(out)
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         pass
     finally:
         lock.unlink(missing_ok=True)
