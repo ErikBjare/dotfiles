@@ -14,6 +14,7 @@ opens the forwarded URL here. A client attached over ssh (or from a phone)
 gets the URL copied to its clipboard instead: a browser here is not theirs.
 """
 
+import errno
 import json
 import os
 import re
@@ -29,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vtabs  # noqa: E402  (ssh target discovery and options, cache dir)
 
 URL = re.compile(
-    r"""(?:https?://|file://)[^\s<>"'`]+"""
+    r"""https?://[^\s<>"'`]+"""
     r"""|(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d+(?:/[^\s<>"'`]*)?"""
 )
 TRAILING = ".,;:!?)]}'\""  # sentence punctuation after a URL is not part of it
@@ -127,11 +128,20 @@ def client_is_remote():
 
 
 def free(port):
-    with socket.socket() as s:
+    """Free on both loopbacks: a browser may resolve localhost to ::1 first,
+    and a local server there (e.g. Vite) would shadow the forward."""
+    for family, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
         try:
-            s.bind(("127.0.0.1", port))
+            s = socket.socket(family)
         except OSError:
-            return False
+            continue  # no IPv6
+        with s:
+            try:
+                s.bind((addr, port))
+            except OSError as e:
+                if family == socket.AF_INET6 and e.errno == errno.EADDRNOTAVAIL:
+                    continue
+                return False
     return True
 
 
@@ -160,6 +170,10 @@ def load_forwards():
         return {}
 
 
+def forward_host(rhost):
+    return f"[{rhost}]" if ":" in rhost else rhost
+
+
 def forward(host, conn, rhost, rport):
     """Local port forwarding to rhost:rport on the remote side; an existing
     forward of ours is reused. Raises RuntimeError when ssh fails."""
@@ -169,10 +183,11 @@ def forward(host, conn, rhost, rport):
     if entry and alive(entry["pid"]) and listening(entry["lport"]):
         return entry["lport"]
     lport = rport if rport >= 1024 and free(rport) else 0
-    if not lport:
+    while not lport:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             lport = s.getsockname()[1]
+        lport = lport if free(lport) else 0
     argv = [
         "ssh", "-N", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
         "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
@@ -180,7 +195,8 @@ def forward(host, conn, rhost, rport):
         # Its own connection: a shared ControlMaster exits with its last
         # session and would take the forward with it.
         "-o", "ControlMaster=no", "-o", "ControlPath=none",
-        "-L", f"127.0.0.1:{lport}:{rhost}:{rport}",
+        # localhost: both loopbacks (see free()); an IPv6 host needs brackets.
+        "-L", f"localhost:{lport}:{forward_host(rhost)}:{rport}",
         *conn,
     ]  # fmt: skip
     proc = subprocess.Popen(
@@ -237,6 +253,12 @@ def rewrite_port(url, lport):
 
 
 def open_url(pane, url):
+    url = normalize(url)
+    # Only web links: an OSC 8 target can differ from its text, and other
+    # schemes (file://, app handlers) would launch things on this machine.
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        message(f"not opening {url[:60]}: only http(s) links")
+        return
     remote = pane_remote(pane)
     url, target = local_url(url, remote)
     if target:
@@ -264,11 +286,29 @@ def open_url(pane, url):
 
 def click(pane, x, y, link=""):
     """A double-click at (x, y): open the hyperlink there (OSC 8, e.g. from
-    Claude Code), else the URL in the text."""
+    Claude Code), else the URL in the text, else copy the word as a
+    double-click does (remote.conf sends full-width rows here too: they may
+    be part of a wrapped URL)."""
     width = int(tmux("display-message", "-p", "-t", pane, "#{pane_width}").stdout.strip() or 0)
     url = link or url_at(pane_lines(pane), int(y), int(x), width)
     if url:
         open_url(pane, url)
+    else:
+        copy_word(pane, int(x), int(y))
+
+
+def copy_word(pane, x, y):
+    """tmux's own double-click: select the word at (x, y) and copy it."""
+    args = ["copy-mode", "-H", "-t", pane, ";", "send-keys", "-t", pane, "-X", "top-line", ";"]
+    args += ["send-keys", "-t", pane, "-X", "start-of-line", ";"]
+    if y:
+        args += ["send-keys", "-t", pane, "-N", str(y), "-X", "cursor-down", ";"]
+    if x:
+        args += ["send-keys", "-t", pane, "-N", str(x), "-X", "cursor-right", ";"]
+    args += ["send-keys", "-t", pane, "-X", "select-word"]
+    tmux(*args)
+    time.sleep(0.3)
+    tmux("send-keys", "-t", pane, "-X", "copy-pipe-and-cancel")
 
 
 def urls(pane):

@@ -136,8 +136,8 @@ sidebar scans with one `ps` and one `lsof` every 10 s.
 
 `home/.tmux/remote.py` (bound in `remote.conf`):
 
-- Double-click a URL in a pane to open it: an OSC 8 hyperlink (e.g. from Claude
-  Code) or a URL in the text, also when wrapped over lines. In a pane running
+- Double-click a URL in a pane to open it (http/https only): an OSC 8 hyperlink
+  (e.g. from Claude Code) or a URL in the text, also when wrapped over lines. In a pane running
   `ssh`, `localhost`/`127.0.0.1`/`0.0.0.0` URLs mean the remote host: the port is
   forwarded first (`ssh -N -L` with the pane's own ssh options, the same local
   port when free, reused while it lives), then the forwarded URL opens here.

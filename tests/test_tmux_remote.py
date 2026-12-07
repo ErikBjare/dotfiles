@@ -46,7 +46,23 @@ class UrlTests(unittest.TestCase):
         self.assertEqual(remote.local_url("http://[::1]:8080/", ssh)[1], ("::1", 8080))
         self.assertIsNone(remote.local_url("http://localhost:5173/", None)[1])  # local pane
         self.assertIsNone(remote.local_url("https://example.com/", ssh)[1])
-        self.assertIsNone(remote.local_url("file://localhost/etc/hosts", ssh)[1])
+
+    def test_forward_spec_and_free_ports(self):
+        self.assertEqual(remote.forward_host("::1"), "[::1]")
+        self.assertEqual(remote.forward_host("127.0.0.1"), "127.0.0.1")
+        # A port taken on ::1 only (e.g. a local Vite) is not free: a browser
+        # resolving localhost to ::1 would reach it instead of the forward.
+        import socket
+        try:
+            s6 = socket.socket(socket.AF_INET6)
+            s6.bind(("::1", 0))
+        except OSError:
+            self.skipTest("no IPv6 loopback")
+        with s6:
+            port = s6.getsockname()[1]
+            s6.listen()
+            self.assertFalse(remote.free(port))
+        self.assertTrue(remote.free(port))
 
     def test_rewrite_port(self):
         self.assertEqual(
@@ -85,6 +101,12 @@ class OpenTests(unittest.TestCase):
         opened, fwd, _ = self.run_open("http://localhost:8000/", None)  # a local pane
         self.assertEqual(opened, "http://localhost:8000/")
         self.assertIsNone(fwd)
+
+    def test_only_web_links_open(self):
+        for url in ("file:///Applications/Calculator.app", "x-man-page://ls", "ssh://box"):
+            opened, fwd, calls = self.run_open(url, None)
+            self.assertIsNone(opened, url)
+            self.assertTrue(any(c[0] == "display-message" for c in calls))
 
     def test_a_remote_client_gets_the_url_on_its_clipboard(self):
         opened, _, calls = self.run_open("https://example.com/", None, client_remote=True)
