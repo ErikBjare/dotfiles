@@ -427,7 +427,22 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                     out.extend(proc_rows(win, idx_w))
                     if win["id"] in remotes:
                         out.extend(remote_rows(remotes[win["id"]], sel, idx_w, cols, now, win["id"]))
+        # Remote sessions seen on a host but shown by no ssh window here: one
+        # group per host, after the local sessions (not clickable).
+        for host, found in elsewhere.items():
+            out.append(([], None, False))
+            head = [("▸ " if collapse else "▾ ", "38;5;245"), (f"⇄ {host}", REMOTE_SGR["live"])]
+            if collapse:
+                head.append((f"  {len(found)}s", "38;5;242"))
+            state = rollup(st for _, st in found.values())
+            out.append((badge_right(head, state, cols), None, False))
+            if not collapse:
+                for name, (nwin, st) in found.items():
+                    segs = [("  " + name, "38;5;250"), (f"  {nwin}w", "38;5;242")]
+                    out.append((badge_right(segs, st, cols), None, False))
         return out
+
+    elsewhere = remote_elsewhere(remotes)
 
     budget = rows - 1 if focused else rows
     out = layout(False)
@@ -516,8 +531,8 @@ def parse_remote_target(target):
 
 
 def remote_rows(info, selected, idx_w, cols, now, local=""):
-    """Rows nested under a local ssh window: the remote session it shows,
-    then one summary row for the host's other sessions."""
+    """Rows nested under a local ssh window: the remote session it shows.
+    The host's other sessions are listed once, at the bottom."""
     host, session, panes = info["host"], info["session"], info["panes"]
     if info.get("lost"):  # ssh exited: the last tree seen, dimmed, unclickable
         live = remote_rows({**info, "lost": False}, False, idx_w, cols, now, local) if panes else []
@@ -530,26 +545,70 @@ def remote_rows(info, selected, idx_w, cols, now, local=""):
         segs = [(" " * (idx_w + 2) + f"↳ {host}: {status}", "38;5;242")]
         return [(segs, None, selected)]
     grouped = windows(panes, per_session=True)
-    others = {}
     for wid, wpanes in grouped.items():
         win = window_info(wpanes)
         if not win:
             continue
         first = wpanes[0]
         if first["session_name"] != session:
-            others.setdefault(first["session_name"], []).append(win["state"])
-            continue
+            continue  # listed once, at the bottom (remote_elsewhere)
         win.update(id=remote_target(host, first, local), index="↳" + first["window_index"], bell=False)
         hit = bool(selected) and wid.rsplit(":", 1)[-1] == remote_active(info)
         for segs, _, _ in window_rows(win, hit, idx_w + 2, cols, now):
             if not hit:
                 segs[1] = (segs[1][0], "38;5;242")  # dim nested index
             out.append((segs, win["id"], hit))
-    if others:
-        names = " ".join(others)
-        state = rollup(st for states in others.values() for st in states)
-        head = [(" " * (idx_w + 1) + f"↳ +{len(others)} on {host}: {names}", "38;5;242")]
-        out.append((badge_right(head, state, cols), None, False))
+    return out
+
+
+def remote_elsewhere(remotes):
+    """{label: {session: (windows, state)}} for remote sessions that no local
+    ssh window shows, from the hosts' live polls.
+
+    One group per remote tmux server. Polls that share a pane (its pid,
+    unique per machine, with pane id and session) are the same server,
+    however ssh was invoked (ssh box, ssh me@box, ssh -A box, any alias);
+    me@box and you@box running their own servers stay apart. The label is
+    the host, or the ssh destination when two servers share a host name.
+    """
+    servers = []  # [host, pane keys, polls]
+    for info in remotes.values():
+        if info.get("lost") or not info["panes"]:
+            continue
+        pids = {
+            (p["pane_pid"], p["pane_id"], p["session_name"])
+            for p in info["panes"] if p.get("pane_pid")
+        }
+        group = [info["host"], pids, [info]]
+        for other in [s for s in servers if s[1] & pids]:
+            servers.remove(other)
+            group[0] = other[0]  # named as first seen
+            group[1] |= other[1]
+            group[2] = other[2] + group[2]
+        servers.append(group)
+    names = [host for host, _, _ in servers]
+    out = {}
+    for host, _, polls in servers:
+        shown = {info["session"] for info in polls}
+        found = {}  # session -> {window id: state}, from every poll of this server
+        for info in polls:  # each polled on its own (cache per ssh options)
+            for wpanes in windows(info["panes"], per_session=True).values():
+                win = window_info(wpanes)
+                name = wpanes[0]["session_name"]
+                if win and name not in shown:
+                    found.setdefault(name, {})[wpanes[0]["window_id"]] = win["state"]
+        if found:
+            label = host
+            if names.count(host) > 1:  # e.g. me@box and you@box
+                conn = polls[0].get("conn") or ()
+                label = conn[-1] if conn else host
+            base, n = label, 1
+            while label in out:  # same destination, other server (e.g. another port)
+                n += 1
+                label = f"{base} ({n})"
+            out[label] = {
+                name: (len(wins), rollup(wins.values())) for name, wins in found.items()
+            }
     return out
 
 

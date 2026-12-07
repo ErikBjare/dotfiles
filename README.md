@@ -120,7 +120,8 @@ RSS per window for its Python process. `prefix+w` also shows full agent titles.
 A window running `ssh` into a host's tmux is labelled `⇄ host · session` in its
 own colour, with the remote session's windows nested under it (polled every 5 s
 over the pane's own ssh options and a separate ControlMaster, only while a
-sidebar is visible). When ssh exits, the last tree seen stays, dimmed, under
+sidebar is visible). The host's other sessions, the ones no ssh window here
+shows, are listed once at the bottom under `⇄ host`. When ssh exits, the last tree seen stays, dimmed, under
 `↳ host: disconnected` until the pane is used again or reconnects. The bottom
 rows show `@vtabs-widget` output (default `vtabs-widget.py`: 7-day limit, open
 Claude sessions and their spend, ActivityWatch time today).

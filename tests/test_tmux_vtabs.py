@@ -382,7 +382,7 @@ class RemoteTests(unittest.TestCase):
         ]:
             self.assertEqual(vtabs.remote_session(title), session, title)
 
-    def test_remote_rows_nest_attached_session_and_summarise_others(self):
+    def test_remote_rows_nest_attached_session_and_group_others_at_bottom(self):
         local = pane(pane_current_command="ssh", pane_title="[work:1] x")
         rpanes = [
             remote_pane(session_name="work", window_id="@5", window_index="1",
@@ -399,8 +399,12 @@ class RemoteTests(unittest.TestCase):
         self.assertTrue(lines[2].endswith("1m +"))
         self.assertIn("↳2 Busy one", lines[3])  # inferred working from the spinner
         self.assertTrue(lines[3].endswith("~"))
-        self.assertIn("+1 on box: other", lines[4])
-        self.assertTrue(lines[4].endswith("!"))
+        # The host's other sessions: one group at the bottom, not per ssh window.
+        self.assertEqual(lines[4], "")
+        self.assertRegex(lines[5], r"^ ▾ ⇄ box +!$")
+        self.assertRegex(lines[6], r"^   other  1w +!$")
+        self.assertEqual(len(lines), 7)
+        self.assertEqual(rows[5][1], None)
         # The local ssh window shows the attached remote session's state,
         # and so does its session header, whether or not the list fits.
         self.assertTrue(lines[1].endswith("~"))
@@ -411,6 +415,56 @@ class RemoteTests(unittest.TestCase):
         self.assertIn("box: …", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
         remotes[key(local)]["failed"] = True
         self.assertIn("box: no answer", text(vtabs.build([local], local, 40, 20, remotes=remotes))[2])
+
+    def test_other_remote_sessions_listed_once_per_server(self):
+        # Two ssh windows into one host, a third into another; a lost one.
+        a = pane(pane_id="%1", window_id="@1", pane_current_command="ssh")
+        b = pane(pane_id="%2", window_id="@2", window_index="2", pane_current_command="ssh")
+        c = pane(pane_id="%3", window_id="@3", window_index="3", pane_current_command="ssh")
+        host = [
+            remote_pane(session_name="work", window_id="@5", pane_pid="105"),
+            remote_pane(session_name="erb", window_id="@6", pane_id="%6", pane_pid="106"),
+            remote_pane(session_name="scout", window_id="@7", pane_id="%7", pane_pid="107",
+                        state="done", since="1"),
+            remote_pane(session_name="scout", window_id="@8", pane_id="%8", pane_pid="108"),
+        ]  # fmt: skip
+        other = [remote_pane(session_name="ops", window_id="@9", pane_id="%9", pane_pid="9")]
+        remotes = {
+            key(a): {"host": "box", "conn": ("--", "box"), "session": "work", "panes": host},
+            # Another way (an alias) to reach the same server: its own, slightly older poll.
+            key(b): {"host": "box-alias", "conn": ("-A", "--", "me@box-alias"), "session": "erb",
+                     "panes": host[1:]},
+            key(c): {"host": "gone", "session": "ops", "panes": other, "lost": True},
+        }  # fmt: skip
+        self.assertEqual(vtabs.remote_elsewhere(remotes), {"box": {"scout": (2, "done")}})
+        lines = text(vtabs.build([a, b, c], a, 40, 30, now=1000, remotes=remotes))
+        self.assertEqual(sum("scout" in line for line in lines), 1)
+        self.assertFalse(any("▾ ⇄ gone" in line for line in lines))  # lost: no fresh poll
+        # Collapsed (overflow): the host header alone, with a session count.
+        lines = text(vtabs.build([a, b, c], a, 40, 10, now=1000, remotes=remotes))
+        self.assertTrue(any(re.match(r"^ ▸ ⇄ box  1s +\+$", line) for line in lines), lines)
+        # Same host name, a separate server (no shared process): its own group.
+        d = pane(pane_id="%4", window_id="@4", window_index="4", pane_current_command="ssh")
+        theirs = [
+            remote_pane(session_name="work", window_id="@5", pane_pid="205"),  # same ids
+            remote_pane(session_name="scout", window_id="@7", pane_id="%7", pane_pid="207"),
+        ]
+        two = {
+            key(a): {"host": "box", "conn": ("--", "me@box"), "session": "work", "panes": host},
+            key(d): {"host": "box", "conn": ("--", "you@box"), "session": "scout", "panes": theirs},
+        }
+        self.assertEqual(vtabs.remote_elsewhere(two), {
+            "me@box": {"erb": (1, ""), "scout": (2, "done")},
+            "you@box": {"work": (1, "")},
+        })
+        # Same destination, separate servers (e.g. -p 2222): both kept.
+        two[key(d)]["conn"] = ("-p", "2222", "--", "me@box")
+        self.assertEqual(set(vtabs.remote_elsewhere(two)), {"me@box", "me@box (2)"})
+        # A session only the alias's (fresher) poll has is listed too.
+        remotes[key(b)]["panes"] = host[1:] + [
+            remote_pane(session_name="new", window_id="@20", pane_id="%20", pane_pid="120")
+        ]
+        self.assertEqual(set(vtabs.remote_elsewhere(remotes)["box"]), {"scout", "new"})
 
     def test_ssh_window_is_labelled_by_host_and_session(self):
         local = pane(pane_current_command="ssh", pane_title="[work:1] ✳ Some remote title")
