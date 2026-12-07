@@ -952,6 +952,31 @@ class WidgetTests(unittest.TestCase):
         self.assertEqual(rows[1:], ["▌1 One", "", "w1"])
         self.assertNotIn("w1", text(vtabs.build(panes, panes[0], 32, 3, widget=widget)))
 
+    def test_widget_plugins_run_in_background_and_show_cached_line(self):
+        spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
+        widget = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(widget)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": f"{tmp}/cfg", "XDG_CACHE_HOME": f"{tmp}/cache"}
+        ):
+            plugdir = widget.plugin_dir()
+            plugdir.mkdir(parents=True)
+            exe = plugdir / "10-hello"
+            exe.write_text("#!/bin/sh\necho 'hello 1h'\necho second\n")
+            exe.chmod(0o755)
+            (plugdir / "20-not-executable").write_text("#!/bin/sh\necho nope\n")
+            now = time.time()
+            self.assertEqual(widget.plugins(now), [])
+            out = widget.cache_dir() / "widget.d" / "10-hello.txt"
+            for _ in range(100):
+                if out.exists():
+                    break
+                time.sleep(0.05)
+            self.assertEqual([vtabs.SGR.sub("", line) for line in widget.plugins(time.time())], ["hello 1h"])
+            old = now - widget.PLUGIN_MAX_AGE - 10
+            os.utime(out, (old, old))
+            self.assertEqual(widget.plugins(now), [])
+
     def test_widget_cost_never_rounds_to_zero(self):
         spec = importlib.util.spec_from_file_location("vtabs_widget", WIDGET)
         widget = importlib.util.module_from_spec(spec)

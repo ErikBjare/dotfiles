@@ -18,12 +18,20 @@ AW_TTL seconds, caching the result; "agents" is focused, not-AFK time on
 windows whose title carries a Claude Code status glyph, i.e. the global
 version of the statusline's per-session eye time. Only total, Work and agent
 time are shown, never other category names.
+
+Extra lines: every executable in ~/.config/tmux-vtabs/widget.d/ (sorted by
+name) adds the first line of its output. Each runs detached in the background
+at most every PLUGIN_TTL seconds (killed after PLUGIN_TIMEOUT); the widget
+shows the cached line meanwhile, and drops it once older than PLUGIN_MAX_AGE.
+Lines without their own SGR colours are shown dim. Keep private numbers in the
+plugin, not here.
 """
 
 import datetime
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
 import urllib.request
@@ -34,6 +42,17 @@ AW_TTL = 60
 DAY_STARTS = 4  # hour; matches aw-webui's default "start of day"
 COLOURS = {"working": 229, "waiting": 110}
 DIM, LABEL = 242, 246
+PLUGIN_TTL = 300
+PLUGIN_TIMEOUT = 120
+PLUGIN_MAX_AGE = 3600
+
+
+def cache_dir():
+    return Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tmux-vtabs")
+
+
+def plugin_dir():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "tmux-vtabs", "widget.d")
 
 
 def c(code, text, bold=False):
@@ -103,8 +122,7 @@ def aw_query():
 
 
 def aw(now):
-    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    path = Path(base, "tmux-vtabs", "widget-aw.json")
+    path = cache_dir() / "widget-aw.json"
     try:
         cached = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -129,13 +147,79 @@ def aw(now):
     return c(DIM, " · ").join(parts)
 
 
+def mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def plugins(now):
+    """Cached first lines of widget.d plugins; refreshes stale ones in the background."""
+    try:
+        exes = sorted(e for e in plugin_dir().iterdir() if e.is_file() and os.access(e, os.X_OK))
+    except OSError:
+        return []
+    cache = cache_dir() / "widget.d"
+    lines = []
+    for exe in exes:
+        out, lock = cache / f"{exe.name}.txt", cache / f"{exe.name}.lock"
+        made = mtime(out)
+        locked = mtime(lock)
+        if locked is not None and now - locked > PLUGIN_TIMEOUT + 60:
+            lock.unlink(missing_ok=True)
+            locked = None
+        if (made is None or now - made > PLUGIN_TTL) and locked is None:
+            try:
+                cache.mkdir(parents=True, exist_ok=True)
+                subprocess.Popen(
+                    [sys.executable, __file__, "--run-plugin", str(exe), str(out), str(lock)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                pass
+        if made is None or now - made > PLUGIN_MAX_AGE:
+            continue
+        try:
+            line = out.read_text().splitlines()[0].strip()
+        except (OSError, IndexError):
+            continue
+        if line:
+            lines.append(line if "\x1b[" in line else c(DIM, line))
+    return lines
+
+
+def run_plugin(exe, out, lock):
+    """Runs one plugin under a lock file; replaces its cached output only on success."""
+    out, lock = Path(out), Path(lock)
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return
+    os.close(fd)
+    try:
+        res = subprocess.run([exe], capture_output=True, text=True, timeout=PLUGIN_TIMEOUT)
+        if res.returncode == 0 and res.stdout.strip():
+            tmp = out.with_suffix(".tmp")
+            tmp.write_text(res.stdout)
+            tmp.replace(out)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        lock.unlink(missing_ok=True)
+
+
 def main():
+    if sys.argv[1:2] == ["--run-plugin"]:
+        run_plugin(*sys.argv[2:5])
+        return
     try:
         state = json.load(sys.stdin)
     except ValueError:
         return
     now = int(state.get("now") or time.time())
-    for line in (agents(state), aw(now)):
+    for line in (agents(state), aw(now), *plugins(now)):
         if line:
             print(line)
 
