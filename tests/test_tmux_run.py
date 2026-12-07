@@ -97,6 +97,12 @@ class TmuxRunTests(unittest.TestCase):
         self.assertEqual(self.run_cli("--wait", pane, timeout=10).returncode, 6)
         self.assertIn(["a", "b"], [l.split() for l in self.output(pane).splitlines()])
 
+    def test_single_argument_ending_in_semicolon(self):
+        for cmd in [";", "true;", "echo a\\;"]:
+            pane = self.start("--", cmd)
+            self.assertEqual(self.tmux("display", "-p", "-t", pane, "#{@run-cmd}"), cmd + "\n")
+            self.run_cli("--wait", pane)
+
     def test_single_argument_runs_in_shell(self):
         pane = self.start("--", "echo hi | tr a-z A-Z && exit 5")
         self.assertEqual(self.run_cli("--wait", pane).returncode, 5)
@@ -123,8 +129,9 @@ class TmuxRunTests(unittest.TestCase):
 
     def test_wait_when_wrapper_killed(self):
         pane = self.start("--", "sleep", "60")
-        pid = self.tmux("display", "-p", "-t", pane, "#{pane_pid}").strip()
-        time.sleep(0.3)
+        # remain-on-exit is on once tmux-run has returned the pane id.
+        pid, roe = self.tmux("display", "-p", "-t", pane, "#{pane_pid} #{remain-on-exit}").split()
+        self.assertEqual(roe, "on")
         os.killpg(int(pid), 9)  # no chance to record a status
         r = self.run_cli("--wait", pane, timeout=15)
         self.assertEqual(r.returncode, 137, r.stderr)
