@@ -142,6 +142,30 @@ that silently stops when status-right is reset while another tmux server runs,
 or while the status bar is hidden. Continuum still restores on start. Failed or
 stale saves show a tmux message.
 
+## tmux-run
+
+`home/.bin/tmux-run` is for agents (Claude Code, Codex, gptme) that start a long
+command where the human can watch it. `tmux-run -- make test` opens a detached
+window in the caller's session (`-t PANE` splits that pane instead, `-t SESSION:`
+uses that session, `-d DIR` sets the directory) and prints its pane id, say
+`%12`. `tmux-run --wait %12` blocks until the command exits and exits with its
+status; `tmux-run --status %12` prints the status or `running`. The pane stays
+open with its output and records `@run-status` and `@run-done` (epoch) as pane
+options, and signals `tmux wait-for run-12`, so nothing has to scrape the
+terminal. One argument runs with `sh -c`; several run as given. The pane gets the
+tmux server's environment, not the caller's.
+
+## SSH agent socket
+
+On SSH logins with a forwarded agent, interactive fish links `~/.ssh/agent.sock`
+to the newest agent socket and sets `SSH_AUTH_SOCK` to the link
+(`home/.config/fish/config.fish`). Shells and tmux panes opened before a
+reconnect keep a working agent without reattaching. With concurrent logins the
+newest wins; when it disconnects, the next prompt in a shell of a login that is
+still connected points the link back at that login's agent. tmux's default
+`update-environment` still copies the login's real socket into the session
+environment on attach; new panes relink to it, which is the same socket.
+
 ## Thanks to...
  - [Johan Bjäreholt](https://github.com/johan-bjareholt/) for his [dotfiles](https://github.com/johan-bjareholt/linux-configs)
  - [brafales](https://github.com/brafales/) for his [XMonad config](https://github.com/brafales/xmonad-config) and [guide](http://thinkingeek.com/2011/11/21/simple-guide-configure-xmonad-dzen2-conky/)
