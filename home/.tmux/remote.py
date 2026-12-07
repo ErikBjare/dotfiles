@@ -240,7 +240,9 @@ def local_url(url, remote):
     if not remote or host not in LOOPBACK or parts.scheme not in ("http", "https", "ws", "wss"):
         return url, None
     rport = parts.port or (443 if parts.scheme in ("https", "wss") else 80)
-    rhost = "127.0.0.1" if host in ("0.0.0.0", "localhost") else host.strip("[]")
+    # The remote sshd resolves "localhost" and tries ::1 and 127.0.0.1: a
+    # server there may listen on either (e.g. Vite on ::1 only).
+    rhost = "localhost" if host in ("0.0.0.0", "localhost") else host.strip("[]")
     return url, (rhost, rport)
 
 
@@ -337,19 +339,23 @@ def urls(pane):
 def clipboard_png(dest):
     """Write the clipboard's image to dest (PNG); False if it holds none."""
     if sys.platform == "darwin":
-        script = (
-            "try\n"
-            "  set png to (the clipboard as «class PNGf»)\n"
-            "on error\n"
-            "  return \"none\"\n"
-            "end try\n"
-            f"set f to open for access POSIX file {json.dumps(str(dest))} with write permission\n"
-            "set eof f to 0\n"
-            "write png to f\n"
-            "close access f\n"
-            "return \"ok\""
+        script = (  # the path comes in as an argument: no quoting to get wrong
+            "on run argv\n"
+            "  try\n"
+            "    set png to (the clipboard as «class PNGf»)\n"
+            "  on error\n"
+            "    return \"none\"\n"
+            "  end try\n"
+            "  set f to open for access POSIX file (item 1 of argv) with write permission\n"
+            "  set eof f to 0\n"
+            "  write png to f\n"
+            "  close access f\n"
+            "  return \"ok\"\n"
+            "end run"
         )
-        out = subprocess.run(["osascript", "-e", script], capture_output=True, text=True).stdout
+        out = subprocess.run(
+            ["osascript", "-e", script, str(dest)], capture_output=True, text=True
+        ).stdout
         return out.strip() == "ok"
     for argv in (["wl-paste", "-t", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
         try:
@@ -370,10 +376,13 @@ def upload(conn, path):
         f'cat > "$d/{path.name}" && printf %s "$d/{path.name}"'
     )
     with open(path, "rb") as data:
-        done = subprocess.run(
-            vtabs.ssh_command(conn, "sh -c " + shlex.quote(script)),
-            stdin=data, capture_output=True, timeout=60,
-        )  # fmt: skip
+        try:
+            done = subprocess.run(
+                vtabs.ssh_command(conn, "sh -c " + shlex.quote(script)),
+                stdin=data, capture_output=True, timeout=60,
+            )  # fmt: skip
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("timed out") from None
     out = done.stdout.decode(errors="replace").strip()
     if done.returncode or not out:
         raise RuntimeError(done.stderr.decode(errors="replace").strip()[-80:] or "no path")
@@ -398,7 +407,8 @@ def paste_image(pane):
         except RuntimeError as e:
             message(f"upload to {host} failed: {e}")
             return
-        path.unlink(missing_ok=True)
+        finally:
+            path.unlink(missing_ok=True)
     else:
         typed = str(path)
     tmux("send-keys", "-t", pane, "-l", shlex.quote(typed) + " ")

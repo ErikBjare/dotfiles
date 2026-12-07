@@ -40,9 +40,10 @@ class UrlTests(unittest.TestCase):
     def test_local_url_forwards_only_a_remote_loopback(self):
         ssh = ("box", ("--", "box"))
         self.assertEqual(
-            remote.local_url("localhost:5173/x", ssh), ("http://localhost:5173/x", ("127.0.0.1", 5173))
+            remote.local_url("localhost:5173/x", ssh), ("http://localhost:5173/x", ("localhost", 5173))
         )
-        self.assertEqual(remote.local_url("https://0.0.0.0/x", ssh)[1], ("127.0.0.1", 443))
+        self.assertEqual(remote.local_url("https://0.0.0.0/x", ssh)[1], ("localhost", 443))
+        self.assertEqual(remote.local_url("http://127.0.0.1:9/", ssh)[1], ("127.0.0.1", 9))
         self.assertEqual(remote.local_url("http://[::1]:8080/", ssh)[1], ("::1", 8080))
         self.assertIsNone(remote.local_url("http://localhost:5173/", None)[1])  # local pane
         self.assertIsNone(remote.local_url("https://example.com/", ssh)[1])
@@ -92,7 +93,7 @@ class OpenTests(unittest.TestCase):
         ssh = ("box", ("-p", "2222", "--", "me@box"))
         opened, fwd, _ = self.run_open("localhost:5173/app", ssh)
         self.assertEqual(opened, "http://localhost:6001/app")
-        self.assertEqual(fwd.args, ("box", ("-p", "2222", "--", "me@box"), "127.0.0.1", 5173))
+        self.assertEqual(fwd.args, ("box", ("-p", "2222", "--", "me@box"), "localhost", 5173))
 
     def test_other_urls_open_as_they_are(self):
         opened, fwd, _ = self.run_open("https://example.com/", ("box", ("--", "box")))
