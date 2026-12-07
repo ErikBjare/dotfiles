@@ -1,5 +1,6 @@
 """Links and screenshots across ssh panes (home/.tmux/remote.py)."""
 
+import os
 import subprocess
 import sys
 import unittest
@@ -30,13 +31,26 @@ class UrlTests(unittest.TestCase):
     def test_url_at_position_and_across_wrapped_lines(self):
         width = 20
         url = "http://localhost:5173/some/long/path"
-        lines = ["open " + url[:15], url[15:35], url[35:] + " ok", "plain"]
-        self.assertEqual(len(lines[0]), width)
-        self.assertEqual(remote.url_at(lines, 0, 7, width), url)  # first part
-        self.assertEqual(remote.url_at(lines, 2, 0, width), url)  # last part
+        # Logical lines (capture-pane -J): the first wraps over rows 0-2.
+        lines = ["open " + url, "plain", "x" * 12 + "http://a", "bc def"]
+        self.assertEqual(remote.url_at(lines, 0, 7, width), url)  # first row
+        self.assertEqual(remote.url_at(lines, 2, 0, width), url)  # its last row
         self.assertIsNone(remote.url_at(lines, 0, 1, width))  # "open"
-        self.assertIsNone(remote.url_at(lines, 3, 1, width))
+        self.assertIsNone(remote.url_at(lines, 3, 1, width))  # "plain"
+        # Ends exactly at the edge without wrapping: not joined with "bc".
+        self.assertEqual(remote.url_at(lines, 4, 15, width), "http://a")
         self.assertIsNone(remote.url_at(lines, 9, 1, width))
+
+    def test_messages_are_literal(self):
+        calls = []
+        with patch.object(remote, "tmux", side_effect=lambda *a: calls.append(a)):
+            remote.message("opened https://example.com/#(touch /tmp/pwned)")
+        self.assertEqual(calls[-1][-1], "opened https://example.com/##(touch /tmp/pwned)")
+
+    def test_ours_checks_the_process_is_our_forward(self):
+        me = {"pid": os.getpid(), "lport": 6001}
+        self.assertFalse(remote.ours(me))  # a reused pid: this python, not ssh
+        self.assertFalse(remote.ours({"pid": 999999999, "lport": 6001}))
 
     def test_local_url_forwards_only_a_remote_loopback(self):
         ssh = ("box", ("--", "box"))
@@ -124,6 +138,14 @@ class OpenTests(unittest.TestCase):
             self.assertFalse(popen.called)
             remote.open_url("%1", "https://example.com/")  # fine from anywhere
             self.assertEqual(popen.call_args.args[0][-1], "https://example.com/")
+
+    def test_a_remote_client_gets_a_remote_localhost_unforwarded(self):
+        opened, fwd, calls = self.run_open(
+            "localhost:5173/app", ("box", ("--", "box")), client_remote=True
+        )
+        self.assertIsNone(opened)
+        self.assertIsNone(fwd)  # a forward here would not be on their device
+        self.assertIn(("set-buffer", "-w", "http://localhost:5173/app"), calls)
 
     def test_a_remote_client_gets_the_url_on_its_clipboard(self):
         opened, _, calls = self.run_open("https://example.com/", None, client_remote=True)

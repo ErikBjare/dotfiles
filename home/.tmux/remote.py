@@ -13,7 +13,8 @@ A pane running ssh shows the remote host's screen, so its localhost is the
 remote one: opening http://localhost:5173 from it first forwards that port
 over ssh (the pane's own ssh options; the same local port if free), then
 opens the forwarded URL here. A client attached over ssh (or from a phone)
-gets the URL copied to its clipboard instead: a browser here is not theirs.
+gets the URL copied to its clipboard instead: a browser here is not theirs
+(a remote localhost URL is not forwarded for it: the port would open here).
 """
 
 import errno
@@ -52,7 +53,9 @@ def client_args(flag="-c"):
 
 
 def message(text):
-    tmux("display-message", *client_args(), text)
+    # Literal: the text holds URLs from arbitrary programs, and tmux expands
+    # formats in a message (#(cmd) would run cmd here).
+    tmux("display-message", *client_args(), text.replace("#", "##"))
 
 
 # ---------------------------------------------------------------- finding URLs
@@ -76,28 +79,26 @@ def urls_in(text):
 
 
 def url_at(lines, row, col, width):
-    """The URL under (row, col) of the visible lines, if any. Lines filled to
-    the pane's width wrap on into the next one, so a URL may span them.
+    """The URL under (row, col) of the visible screen, if any. `lines` are
+    the logical lines (capture-pane -J: tmux joins only rows that really
+    wrapped), so a URL may span rows but never runs into the next line.
     (Columns assume one cell per character: wide characters shift them.)"""
-    if not 0 <= row < len(lines):
-        return None
-    first = row
-    while first > 0 and len(lines[first - 1]) >= width:
-        first -= 1
-    last = row
-    while last + 1 < len(lines) and len(lines[last]) >= width:
-        last += 1
-    joined = "".join(lines[first : last + 1])
-    offset = sum(len(line) for line in lines[first:row]) + col
-    for start, end, url in urls_in(joined):
-        if start <= offset < end:
-            return url
+    top = 0  # the screen row each logical line starts on
+    for line in lines:
+        rows = max(1, -(-len(line) // width)) if width else 1
+        if top <= row < top + rows:
+            offset = (row - top) * width + col
+            for start, end, url in urls_in(line):
+                if start <= offset < end:
+                    return url
+            return None
+        top += rows
     return None
 
 
 def pane_lines(pane):
-    out = tmux("capture-pane", "-p", "-t", pane).stdout
-    return out.split("\n")
+    """The visible screen as logical lines (wrapped rows joined)."""
+    return tmux("capture-pane", "-p", "-J", "-t", pane).stdout.split("\n")
 
 
 # ---------------------------------------------------------------- where a pane runs
@@ -169,12 +170,13 @@ def listening(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+def ours(entry):
+    """Whether the recorded forward process still is our ssh (pids get
+    reused, and forwards.json outlives reboots)."""
+    command = subprocess.run(
+        ["ps", "-o", "command=", "-p", str(entry["pid"])], capture_output=True, text=True
+    ).stdout
+    return command.startswith("ssh ") and f"localhost:{entry['lport']}:" in command
 
 
 def forwards_path():
@@ -198,7 +200,7 @@ def forward(host, conn, rhost, rport):
     key = f"{vtabs.conn_key(host, conn)}|{rhost}|{rport}"
     table = load_forwards()
     entry = table.get(key)
-    if entry and alive(entry["pid"]):
+    if entry and ours(entry):
         if listening(entry["lport"]):
             return entry["lport"]
         try:  # wedged: replace it, don't leave it holding its port
@@ -236,7 +238,7 @@ def forward(host, conn, rhost, rport):
             raise RuntimeError("ssh forward timed out")
         time.sleep(0.1)
     proc.stderr.close()
-    table = {k: v for k, v in load_forwards().items() if alive(v["pid"])}
+    table = {k: v for k, v in load_forwards().items() if ours(v)}
     table[key] = {"pid": proc.pid, "lport": lport, "host": host, "rport": rport}
     vtabs.cache_dir().mkdir(parents=True, exist_ok=True)
     tmp = forwards_path().with_suffix(f".{os.getpid()}")
@@ -296,6 +298,12 @@ def open_url(pane, url):
     except ValueError as e:  # e.g. localhost:${PORT}, a broken [::1
         message(f"not a usable URL: {url[:60]} ({e})")
         return
+    away = client_is_remote()
+    if target and away:
+        # A forward would listen on this host, not on the client's device.
+        tmux("set-buffer", "-w", *client_args("-t"), url)
+        message(f"copied {url}: it is on {remote[0]}, not forwarded to your device")
+        return
     if target:
         host, conn = remote
         try:
@@ -307,7 +315,7 @@ def open_url(pane, url):
         note = f" (forwarded {host}:{target[1]})"
     else:
         note = ""
-    if client_is_remote():
+    if away:
         tmux("set-buffer", "-w", *client_args("-t"), url)  # its clipboard (OSC 52)
         message(f"copied {url}{note}")
         return
