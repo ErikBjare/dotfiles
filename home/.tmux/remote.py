@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Links and screenshots across ssh panes (bound in remote.conf).
 
+    remote.py SOCKET [-c CLIENT] COMMAND ...   (CLIENT: who asked, for messages
+                                               and whether it is remote)
     remote.py SOCKET click PANE X Y      open the URL at a pane position
     remote.py SOCKET urls PANE           pick a URL from the pane (fzf), open it
     remote.py SOCKET open PANE URL       open URL as seen from PANE
@@ -42,8 +44,15 @@ def tmux(*args):
     return vtabs.tmux(*args)
 
 
+CLIENT = ""  # the tmux client that asked (-c): run-shell -b has none of its own
+
+
+def client_args(flag="-c"):
+    return [flag, CLIENT] if CLIENT else []
+
+
 def message(text):
-    tmux("display-message", text)
+    tmux("display-message", *client_args(), text)
 
 
 # ---------------------------------------------------------------- finding URLs
@@ -115,7 +124,7 @@ def client_is_remote():
     """Whether the client using this pane reached tmux over ssh (or mosh):
     its process descends from sshd/mosh-server. Then a browser here is not
     the user's."""
-    pid = tmux("display-message", "-p", "#{client_pid}").stdout.strip()
+    pid = tmux("display-message", *client_args(), "-p", "#{client_pid}").stdout.strip()
     table = subprocess.run(
         ["ps", "-ax", "-o", "pid=,ppid=,comm="], capture_output=True, text=True
     ).stdout
@@ -299,7 +308,7 @@ def open_url(pane, url):
     else:
         note = ""
     if client_is_remote():
-        tmux("set-buffer", "-w", url)  # to the client's clipboard (OSC 52)
+        tmux("set-buffer", "-w", *client_args("-t"), url)  # its clipboard (OSC 52)
         message(f"copied {url}{note}")
         return
     opener = "open" if sys.platform == "darwin" else "xdg-open"
@@ -416,7 +425,7 @@ def upload(conn, path):
 def paste_image(pane):
     """Save the clipboard image where the pane runs (over its ssh when it
     runs ssh) and type the file's path into the pane, e.g. for an agent."""
-    name = time.strftime("paste-%Y%m%d-%H%M%S.png")
+    name = time.strftime("paste-%Y%m%d-%H%M%S") + f"-{os.getpid()}.png"  # unique per paste
     local = vtabs.cache_dir() / "pasted"
     local.mkdir(parents=True, exist_ok=True)
     path = local / name
@@ -447,8 +456,12 @@ def paste_image(pane):
 def main(argv):
     if len(argv) < 4:
         raise SystemExit(__doc__)
+    global CLIENT
     vtabs.SOCKET = argv[1] if argv[1] != "-" else os.environ.get("TMUX", "").split(",", 1)[0]
-    command, args = argv[2], argv[3:]
+    rest = argv[2:]
+    if rest[:1] == ["-c"] and len(rest) > 2:
+        CLIENT, rest = rest[1], rest[2:]
+    command, args = rest[0], rest[1:]
     commands = {"click": click, "urls": urls, "open": open_url, "paste-image": paste_image}
     if command not in commands:
         raise SystemExit(__doc__)
