@@ -63,8 +63,10 @@ class TmuxRunTests(unittest.TestCase):
         self.assertEqual(os.path.realpath(info.split()[1]), os.path.realpath(self.tmp))
 
     def test_wait_returns_exit_status(self):
-        pane = self.start("--", "sh", "-c", "sleep 0.5; exit 3")
+        gate = os.path.join(self.tmp, "go")
+        pane = self.start("--", "sh", "-c", 'while [ ! -e "$1" ]; do sleep 0.05; done; exit 3', "sh", gate)
         self.assertEqual(self.run_cli("--status", pane).stdout, "running\n")
+        Path(gate).touch()
         r = self.run_cli("--wait", pane)
         self.assertEqual(r.returncode, 3)
         self.assertEqual(r.stdout, f"{pane} exited 3\n")
@@ -118,6 +120,21 @@ class TmuxRunTests(unittest.TestCase):
         time.sleep(0.5)
         self.tmux("kill-pane", "-t", pane)
         self.assertEqual(waiter.wait(timeout=15), 255)
+
+    def test_wait_when_wrapper_killed(self):
+        pane = self.start("--", "sleep", "60")
+        pid = self.tmux("display", "-p", "-t", pane, "#{pane_pid}").strip()
+        time.sleep(0.3)
+        os.killpg(int(pid), 9)  # no chance to record a status
+        r = self.run_cli("--wait", pane, timeout=15)
+        self.assertEqual(r.returncode, 137, r.stderr)
+
+    def test_dir_with_hash(self):
+        sub = os.path.join(self.tmp, "proj#S#{pane_id}")
+        os.mkdir(sub)
+        pane = self.start("-d", sub, "--", "pwd")
+        self.assertEqual(self.run_cli("--wait", pane).returncode, 0)
+        self.assertIn(os.path.realpath(sub), [os.path.realpath(l) for l in self.output(pane).splitlines() if l])
 
     def test_errors(self):
         r = self.run_cli("--", "true", inside=False)

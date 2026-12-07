@@ -18,11 +18,13 @@ directory. The pane gets the tmux server's environment, not the caller's.
 When CMD exits the pane stays open (remain-on-exit) with its output, records
 pane options @run-status (exit code) and @run-done (epoch seconds), and signals
 `tmux wait-for run-<pane id without %>`. --wait exits 255 if the pane was closed
-before CMD finished.
+before CMD finished; if the pane's shell was killed first, the status is how it
+died (137 for SIGKILL).
 """
 
 import os
 import shlex
+import signal
 import subprocess
 import sys
 
@@ -60,16 +62,30 @@ def tmux_arg(arg):
     return arg[:-1] + "\\;" if arg.endswith(";") else arg
 
 
+def signum(sig):
+    """tmux reports pane_dead_signal as a number or a name such as "kill"."""
+    if sig.isdigit():
+        return int(sig)
+    try:
+        return signal.Signals["SIG" + sig.upper()].value
+    except KeyError:
+        return 0
+
+
 def status(pane):
     """Exit status string, None while running; exits if the pane is unknown."""
     # Only whether @run-cmd is set: the command itself may hold tabs or newlines.
-    fmt = "#{pane_id} #{!=:#{@run-cmd},} #{@run-status}"
+    fmt = "#{pane_id}:#{!=:#{@run-cmd},}:#{@run-status}:#{pane_dead}:#{pane_dead_status}:#{pane_dead_signal}"
     r = tmux("display", "-p", "-t", pane, fmt, check=False)
     if r.returncode or not r.stdout.startswith("%"):
         return False
-    _, ours, st = (r.stdout.split() + [""])[:3]
+    _, ours, st, dead, dead_status, dead_signal = r.stdout.strip().split(":")
     if ours != "1":
         die(f"{pane} was not started by tmux-run")
+    if not st and dead == "1":
+        # The wrapper died before recording a status (killed, or no tmux on
+        # its PATH): report how it ended, as a shell would.
+        st = dead_status or str(128 + signum(dead_signal))
     return st or None
 
 
@@ -95,7 +111,8 @@ def wait(pane):
 def start(target, cwd, cmd):
     display = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
     argv = ["sh", "-c", WRAPPER, "tmux-run", display, *cmd]
-    common = ["-d", "-P", "-F", "#{pane_id}", "-c", cwd]
+    # tmux expands -c as a format; ## keeps a literal # in the path.
+    common = ["-d", "-P", "-F", "#{pane_id}", "-c", cwd.replace("#", "##")]
     if target is None:
         if not os.environ.get("TMUX"):
             die("not inside tmux; pass -t TARGET")
