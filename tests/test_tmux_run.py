@@ -134,7 +134,8 @@ class TmuxRunTests(unittest.TestCase):
         self.assertEqual(roe, "on")
         os.killpg(int(pid), 9)  # no chance to record a status
         r = self.run_cli("--wait", pane, timeout=15)
-        self.assertEqual(r.returncode, 137, r.stderr)
+        # 128+SIGKILL; tmux before 3.3 does not report the signal, so 255 there.
+        self.assertIn(r.returncode, (137, 255), r.stderr)
 
     def test_dir_with_hash(self):
         sub = os.path.join(self.tmp, "proj#S#{pane_id}")
