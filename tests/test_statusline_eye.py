@@ -1,0 +1,50 @@
+"""Eye time split per AW day in the Claude Code status line."""
+
+import importlib.util
+import time
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "home/.claude/scripts/statusline.py"
+spec = importlib.util.spec_from_file_location("statusline", SCRIPT)
+statusline = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(statusline)
+
+
+def local(*ymdhm):
+    return time.mktime((*ymdhm, 0, 0, 0, -1))
+
+
+def test_periods_split_at_the_aw_day_start_not_midnight():
+    periods = statusline.day_periods(local(2026, 12, 7, 22, 0), local(2026, 12, 8, 10, 0), 4.0)
+    assert [(d, a, b) for d, a, b in periods] == [
+        ("2026-12-07", local(2026, 12, 7, 22, 0), local(2026, 12, 8, 4, 0)),
+        ("2026-12-08", local(2026, 12, 8, 4, 0), local(2026, 12, 8, 10, 0)),
+    ]
+
+
+def test_one_hour_past_midnight_still_belongs_to_the_previous_day():
+    periods = statusline.day_periods(local(2026, 12, 7, 23, 0), local(2026, 12, 8, 1, 0), 4.0)
+    assert [d for d, _, _ in periods] == ["2026-12-07"]
+
+
+def test_single_day_has_no_suffix():
+    assert statusline.eye_days_suffix([["2026-12-08", 900]]) == ""
+
+
+def test_days_under_a_minute_are_ignored():
+    assert statusline.eye_days_suffix([["2026-12-07", 30], ["2026-12-08", 900]]) == ""
+
+
+def test_two_days_name_yesterday_and_today():
+    assert statusline.eye_days_suffix([["2026-12-07", 3600], ["2026-12-08", 900]]) == " (1h00m yesterday, 15m today)"
+
+
+def test_today_is_the_last_queried_day_even_when_idle():
+    assert statusline.eye_days_suffix([["2026-12-06", 600], ["2026-12-07", 900], ["2026-12-08", 0]]) == (
+        " (10m Sun, 15m yesterday)"
+    )
+
+
+def test_more_than_three_days_keeps_the_last_three():
+    days = [["2026-12-01", 600], ["2026-12-03", 120], ["2026-12-07", 3600], ["2026-12-08", 900]]
+    assert statusline.eye_days_suffix(days) == " (…, 2m Thu, 1h00m yesterday, 15m today)"
