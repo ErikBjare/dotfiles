@@ -30,6 +30,8 @@ import sys
 import time
 import urllib.request
 from collections import Counter
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
 
 CACHE_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "claude-statusline")
 AW_URL = os.environ.get("AW_URL", "http://localhost:5600")
@@ -250,15 +252,22 @@ def aw_day_start() -> float:
         return 4.0
 
 
+def aw_day(t: float, day_start_h: float) -> date:
+    """The AW day a moment belongs to: the local date, minus one before the wall-clock day start."""
+    dt = datetime.fromtimestamp(t)
+    h, m = divmod(round(day_start_h * 60), 60)
+    return dt.date() - timedelta(days=1) if (dt.hour, dt.minute) < (h, m) else dt.date()
+
+
 def day_periods(start: float, end: float, day_start_h: float) -> list[tuple[str, float, float]]:
-    """Split [start, end) at each day boundary; label each piece with its AW day (YYYY-MM-DD)."""
-    offset = day_start_h * 3600
+    """Split [start, end) at each wall-clock day start (DST-safe); label each piece with its AW day."""
+    h, m = divmod(round(day_start_h * 60), 60)
     out = []
     t = start
     while t < end:
-        lt = time.localtime(t - offset)
-        nxt = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, 0, 0, 0, 0, 0, -1)) + offset
-        out.append((time.strftime("%Y-%m-%d", lt), t, min(nxt, end)))
+        day = aw_day(t, day_start_h)
+        nxt = datetime.combine(day + timedelta(days=1), dtime(h, m)).timestamp()
+        out.append((day.isoformat(), t, min(nxt, end)))
         t = min(nxt, end)
     return out
 
@@ -267,7 +276,8 @@ def eye_time_query(session_name: str, start: float, out_path: str) -> None:
     """Query AW for focused, not-AFK time on this session's window, per AW day, and write it to out_path."""
     host = socket.gethostname()
     now = time.time()
-    periods = day_periods(start, now + 60, aw_day_start())
+    day_start_h = aw_day_start()
+    periods = day_periods(start, now + 60, day_start_h)
     query = [
         f'w = flood(query_bucket("aw-watcher-window_{host}"));',
         f'a = filter_keyvals(flood(query_bucket("aw-watcher-afk_{host}")), "status", ["not-afk"]);',
@@ -288,32 +298,31 @@ def eye_time_query(session_name: str, start: float, out_path: str) -> None:
     except Exception:
         days, secs = [], None
     with open(out_path, "w") as f:
-        json.dump({"name": session_name, "secs": secs, "days": days, "at": now}, f)
+        json.dump({"name": session_name, "secs": secs, "days": days, "today": aw_day(now, day_start_h).isoformat(),
+                   "at": now}, f)
 
 
-def eye_days_suffix(days: list, max_days: int = 3) -> str:
-    """" (1h yesterday, 15m today)" when the eye time spans more than one AW day, else "".
-
-    Day names are relative to the last queried day, which is today's AW day."""
+def eye_days_suffix(days: list, today: str, max_days: int = 3) -> str:
+    """" (1h yesterday, 15m today)" when the eye time spans more than one AW day, else ""."""
     shown = [(d, s) for d, s in days if s >= 60]
-    if len(shown) < 2 or not days:
+    if len(shown) < 2:
         return ""
-    last = time.mktime(time.strptime(days[-1][0], "%Y-%m-%d"))
+    ref = date.fromisoformat(today)
 
     def name(day: str) -> str:
-        tm = time.strptime(day, "%Y-%m-%d")
-        ago = round((last - time.mktime(tm)) / 86400)
+        d = date.fromisoformat(day)
+        ago = (ref - d).days
         if ago == 0:
             return "today"
         if ago == 1:
             return "yesterday"
-        return time.strftime("%a" if ago < 7 else "%b %-d", tm)
+        return d.strftime("%a" if 1 < ago < 7 else "%b %-d")
 
     parts = [f"{duration(s * 1000)} {name(d)}" for d, s in shown[-max_days:]]
     return " (" + ("…, " if len(shown) > max_days else "") + ", ".join(parts) + ")"
 
 
-def eye_time(session_id: str, session_name: str, duration_ms: float) -> tuple[float | None, list]:
+def eye_time(session_id: str, session_name: str, duration_ms: float) -> tuple[float | None, list, str | None]:
     """Cached eye time; kicks off a background refresh when stale. Never blocks on AW."""
     path = os.path.join(CACHE_DIR, f"{session_id}.eye.json")
     cached = {}
@@ -335,8 +344,8 @@ def eye_time(session_id: str, session_name: str, duration_ms: float) -> tuple[fl
             start_new_session=True,
         )
     if cached.get("name") != session_name:
-        return None, []
-    return cached.get("secs"), cached.get("days") or []
+        return None, [], None
+    return cached.get("secs"), cached.get("days") or [], cached.get("today")
 
 
 def export_tmux(data: dict) -> None:
@@ -468,9 +477,9 @@ def main() -> None:
             turns, steps, counts = transcript_stats(data["session_id"], data["transcript_path"])
         stats = []
         if data.get("session_name") and cost.get("total_duration_ms"):
-            secs, days = eye_time(data["session_id"], data["session_name"], cost["total_duration_ms"])
+            secs, days, today = eye_time(data["session_id"], data["session_name"], cost["total_duration_ms"])
             if secs:
-                stats.append(c(219, f"👁 {duration(secs * 1000)}", bold=True) + c(DIM, eye_days_suffix(days)))
+                stats.append(c(219, f"👁 {duration(secs * 1000)}", bold=True) + c(DIM, eye_days_suffix(days, today) if today else ""))
         if turns:
             stats.append(c(117, f"↻ {turns} turn{'s' if turns != 1 else ''}", bold=True))
         if steps:
