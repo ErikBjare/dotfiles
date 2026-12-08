@@ -2,7 +2,7 @@
 """Claude Code status line (erb's personal config), also used by gptme-tui.
 
 Line 1: model·effort │ dir ⎇ branch │ context % │ cost │ +/- lines │ duration
-Line 2: session name │ 👁 eye time · turns · steps ($/step) · tool-call summary │ prompt-cache state
+Line 2: session name │ 👁 eye time (per day if it spans days) · turns · steps ($/step) · tool-call summary │ prompt-cache state
 
 Reads the status JSON on stdin. Turn/step/tool counts come from tailing the transcript
 incrementally (offset cached per session), so renders stay cheap on long sessions.
@@ -30,6 +30,8 @@ import sys
 import time
 import urllib.request
 from collections import Counter
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
 
 CACHE_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "claude-statusline")
 AW_URL = os.environ.get("AW_URL", "http://localhost:5600")
@@ -240,10 +242,42 @@ def aw_title_regex(name: str) -> str:
     return f" {out} [(]"
 
 
+def aw_day_start() -> float:
+    """AW's startOfDay setting as hours after midnight (default 4), so "today" matches AW's day."""
+    try:
+        v = json.load(urllib.request.urlopen(f"{AW_URL}/api/0/settings/startOfDay", timeout=5))
+        h, m = (int(x) for x in str(v).split(":")[:2])
+        return h + m / 60
+    except Exception:
+        return 4.0
+
+
+def aw_day(t: float, day_start_h: float) -> date:
+    """The AW day a moment belongs to: the local date, minus one before the wall-clock day start."""
+    dt = datetime.fromtimestamp(t)
+    h, m = divmod(round(day_start_h * 60), 60)
+    return dt.date() - timedelta(days=1) if (dt.hour, dt.minute) < (h, m) else dt.date()
+
+
+def day_periods(start: float, end: float, day_start_h: float) -> list[tuple[str, float, float]]:
+    """Split [start, end) at each wall-clock day start (DST-safe); label each piece with its AW day."""
+    h, m = divmod(round(day_start_h * 60), 60)
+    out = []
+    t = start
+    while t < end:
+        day = aw_day(t, day_start_h)
+        nxt = datetime.combine(day + timedelta(days=1), dtime(h, m)).timestamp()
+        out.append((day.isoformat(), t, min(nxt, end)))
+        t = min(nxt, end)
+    return out
+
+
 def eye_time_query(session_name: str, start: float, out_path: str) -> None:
-    """Query AW for focused, not-AFK time on this session's window and write it to out_path."""
+    """Query AW for focused, not-AFK time on this session's window, per AW day, and write it to out_path."""
     host = socket.gethostname()
-    period = "/".join(time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(t)) for t in (start, time.time() + 60))
+    now = time.time()
+    day_start_h = aw_day_start()
+    periods = day_periods(start, now + 60, day_start_h)
     query = [
         f'w = flood(query_bucket("aw-watcher-window_{host}"));',
         f'a = filter_keyvals(flood(query_bucket("aw-watcher-afk_{host}")), "status", ["not-afk"]);',
@@ -251,17 +285,44 @@ def eye_time_query(session_name: str, start: float, out_path: str) -> None:
         "w = filter_period_intersect(w, a);",
         "RETURN = sum_durations(w);",
     ]
-    body = json.dumps({"timeperiods": [period], "query": query}).encode()
+
+    def iso(t: float) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(t))
+
+    body = json.dumps({"timeperiods": [f"{iso(a)}/{iso(b)}" for _, a, b in periods], "query": query}).encode()
     req = urllib.request.Request(f"{AW_URL}/api/0/query/", body, {"Content-Type": "application/json"})
     try:
-        secs = json.load(urllib.request.urlopen(req, timeout=10))[0]
+        per_day = json.load(urllib.request.urlopen(req, timeout=10))
+        days = [[day, secs] for (day, _, _), secs in zip(periods, per_day)]
+        secs = sum(per_day)
     except Exception:
-        secs = None
+        days, secs = [], None
     with open(out_path, "w") as f:
-        json.dump({"name": session_name, "secs": secs, "at": time.time()}, f)
+        json.dump({"name": session_name, "secs": secs, "days": days, "today": aw_day(now, day_start_h).isoformat(),
+                   "at": now}, f)
 
 
-def eye_time(session_id: str, session_name: str, duration_ms: float) -> float | None:
+def eye_days_suffix(days: list, today: str, max_days: int = 3) -> str:
+    """" (1h yesterday, 15m today)" when the eye time spans more than one AW day, else ""."""
+    shown = [(d, s) for d, s in days if s >= 60]
+    if len(shown) < 2:
+        return ""
+    ref = date.fromisoformat(today)
+
+    def name(day: str) -> str:
+        d = date.fromisoformat(day)
+        ago = (ref - d).days
+        if ago == 0:
+            return "today"
+        if ago == 1:
+            return "yesterday"
+        return d.strftime("%a" if 1 < ago < 7 else "%b %-d")
+
+    parts = [f"{duration(s * 1000)} {name(d)}" for d, s in shown[-max_days:]]
+    return " (" + ("…, " if len(shown) > max_days else "") + ", ".join(parts) + ")"
+
+
+def eye_time(session_id: str, session_name: str, duration_ms: float) -> tuple[float | None, list, str | None]:
     """Cached eye time; kicks off a background refresh when stale. Never blocks on AW."""
     path = os.path.join(CACHE_DIR, f"{session_id}.eye.json")
     cached = {}
@@ -282,7 +343,9 @@ def eye_time(session_id: str, session_name: str, duration_ms: float) -> float | 
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-    return cached.get("secs") if cached.get("name") == session_name else None
+    if cached.get("name") != session_name:
+        return None, [], None
+    return cached.get("secs"), cached.get("days") or [], cached.get("today")
 
 
 def export_tmux(data: dict) -> None:
@@ -414,9 +477,9 @@ def main() -> None:
             turns, steps, counts = transcript_stats(data["session_id"], data["transcript_path"])
         stats = []
         if data.get("session_name") and cost.get("total_duration_ms"):
-            secs = eye_time(data["session_id"], data["session_name"], cost["total_duration_ms"])
+            secs, days, today = eye_time(data["session_id"], data["session_name"], cost["total_duration_ms"])
             if secs:
-                stats.append(c(219, f"👁 {duration(secs * 1000)}", bold=True))
+                stats.append(c(219, f"👁 {duration(secs * 1000)}", bold=True) + c(DIM, eye_days_suffix(days, today) if today else ""))
         if turns:
             stats.append(c(117, f"↻ {turns} turn{'s' if turns != 1 else ''}", bold=True))
         if steps:
