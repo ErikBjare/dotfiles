@@ -1,9 +1,10 @@
 """Eye time split per AW day in the Claude Code status line."""
 
 import importlib.util
-import os
 import time
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "home/.claude/scripts/statusline.py"
 spec = importlib.util.spec_from_file_location("statusline", SCRIPT)
@@ -11,8 +12,13 @@ statusline = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(statusline)
 
 
-os.environ["TZ"] = "Europe/Stockholm"
-time.tzset()
+@pytest.fixture(autouse=True)
+def stockholm_tz(monkeypatch):
+    monkeypatch.setenv("TZ", "Europe/Stockholm")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
 
 
 def local(*ymdhm):
