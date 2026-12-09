@@ -1,0 +1,92 @@
+#!/bin/sh
+# tmux wrapper: keep attaching after a tmux upgrade.
+#
+# A package upgrade (brew, apt) replaces the tmux binary while the old server
+# keeps running. The new client can still send commands to the old server, but
+# attaching fails with "open terminal failed: not a terminal". This wrapper
+# notices the mismatch on attach/new and runs a client matching the server's
+# version, so sessions survive until you choose to restart the server.
+#
+# - Pass-through (no extra cost) for every command that doesn't open a terminal.
+# - Each tmux version the wrapper sees is stashed in $TMUX_STASH, so the matching
+#   client is still there after `brew cleanup` removes the old keg.
+# - Once the server runs the current version, it is a plain pass-through again;
+#   nothing to remove. Restart the server with `tmux kill-server` when convenient.
+#
+# Must come before the real tmux in PATH (~/.local/bin/tmux links here on macOS,
+# where some clients such as Moshi put /opt/homebrew/bin ahead of ~/.bin).
+
+self=$(realpath "$0" 2>/dev/null || echo "$0")
+TMUX_STASH=${TMUX_STASH:-"$HOME/.local/share/tmux-versions"}
+
+real=
+IFS_save=$IFS
+IFS=:
+for dir in $PATH; do
+    [ -n "$dir" ] && [ -x "$dir/tmux" ] || continue
+    cand=$(realpath "$dir/tmux" 2>/dev/null || echo "$dir/tmux")
+    [ "$cand" = "$self" ] && continue
+    real=$cand
+    break
+done
+IFS=$IFS_save
+if [ -z "$real" ]; then
+    echo "tmux wrapper: no real tmux found in PATH" >&2
+    exit 127
+fi
+
+sockargs=
+cmd=
+want=
+for arg in "$@"; do
+    if [ -n "$want" ]; then
+        [ "$want" != skip ] && sockargs="$sockargs $want $arg"
+        want=
+        continue
+    fi
+    case $arg in
+        -L|-S) want=$arg ;;
+        -L?*|-S?*) sockargs="$sockargs $arg" ;;
+        -c|-f|-T) want=skip ;;
+        -V) exec "$real" "$@" ;;
+        -*) ;;
+        *) cmd=$arg; break ;;
+    esac
+done
+
+case $cmd in
+    ""|a|at|att|atta|attac|attach|attach-*|new|new-*) ;;
+    *) exec "$real" "$@" ;;
+esac
+
+# shellcheck disable=SC2086
+server_version=$("$real" $sockargs list-sessions -F '#{version}' 2>/dev/null | head -n 1)
+client_version=$("$real" -V 2>/dev/null | awk '{print $2}')
+
+if [ -n "$client_version" ] && [ ! -x "$TMUX_STASH/$client_version/tmux" ]; then
+    mkdir -p "$TMUX_STASH/$client_version" 2>/dev/null &&
+        cp "$real" "$TMUX_STASH/$client_version/tmux" 2>/dev/null
+fi
+
+if [ -z "$server_version" ] || [ "$server_version" = "$client_version" ]; then
+    exec "$real" "$@"
+fi
+
+match=
+if [ -x "$TMUX_STASH/$server_version/tmux" ]; then
+    match="$TMUX_STASH/$server_version/tmux"
+else
+    cellar=$(dirname "$(dirname "$(dirname "$real")")")
+    for cand in "$cellar/$server_version/bin/tmux" "$cellar/${server_version}"_*/bin/tmux; do
+        [ -x "$cand" ] && match=$cand && break
+    done
+fi
+
+if [ -n "$match" ] && "$match" -V >/dev/null 2>&1; then
+    [ -t 2 ] && echo "tmux: server is $server_version, client $client_version; using the $server_version client (restart the server to upgrade)" >&2
+    exec "$match" "$@"
+fi
+
+echo "tmux: server is $server_version but client is $client_version, and no $server_version binary was found;" >&2
+echo "      attaching will fail. Restart the server (tmux kill-server) or install tmux $server_version." >&2
+exec "$real" "$@"
