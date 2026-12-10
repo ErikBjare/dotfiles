@@ -25,7 +25,7 @@ from pathlib import Path
 DB = "~/.gemini/antigravity-cli/conversation_summaries.db"
 
 
-def lookup(conversation):
+def lookup(conversation: str) -> str:
     path = Path(os.path.expanduser(os.environ.get("AGY_SUMMARIES_DB") or DB))
     if not path.exists():
         return ""
@@ -44,7 +44,7 @@ def lookup(conversation):
     return re.sub(r"[\x00-\x1f\x7f]+", " ", row[0]).strip() if row and row[0] else ""
 
 
-def main(argv):
+def main(argv: list[str]) -> None:
     if len(argv) != 3 or not re.fullmatch(r"%\d+", argv[1]):
         raise SystemExit(__doc__)
     pane, conversation = argv[1], argv[2]

@@ -782,6 +782,11 @@ class MoshAndSessionTests(unittest.TestCase):
             ("mosh-client -# -p 60010 --ssh=ssh -p 2222 -i key box -- tmux a | 1.2.3.4 60010",
              ("box", ("-p", "2222", "-i", "key", "--", "box"))),
             ("mosh-client -# --ssh ssh box | 1.2.3.4 60010", ("box", ("--", "box"))),
+            # mosh's own options after the split --ssh value stay mosh's.
+            ("mosh-client -# --ssh=ssh -i key -p 60010 box | 1.2.3.4 60010",
+             ("box", ("-i", "key", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -p 2222 --predict=always box | 1.2.3.4 60010",
+             ("box", ("-p", "2222", "--", "box"))),
             ("mosh-client -# -- box | 1.2.3.4 60010", ("box", ("--", "box"))),
             ("mosh-client 1.2.3.4 60010", None),  # run by hand: no destination
             ("mosh-client -# --predict=always | 1.2.3.4 60010", None),
@@ -940,7 +945,7 @@ class SwitchStabilityTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}).start()
         self.addCleanup(patch.stopall)
-        vtabs.SOCKET = "/tmp/test-shared"
+        patch.object(vtabs, "SOCKET", "/tmp/test-shared").start()
         me = pane(window_id="@1", pane_id="%9", sidebar=True)
         other = pane(window_id="@2", pane_id="%8", sidebar=True)
         bar = types.SimpleNamespace(

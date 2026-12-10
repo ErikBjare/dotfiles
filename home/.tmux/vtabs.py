@@ -1274,6 +1274,9 @@ MOSH_VALUE_OPTS = {
 }  # fmt: skip
 
 
+MOSH_PORTS = (60000, 61000)  # mosh-server's UDP range: a -p there is mosh's
+
+
 def mosh_target(argv):
     """ssh_target() for a mosh-client, from how mosh was invoked.
 
@@ -1299,12 +1302,16 @@ def mosh_target(argv):
             value = args[i] if i < len(args) else ""
             i += 1
         if name == "--ssh":
-            # --ssh="ssh -p 2222" arrives split: its options follow it.
+            # --ssh="ssh -p 2222" arrives split: its options follow it, up to
+            # mosh's own next option (long, or -p with a port in mosh's UDP range).
             ssh = value.split() or ["ssh"]
-            while i < len(args) and args[i].startswith("-") and args[i] != "--":
+            while i < len(args) and args[i].startswith("-") and not args[i].startswith("--"):
+                nxt = args[i + 1] if i + 1 < len(args) else ""
+                if args[i] == "-p" and nxt.isdigit() and MOSH_PORTS[0] <= int(nxt) <= MOSH_PORTS[1]:
+                    break
                 ssh.append(args[i])
-                if len(args[i]) == 2 and args[i][1] in SSH_VALUE_OPTS and i + 1 < len(args):
-                    ssh.append(args[i + 1])
+                if len(args[i]) == 2 and args[i][1] in SSH_VALUE_OPTS and nxt:
+                    ssh.append(nxt)
                     i += 1
                 i += 1
     if not dest:
