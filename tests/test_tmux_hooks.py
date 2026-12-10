@@ -70,6 +70,9 @@ class HookTests(TmuxServerTest):
         con.execute("CREATE TABLE conversation_summaries (conversation_id text, title text)")
         con.execute("INSERT INTO conversation_summaries VALUES ('c1', 'Fix the\nflaky test')")
         con.execute("INSERT INTO conversation_summaries VALUES ('sub', 'A subagent')")
+        pwned = os.path.join(self.tmp, "pwned")
+        evil = f"Fix #12 #(touch {pwned})"
+        con.execute("INSERT INTO conversation_summaries VALUES ('c3', ?)", (evil,))
         con.commit()
         con.close()
         env = {"AGY_SUMMARIES_DB": db, "AGY_TITLE": str(ROOT / "home/.tmux/agy-title.py")}
@@ -103,6 +106,11 @@ class HookTests(TmuxServerTest):
         hook("done", {"conversationId": "c2"})
         time.sleep(0.5)
         self.assertEqual(title(), "Fix the flaky test")
+        # Model-written text is a title, never a tmux format: nothing runs.
+        hook("done", {"conversationId": "c3"})
+        wait(evil)
+        time.sleep(0.3)
+        self.assertFalse(os.path.exists(pwned))
 
     def test_noop_outside_tmux(self):
         result = self.run_hook("working", tmux_env=False)

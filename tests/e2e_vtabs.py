@@ -270,8 +270,6 @@ class E2E(unittest.TestCase):
         frame = self.frame("2")
         self.assertIn("⇄ fakehost · beta", frame)
         self.assertIn("Beta task", frame)  # the last tree, dimmed
-        # ...and not listed again at the bottom as a session nobody shows.
-        self.assertNotIn("   beta ", frame)
 
     def test_4_switching_shows_a_settled_frame(self):
         # Changes made while window 1 is shown: a state, a title. Every

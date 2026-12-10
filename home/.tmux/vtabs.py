@@ -591,16 +591,14 @@ def remote_elsewhere(remotes):
     me@box and you@box running their own servers stay apart. The label is
     the host, or the ssh destination when two servers share a host name.
     """
+    def pane_keys(panes):
+        return {(p["pane_pid"], p["pane_id"], p["session_name"]) for p in panes if p.get("pane_pid")}
+
     servers = []  # [host, pane keys, polls]
-    # A disconnected window still shows its session's last tree: not "elsewhere".
-    kept = {(i["host"], i["session"]) for i in remotes.values() if i.get("lost") and i["session"]}
     for info in remotes.values():
         if info.get("lost") or not info["panes"]:
             continue
-        pids = {
-            (p["pane_pid"], p["pane_id"], p["session_name"])
-            for p in info["panes"] if p.get("pane_pid")
-        }
+        pids = pane_keys(info["panes"])
         group = [info["host"], pids, [info]]
         for other in [s for s in servers if s[1] & pids]:
             servers.remove(other)
@@ -611,13 +609,15 @@ def remote_elsewhere(remotes):
     names = [host for host, _, _ in servers]
     out = {}
     for host, _, polls in servers:
+        # A disconnected window's dim tree is stale and shows no state: its
+        # session stays listed here, live.
         shown = {info["session"] for info in polls}
         found = {}  # session -> {window id: state}, from every poll of this server
         for info in polls:  # each polled on its own (cache per ssh options)
             for wpanes in windows(info["panes"], per_session=True).values():
                 win = window_info(wpanes)
                 name = wpanes[0]["session_name"]
-                if win and name not in shown and (host, name) not in kept:
+                if win and name not in shown:
                     found.setdefault(name, {})[wpanes[0]["window_id"]] = win["state"]
         if found:
             label = host
@@ -1524,8 +1524,11 @@ class Remotes:
                     "host": host, "conn": conn, "session": session, "panes": remote,
                     "failed": ckey in self.failed,
                 }  # fmt: skip
-                # host|key|session: no tab (the snapshot separator); host and key hold no "|"
-                tag = "|".join((host, ckey, session or ""))
+                # host|key|session: no tab (the snapshot separator); host and key hold no "|".
+                # The tag reaches a format (set_if): a session from a title is
+                # text a remote program set, so only a plain name is kept.
+                safe = session if session and SAFE_NAME.fullmatch(session) else ""
+                tag = "|".join((host, ckey, safe))
                 if p.get("@vtabs-ssh") != tag or p.get("@vtabs-ssh-lost"):
                     tmux(
                         "set-option", "-p", "-t", p["pane_id"], "@vtabs-ssh", tag, ";",
@@ -1633,6 +1636,10 @@ def snapshot_tree(ckey, pane, at):
                 old.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+# Session names fit to store in a value that tmux format-expands (set_if).
+SAFE_NAME = re.compile(r"[\w.@+=-]+")
 
 
 def set_if(pane, name, old, new, when=None):

@@ -59,7 +59,9 @@ def main(argv: list[str]) -> None:
     # stops looking it up on every tool call once it is known.
     args = ["set-option", "-p", "-t", pane, "@agent-title-conv", conversation]
     if current != title:
-        args = ["select-pane", "-t", pane, "-T", title, ";", *args]
+        # select-pane -T expands formats: the title is model-written text
+        # (possibly from fetched content), so "#(cmd)" must not run cmd.
+        args = ["select-pane", "-t", pane, "-T", title.replace("#", "##"), ";", *args]
     subprocess.run(["tmux", *args], capture_output=True, timeout=5)
 
 

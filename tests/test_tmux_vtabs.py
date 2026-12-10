@@ -914,6 +914,33 @@ class MoshAndSessionTests(unittest.TestCase):
         rows = vtabs.build([local], local, 40, 20, remotes=view)
         self.assertIn("⇄ erb-main3 · work", text(rows)[1])
 
+    def test_disconnected_session_stays_listed_live(self):
+        lost = remote_pane(session_name="beta", window_id="@1", pane_id="%1", pane_pid="100")
+        live = remote_pane(session_name="beta", window_id="@1", pane_id="%1", pane_pid="100",
+                           state="blocked", since="900")  # fmt: skip
+        alpha = remote_pane(session_name="alpha", window_id="@2", pane_id="%2", pane_pid="101")
+        remotes = {
+            "$0:@1": {"host": "box", "session": "beta", "lost": True, "panes": [lost], "conn": None},
+            "$0:@2": {"host": "box", "session": "alpha", "panes": [live, alpha],
+                      "conn": ("--", "box")},
+        }  # fmt: skip
+        # The dim tree shows no state: a blocked agent there must show here.
+        self.assertEqual(vtabs.remote_elsewhere(remotes), {"box": {"beta": (1, "blocked")}})
+
+    def test_tag_keeps_only_plain_session_names(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}).start()
+        self.addCleanup(patch.stopall)
+        local = pane(pane_pid="10", pane_current_command="ssh", pane_title="[#(touch x)] t (~)")
+        r = vtabs.Remotes()
+        r.hosts = {"10": ("box", ("--", "box"))}
+        calls = []
+        with patch.object(vtabs, "tmux", lambda *a: calls.append(a)):
+            view = r.view([local], time.time())
+        self.assertEqual(view[key(local)]["session"], "#(touch x)")  # shown as text only
+        self.assertTrue(calls[0][5].endswith("|"), calls[0])  # not stored where tmux expands it
+
     def test_temp_files_of_dead_sidebars_are_swept(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
