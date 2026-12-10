@@ -1278,9 +1278,13 @@ MOSH_VALUE_OPTS = {
 }  # fmt: skip
 
 
-# mosh's -p (a UDP port, or PORT:PORT range; its default range starts at
-# 60000) after a split --ssh value; an ssh -p is rarely that high.
-MOSH_PORT = re.compile(r"\d+:\d+|6\d{4}")
+def is_mosh_port(value, port):
+    """Whether a -p value is mosh's own: the UDP port mosh-client was given
+    (its last argument), or a PORT:PORT range holding it."""
+    low, _, high = value.partition(":")
+    if not (low.isdigit() and port.isdigit() and (high or low).isdigit()):
+        return False
+    return int(low) <= int(port) <= int(high or low)
 
 
 def mosh_target(argv):
@@ -1309,11 +1313,11 @@ def mosh_target(argv):
             i += 1
         if name == "--ssh":
             # --ssh="ssh -p 2222" arrives split: its options follow it, up to
-            # mosh's own next option (long, or a -p MOSH_PORT).
+            # mosh's own next option (long, or a -p naming the port in use).
             ssh = value.split() or ["ssh"]
             while i < len(args) and args[i].startswith("-") and not args[i].startswith("--"):
                 nxt = args[i + 1] if i + 1 < len(args) else ""
-                if args[i] == "-p" and MOSH_PORT.fullmatch(nxt):
+                if args[i] == "-p" and is_mosh_port(nxt, argv[-1]):
                     break
                 ssh.append(args[i])
                 if len(args[i]) == 2 and args[i][1] in SSH_VALUE_OPTS and nxt:
@@ -1383,7 +1387,7 @@ def pick_session(title, panes, clients, size, previous=None):
         }  # fmt: skip
         narrow(lambda s: s in shown)
     narrow(lambda s: size in sizes[s])
-    if previous in candidates:
+    if matched and previous in candidates:  # e.g. two clients at this size
         return previous
     if matched or len(candidates) == 1:
         return candidates[-1] if candidates else None  # clients sort by activity

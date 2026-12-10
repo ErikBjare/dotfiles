@@ -791,6 +791,11 @@ class MoshAndSessionTests(unittest.TestCase):
              ("box", ("-i", "key", "--", "box"))),
             ("mosh-client -# --ssh=ssh -i key -p 61001 box | 1.2.3.4 61001",
              ("box", ("-i", "key", "--", "box"))),
+            # ...but an ssh port that is not the one mosh uses stays ssh's.
+            ("mosh-client -# --ssh=ssh -p 61001 box | 1.2.3.4 60001",
+             ("box", ("-p", "61001", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -p 60005 -p 60000:60010 box | 1.2.3.4 60003",
+             ("box", ("-p", "60005", "--", "box"))),
             ("mosh-client -# -- box | 1.2.3.4 60010", ("box", ("--", "box"))),
             ("mosh-client 1.2.3.4 60010", None),  # run by hand: no destination
             ("mosh-client -# --predict=always | 1.2.3.4 60010", None),
@@ -860,6 +865,8 @@ class MoshAndSessionTests(unittest.TestCase):
         self.assertEqual(pick("~ @ erb-main3", rp, many[:2], "80x24"), "work")
         # A plain shell over ssh on that host: no hint points anywhere.
         self.assertIsNone(pick("user@box: ~", rp, clients, "120x30"))
+        # ...also after it showed a session (detached there): no stale answer.
+        self.assertIsNone(pick("user@box: ~", rp, clients, "120x30", previous="work"))
         self.assertEqual(pick("user@box: ~", rp, clients[:1], "120x30"), "ops")  # only one attached
         # A bracketed window name is no session there: "[wip] x @ host".
         self.assertEqual(pick("[wip] x @ erb-main3", rp, clients, "229x81", previous="work"), "work")
