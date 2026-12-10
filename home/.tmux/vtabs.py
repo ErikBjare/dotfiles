@@ -405,8 +405,9 @@ def harness(pane):
         return command
     if command in SHELLS:  # back at a shell: whatever ran has ended
         return None
+    # The tag only names a live agent: one that still reports a state.
     tag = pane.get("@agent-harness")
-    return tag if tag in HARNESSES else None
+    return tag if tag in HARNESSES and pane.get("@agent-state") else None
 
 
 def window_info(panes):
