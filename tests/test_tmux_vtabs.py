@@ -2132,10 +2132,13 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.sidebar("main:1"), side)  # same sidebar pane survived
 
     def test_python_fallback_client_without_c_shim(self):
+        self.tmux("set-environment", "-g", "VTABS_NO_SHIM", "1")
         with patch.dict(os.environ, {"VTABS_NO_SHIM": "1"}):
             self.vtabs("toggle")
             side = self.sidebar()
             self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
+            # Load-bearing check: neither ensure() nor render() compiled the C shim.
+            self.assertEqual(list(Path(self.tmp, "tmux-vtabs").glob("vtabs-pane-*")), [])
             self.vtabs("toggle")
             self.wait_for(lambda: [p[1] for p in self.panes()] == ["main"])
 
@@ -2412,6 +2415,57 @@ class StabilityAndPerfTests(unittest.TestCase):
             vtabs.shown_signature(local, remotes, [], {}, now=1000),
             vtabs.shown_signature(local, remotes, [], {}, now=1020),
         )
+
+    def test_shown_signature_changes_when_remote_active_pane_changes(self):
+        local = [pane(window_id="@1", pane_id="%1", pane_current_command="ssh")]
+        def make_remotes(first_active):
+            return {
+                "$0:@1": {
+                    "host": "box", "conn": ("--", "box"), "session": "shown", "failed": False,
+                    "panes": [
+                        remote_pane(session_name="shown", window_id="@1", pane_id="%1",
+                                    pane_current_command="vim", pane_title="first",
+                                    pane_active="1" if first_active else "0"),
+                        remote_pane(session_name="shown", window_id="@1", pane_id="%2",
+                                    pane_current_command="vim", pane_title="second",
+                                    pane_active="0" if first_active else "1"),
+                    ],
+                }
+            }
+        self.assertNotEqual(
+            vtabs.shown_signature(local, make_remotes(True), [], {}, now=1000),
+            vtabs.shown_signature(local, make_remotes(False), [], {}, now=1000),
+        )
+
+    def test_toggle_off_dedups_linked_windows_and_batch_isolates_failures(self):
+        calls = []
+
+        def fake(*args, check=False):
+            calls.append(args)
+            if args == ("show-options", "-gqv", "@vtabs-enabled"):
+                return subprocess.CompletedProcess(args, 0, "on\n", "")
+            # Simulate a mid-flight missing pane failing the combined batch.
+            if ";" in args and "%missing" in args:
+                return subprocess.CompletedProcess(args, 1, "", "can't find pane: %missing")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        # Linked window: %2 appears twice in snapshot() across two sessions.
+        panes = [
+            pane(session_id="$0", window_id="@1", pane_id="%2", sidebar=True),
+            pane(session_id="$1", window_id="@1", pane_id="%2", sidebar=True),
+            pane(session_id="$0", window_id="@2", pane_id="%missing", sidebar=True),
+            pane(session_id="$0", window_id="@3", pane_id="%4", sidebar=True),
+        ]
+        with patch.object(vtabs, "tmux", fake), \
+                patch.object(vtabs, "snapshot", return_value=panes), \
+                patch.object(vtabs, "wake_hub", return_value=True):
+            vtabs.toggle()
+        # Combined batch had %2 once (not twice), failed on %missing, then replayed individually.
+        batch = [c for c in calls if ";" in c]
+        self.assertEqual(len(batch), 1)
+        self.assertEqual(batch[0].count("%2"), 1)
+        singles = [c for c in calls if c[:2] == ("kill-pane", "-t") and ";" not in c]
+        self.assertEqual(singles, [("kill-pane", "-t", "%2"), ("kill-pane", "-t", "%missing"), ("kill-pane", "-t", "%4")])
 
     def test_cells_and_clip_ascii_and_unicode_parity(self):
         for s in ("", "hello", "1234567890", "✳ Task", "↳1 αβγ", "日本語test", "e\u0301clair"):

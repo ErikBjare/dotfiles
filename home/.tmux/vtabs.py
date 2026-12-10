@@ -2651,8 +2651,8 @@ def shown_signature(panes, remotes, widget, procs, now):
         shown_sess = info["session"]
         rows = [
             (p["session_name"], p["window_id"], p["window_index"], p["window_active"],
-             pane_label(p), state_of(p), age(p.get("@agent-state-since", ""), now), harness(p),
-             shown_ref(p))
+             p.get("pane_active", ""), pane_label(p), state_of(p),
+             age(p.get("@agent-state-since", ""), now), harness(p), shown_ref(p))
             for p in info.get("panes") or []
             if not p["sidebar"] and p["session_name"] == shown_sess
         ]  # fmt: skip
@@ -3341,19 +3341,24 @@ def hub():
         nonlocal poll_now
         if c.bar is None:
             return
-        if not panes or c.bar.me is None:
-            refresh_snapshot()
-            c.bar.panes = panes
-            c.bar.me = own_record(panes, c.pane_id)
-            c.bar.remotes = remotes_view
-            c.bar.procs = procs_data
-            c.bar.widget = widget.lines(max(c.cols - 1, 1))
-        if c.bar.me is None:
-            return
-        c.bar.keys(data)
-        c.pending_since = time.monotonic() if c.bar.pending.endswith(b"\x1b") else 0.0
-        if not c.bar.pending:
-            poll_now = True
+        try:
+            if not panes or c.bar.me is None:
+                refresh_snapshot()
+                c.bar.panes = panes
+                c.bar.me = own_record(panes, c.pane_id)
+                c.bar.remotes = remotes_view
+                c.bar.procs = procs_data
+                c.bar.widget = widget.lines(max(c.cols - 1, 1))
+            if c.bar.me is None:
+                return
+            c.bar.keys(data)
+            c.pending_since = time.monotonic() if c.bar.pending.endswith(b"\x1b") else 0.0
+            if not c.bar.pending:
+                poll_now = True
+        except Exception:
+            c.bar.pending = b""
+            c.pending_since = 0.0
+            note_error()
 
     def process_client_buf(c):
         nonlocal poll_now
@@ -3409,7 +3414,11 @@ def hub():
             # Flush any pending lone Escape after 50 ms.
             for c in list(clients.values()):
                 if c.bar and c.bar.pending and c.pending_since and now_mono - c.pending_since >= 0.05:
-                    c.bar.keys(b"", flush=True)
+                    try:
+                        c.bar.keys(b"", flush=True)
+                    except Exception:
+                        c.bar.pending = b""
+                        note_error()
                     c.pending_since = 0.0
                     poll_now = True
 
@@ -3796,20 +3805,32 @@ def render():
 
 def _tmux_batch(cmds, chunk=25, max_bytes=4096):
     """Run a list of tmux argv tuples batched with `;`, staying well under
-    tmux's MAX_IMSGSIZE (~16 KiB) per client message."""
-    args, n_cmds, n_bytes = [], 0, 0
+    tmux's MAX_IMSGSIZE (~16 KiB) per client message. If a multi-command batch
+    errors (e.g. one pane exited mid-flight, which aborts the rest of a tmux
+    command sequence), replay that chunk one command at a time so survivors
+    still run."""
+    def flush(batch):
+        if not batch:
+            return
+        args = []
+        for cmd in batch:
+            if args:
+                args.append(";")
+            args.extend(cmd)
+        res = tmux(*args)
+        if res.returncode != 0 and len(batch) > 1:
+            for cmd in batch:
+                tmux(*cmd)
+
+    batch, n_bytes = [], 0
     for cmd in cmds:
         cmd_bytes = sum(len(a) + 1 for a in cmd) + 2
-        if args and (n_cmds >= chunk or n_bytes + cmd_bytes > max_bytes):
-            tmux(*args)
-            args, n_cmds, n_bytes = [], 0, 0
-        if args:
-            args.append(";")
-        args.extend(cmd)
-        n_cmds += 1
+        if batch and (len(batch) >= chunk or n_bytes + cmd_bytes > max_bytes):
+            flush(batch)
+            batch, n_bytes = [], 0
+        batch.append(cmd)
         n_bytes += cmd_bytes
-    if args:
-        tmux(*args)
+    flush(batch)
 
 
 def refresh():
@@ -3863,8 +3884,8 @@ def tmux_quote(text):
 def toggle():
     if option("@vtabs-enabled") == "on":
         tmux("set-option", "-g", "@vtabs-enabled", "off")
-        kills = [("kill-pane", "-t", p["pane_id"]) for p in snapshot() if p["sidebar"]]
-        _tmux_batch(kills)
+        pids = dict.fromkeys(p["pane_id"] for p in snapshot() if p["sidebar"])
+        _tmux_batch([("kill-pane", "-t", pid) for pid in pids])
         wake_hub()
     else:
         tmux("set-option", "-g", "@vtabs-enabled", "on")
@@ -3891,12 +3912,10 @@ def tidy():
 
 def fit():
     w = str(width())
-    resizes = [
-        ("resize-pane", "-t", pane["pane_id"], "-x", w)
-        for pane in snapshot()
-        if pane["sidebar"] and pane["pane_width"] != w
-    ]
-    _tmux_batch(resizes)
+    pids = dict.fromkeys(
+        pane["pane_id"] for pane in snapshot() if pane["sidebar"] and pane["pane_width"] != w
+    )
+    _tmux_batch([("resize-pane", "-t", pid, "-x", w) for pid in pids])
 
 
 def latest_window(panes):
