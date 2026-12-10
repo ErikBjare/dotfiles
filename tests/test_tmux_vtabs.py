@@ -923,10 +923,13 @@ class SwitchStabilityTests(unittest.TestCase):
                  window_active="0")
         side_b = pane(window_id="@2", window_index="2", pane_id="%3", sidebar=True,
                       window_active="0", pane_active="0")  # fmt: skip
-        rows = vtabs.build([a, b, side_b], side_b, 40, 20, now=1000)
+        rows = vtabs.build([a, b, side_b], side_b, 40, 20, now=1000, hidden=True)
         glyph = lambda r: r[0][-1]  # noqa: E731
         self.assertEqual(glyph(rows[1]), ("+", "1;38;5;123"))  # window 1: unseen
         self.assertEqual(glyph(rows[2]), ("+", "1;38;5;242"))  # own window: seen
+        # Shown (e.g. in an unfocused terminal): the real, unseen state.
+        rows = vtabs.build([a, b, side_b], side_b, 40, 20, now=1000)
+        self.assertEqual(glyph(rows[2]), ("+", "1;38;5;123"))
 
     def test_signature_ignores_noise_and_catches_what_is_shown(self):
         a = pane(pane_title="✳ Task", pane_current_command="claude", history_size="10", cursor_y="3")

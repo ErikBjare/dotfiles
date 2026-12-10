@@ -365,7 +365,8 @@ def window_info(panes):
 # ---------------------------------------------------------------- layout
 
 
-def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=None, procs=None):
+def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=None, procs=None,
+          hidden=False):
     """Rows of the sidebar in pane `me`: [(segments, target, selected)].
 
     segments are (text, sgr) pairs; target is a session/window id, a remote
@@ -374,20 +375,23 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
     sessions collapse. `remotes` maps a local "$s:@w" to remote_rows() input;
     `widget` is a list of segment lines shown at the bottom if they fit;
     `procs` maps pane ids to pane_procs() findings, shown under their window.
+    `hidden`: this frame is shown only once its window is selected.
     """
     remotes = remotes or {}
     procs = procs or {}
     now = int(time.time()) if now is None else now
     if rows <= 0:
         return []
-    # Whenever this frame is on screen, so is this window: its finished turn
-    # is seen. Drawn so already while hidden, the + does not dim right after
-    # a switch (vtabs.py seen marks it a moment later).
-    panes = [
-        dict(p, **{"@agent-seen": p["@agent-state-since"]})
-        if p["window_id"] == me["window_id"] and effective(p) == "done" else p
-        for p in panes
-    ]  # fmt: skip
+    if hidden:
+        # This frame appears when its window is selected, which marks the
+        # window's finished turn seen (vtabs.py seen): drawn so already, the +
+        # does not dim right after a switch. A shown sidebar draws the real
+        # state, which needs a focused client to become seen.
+        panes = [
+            dict(p, **{"@agent-seen": p["@agent-state-since"]})
+            if p["window_id"] == me["window_id"] and effective(p) == "done" else p
+            for p in panes
+        ]  # fmt: skip
     # At minimum height, keep the selection instead of reserving the only
     # row for the keyboard hint.
     focused = focused and rows > 1
@@ -2000,7 +2004,8 @@ def render():
                         note_error()
                 focused = bar.focused()
                 rows = build(
-                    bar.panes, bar.me, *bar.size(), focused, now, bar.remotes, bar.widget, bar.procs
+                    bar.panes, bar.me, *bar.size(), focused, now, bar.remotes, bar.widget, bar.procs,
+                    hidden=not bar.visible(),
                 )
                 frame = paint(rows, bar.size()[0], focused)
                 if frame != last:
