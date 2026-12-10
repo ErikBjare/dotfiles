@@ -2820,7 +2820,18 @@ def main(argv):
     }
     if command not in commands:
         raise SystemExit(__doc__)
-    commands[command](*args)
+    if command in ("render", "procs"):  # the sidebar program and its scan
+        commands[command](*args)
+        return
+    # Everything else runs from hooks and key bindings (run-shell -b): tmux
+    # shows a non-zero exit over the active pane ("... tidy returned 1"), e.g.
+    # a 5 s timeout on a busy server. Log it and exit 0 instead.
+    try:
+        commands[command](*args)
+    except (Exception, SystemExit) as e:
+        if isinstance(e, SystemExit) and not e.code:
+            return
+        note_error()
 
 
 if __name__ == "__main__":

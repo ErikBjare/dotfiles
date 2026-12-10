@@ -1102,6 +1102,20 @@ class StallTests(unittest.TestCase):
         self.assertEqual(bar.me, side)
         self.assertIn("TimeoutExpired", self.log.read_text())
 
+    def test_hook_commands_never_fail_in_tmux(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        env = {**{k: v for k, v in os.environ.items() if k != "TMUX"}, "XDG_CACHE_HOME": tmp}
+        # No such server: every tmux call fails. A hook's run-shell must still
+        # see exit 0 (tmux would show the failure over the active pane).
+        for command in ("tidy", "fit", "refresh", "ensure", "seen"):
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), os.path.join(tmp, "nope"), command],
+                env=env, capture_output=True, text=True, timeout=30,
+            )  # fmt: skip
+            self.assertEqual(result.returncode, 0, (command, result.stderr))
+        self.assertTrue((Path(tmp) / "tmux-vtabs" / "sidebar-error.log").exists())  # logged instead
+
     def test_update_exits_when_server_or_pane_is_gone(self):
         bar = vtabs.Sidebar("%0")
         with patch.object(vtabs, "snapshot", side_effect=SystemExit("no server running")):
