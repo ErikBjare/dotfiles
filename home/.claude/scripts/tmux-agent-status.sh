@@ -94,5 +94,13 @@ if [ -f "$vtabs" ]; then
         esac ;;
     esac
 fi
+# agy sets no terminal title: name its pane after the conversation (as Claude
+# Code does), once known; again at each turn's end, as agy may retitle it.
+title=${AGY_TITLE:-$HOME/.tmux/agy-title.py}
+if [ -n "$conv" ] && [ -f "$title" ]; then
+    known=
+    [ "$1" = working ] && known=$(tmux display -p -t "$TMUX_PANE" '#{@agent-title-conv}' 2>/dev/null)
+    [ "$known" = "$conv" ] || python3 "$title" "$TMUX_PANE" "$conv" >/dev/null 2>&1 &
+fi
 tmux refresh-client -S 2>/dev/null
 exit 0

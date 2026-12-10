@@ -37,13 +37,15 @@ class TmuxServerTest(unittest.TestCase):
 
 
 class HookTests(TmuxServerTest):
-    def run_hook(self, *args, tmux_env=True):
+    def run_hook(self, *args, tmux_env=True, payload="{}", extra_env=None):
         env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        # Never the live agy-title.py or ~/.tmux/vtabs.py: this checkout's or none.
+        env.update({"AGY_TITLE": "/nonexistent", "VTABS": "/nonexistent", **(extra_env or {})})
         if tmux_env:
             # The TMUX env var's first field is the socket path.
             env.update(TMUX=f"{self.sock},0,0", TMUX_PANE=self.pane)
         return subprocess.run(
-            [str(HOOK), *args], input="{}", capture_output=True, text=True, env=env
+            [str(HOOK), *args], input=payload, capture_output=True, text=True, env=env
         )
 
     def test_states_and_clear(self):
@@ -58,6 +60,49 @@ class HookTests(TmuxServerTest):
         self.run_hook("working")
         self.assertEqual(self.run_hook("bogus").returncode, 0)
         self.assertEqual(self.state(), "working")
+
+    def test_agy_pane_is_titled_after_its_conversation(self):
+        import json
+        import sqlite3
+
+        db = os.path.join(self.tmp, "summaries.db")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE conversation_summaries (conversation_id text, title text)")
+        con.execute("INSERT INTO conversation_summaries VALUES ('c1', 'Fix the\nflaky test')")
+        con.execute("INSERT INTO conversation_summaries VALUES ('sub', 'A subagent')")
+        con.commit()
+        con.close()
+        env = {"AGY_SUMMARIES_DB": db, "AGY_TITLE": str(ROOT / "home/.tmux/agy-title.py")}
+
+        def hook(state, payload):
+            self.run_hook(state, payload=json.dumps(payload), extra_env=env)
+
+        def title():
+            return self.tmux("display", "-p", "-t", self.pane, "#{pane_title}").strip()
+
+        def wait(want):
+            end = time.time() + 5
+            while time.time() < end and title() != want:
+                time.sleep(0.05)
+            self.assertEqual(title(), want)
+
+        # A subagent's hook never titles the pane.
+        hook("working", {"conversationId": "sub", "rootConversationId": "c1"})
+        time.sleep(0.5)
+        self.assertNotEqual(title(), "A subagent")
+        hook("working", {"conversationId": "c1", "rootConversationId": "c1"})
+        wait("Fix the flaky test")  # one line: it is a terminal title
+        # Known: tool calls stop looking it up; a turn's end looks again.
+        self.tmux("select-pane", "-t", self.pane, "-T", "agy")
+        hook("working", {"conversationId": "c1"})
+        time.sleep(0.5)
+        self.assertEqual(title(), "agy")
+        hook("done", {"conversationId": "c1"})
+        wait("Fix the flaky test")
+        # No title yet (or no database): the title is left alone.
+        hook("done", {"conversationId": "c2"})
+        time.sleep(0.5)
+        self.assertEqual(title(), "Fix the flaky test")
 
     def test_noop_outside_tmux(self):
         result = self.run_hook("working", tmux_env=False)
