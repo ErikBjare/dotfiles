@@ -55,6 +55,11 @@ class CommandRefsTests(unittest.TestCase):
         self.assertEqual(refs("gh api repos/o/r/pulls/7/comments/1/replies -f body=x"), [("o/r#7", True)])
         self.assertEqual(refs("gh api -X PUT repos/o/r/pulls/7/merge-async"), [("o/r#7", True)])
         self.assertEqual(refs("gh api --method GET repos/o/r/issues/8"), [("o/r#8", False)])
+        # {owner}/{repo} are the current directory's repository; unresolved: nothing.
+        repos = {"/w": "acme/app", "/x": ""}
+        self.assertEqual(refs("gh api repos/{owner}/{repo}/issues/7/comments -f body=hi", "/w", repos),
+                         [("acme/app#7", True)])
+        self.assertEqual(refs("gh api repos/{owner}/{repo}/pulls/7", "/x", {"/x": ""}), [])
         self.assertEqual(refs("gh api --method GET repos/o/r/pulls/7/comments -f per_page=100"), [("o/r#7", False)])
         self.assertEqual(refs("gh api -X POST repos/o/r/issues/8/comments --input c.json"), [("o/r#8", True)])
         # Paths are not refs.

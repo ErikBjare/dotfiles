@@ -225,8 +225,15 @@ def command_refs(command, cwd="", repos=None):
         named = [f"{m[1]}/{m[2]}#{m[3]}" for m in URL.finditer(segment)]
         named += [f"{m[1]}/{m[2]}#{m[3]}" for m in SHORT.finditer(segment)]
         run = command_words(words)
-        api = ([f"{m[1]}/{m[2]}#{m[3]}" for m in API.finditer(segment)]
-               if run[:1] and os.path.basename(run[0]) == "gh" and "api" in run[1:2] else [])
+        api = []
+        if run[:1] and os.path.basename(run[0]) == "gh" and "api" in run[1:2]:
+            endpoint = segment
+            if "{owner}" in endpoint or "{repo}" in endpoint:
+                # gh fills these from the current directory's repository.
+                owner, _, name = github_repo(here, repos).partition("/")
+                if owner:
+                    endpoint = endpoint.replace("{owner}", owner).replace("{repo}", name)
+            api = [f"{m[1]}/{m[2]}#{m[3]}" for m in API.finditer(endpoint)]
         # An explicit method decides; else fields make gh send a POST.
         method = next((words[k + 1].upper() for k, w in enumerate(words)
                        if w in ("-X", "--method") and k + 1 < len(words)), "")
