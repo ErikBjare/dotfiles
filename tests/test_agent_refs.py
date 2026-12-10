@@ -28,6 +28,9 @@ class CommandRefsTests(unittest.TestCase):
         self.assertEqual(refs("gh pr checks 3 --watch", "/w", repos), [("acme/app#3", True)])
         self.assertEqual(refs("gh issue comment 5 --body-file - -R o/r", "/w", repos), [("o/r#5", True)])
         self.assertEqual(refs("gh pr view --repo=o/r 9", "/w", repos), [("o/r#9", False)])
+        # -R before the subcommand.
+        for cmd in ("gh -R o/r pr merge 12", "gh pr -R o/r merge 12", "gh --repo=o/r pr merge 12"):
+            self.assertEqual(refs(cmd, "/w", repos), [("o/r#12", True)], cmd)
         # Flag values are not the number; listing commands name nothing.
         self.assertEqual(refs("gh pr comment --body 4 8", "/w", repos), [("acme/app#8", True)])
         self.assertEqual(refs("gh pr list --limit 30", "/w", repos), [])

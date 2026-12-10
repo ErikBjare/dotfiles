@@ -173,8 +173,25 @@ def gh_number_refs(words, cwd, repos):
     """Refs from `gh pr|issue VERB ... N [-R owner/repo]` in one command's words."""
     out = []
     words = command_words(words)
+    if not words or os.path.basename(words[0]) != "gh":
+        return out
+    # -R/--repo may also come before the subcommand (`gh -R o/r pr merge 12`):
+    # move it after the verb, where the loop below reads it.
+    head, moved = [], []
+    k = 1
+    while k < len(words) and len(head) < 2:
+        if words[k] in ("-R", "--repo") and k + 1 < len(words):
+            moved += words[k:k + 2]
+            k += 2
+        elif words[k].startswith("--repo="):
+            moved.append(words[k])
+            k += 1
+        else:
+            head.append(words[k])
+            k += 1
+    words = [words[0], *head, *moved, *words[k:]]
     for i, word in enumerate(words[:1]):
-        if os.path.basename(word) != "gh" or i + 2 >= len(words):
+        if i + 2 >= len(words):
             continue
         kind, verb = words[i + 1], words[i + 2]
         if verb not in GH_VERBS.get(kind, ()):
