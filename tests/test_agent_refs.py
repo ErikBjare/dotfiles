@@ -50,8 +50,17 @@ class CommandRefsTests(unittest.TestCase):
         self.assertEqual(refs("gh api repos/o/r/pulls/7/comments/1/replies -f body=x"), [("o/r#7", True)])
         self.assertEqual(refs("gh api -X PUT repos/o/r/pulls/7/merge-async"), [("o/r#7", True)])
         self.assertEqual(refs("gh api --method GET repos/o/r/issues/8"), [("o/r#8", False)])
+        self.assertEqual(refs("gh api --method GET repos/o/r/pulls/7/comments -f per_page=100"), [("o/r#7", False)])
+        self.assertEqual(refs("gh api -X POST repos/o/r/issues/8/comments --input c.json"), [("o/r#8", True)])
         # Paths are not refs.
         self.assertEqual(refs("cat a/b#1x ./c/d#2"), [])
+
+    def test_quoted_newlines_and_separators_stay_in_their_command(self):
+        cmd = 'gh pr comment 12 -R o/r --body "Example:\ngh pr merge 99 -R o/r; x && y\nlater"'
+        self.assertEqual(refs(cmd), [("o/r#12", True)])
+        cmd = "gh pr comment 12 -R o/r --body 'a | gh pr merge 98 -R o/r' && gh pr view 3 -R o/r"
+        self.assertEqual(refs(cmd), [("o/r#12", True), ("o/r#3", False)])
+        self.assertEqual(agent_refs.segments('a "b\\" ; c" && d \\; e | f'), ['a "b\\" ; c" ', " d \\; e ", " f"])
 
     def test_heredoc_bodies_do_not_count(self):
         cmd = "gh pr comment 3 -R o/r --body-file - <<'EOF'\nsee o/r#9 and gh pr merge 10\nEOF\n"

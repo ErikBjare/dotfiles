@@ -54,8 +54,37 @@ VALUE_FLAGS = {"-L", "--limit", "-b", "--body", "-t", "--title", "-m", "--milest
                "-F", "--body-file", "--json", "-q", "--jq", "--template", "-c"}
 API_WRITE = {"-f", "-F", "--field", "--raw-field", "--input"}
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
-SEGMENT = re.compile(r"&&|\|\||[;|\n]")
 CD = re.compile(r"^\s*cd\s+(\S+)\s*$")
+
+
+def segments(code):
+    """Split a command line at ;, |, ||, && and newlines outside quotes, so a
+    quoted multi-line --body stays inside its command."""
+    out, cur, quote, i = [], [], "", 0
+    while i < len(code):
+        ch = code[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < len(code):
+                cur.append(code[i:i + 2])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch == "\\" and i + 1 < len(code):
+            cur.append(code[i:i + 2])
+            i += 2
+            continue
+        elif ch in "'\"":
+            quote = ch
+        elif ch in ";|\n" or code.startswith("&&", i):
+            out.append("".join(cur))
+            cur = []
+            i += 2 if code.startswith(("&&", "||"), i) else 1
+            continue
+        cur.append(ch)
+        i += 1
+    out.append("".join(cur))
+    return out
 
 
 def split_words(text):
@@ -138,7 +167,7 @@ def command_refs(command, cwd="", repos=None):
     # passing; they are not commands on them.
     code = HEREDOC.sub("\n", command)
     here = cwd
-    for segment in SEGMENT.split(code):
+    for segment in segments(code):
         if m := CD.match(segment):
             path = os.path.expanduser(m.group(1).strip("'\""))
             here = path if os.path.isabs(path) else os.path.join(here or "/", path)
@@ -149,12 +178,12 @@ def command_refs(command, cwd="", repos=None):
         named = [f"{m[1]}/{m[2]}#{m[3]}" for m in URL.finditer(segment)]
         named += [f"{m[1]}/{m[2]}#{m[3]}" for m in SHORT.finditer(segment)]
         api = [f"{m[1]}/{m[2]}#{m[3]}" for m in API.finditer(segment)] if "api" in words else []
-        api_write = bool(api) and (
-            any(w in API_WRITE or w.startswith(("--field=", "--raw-field=")) for w in words)
-            or any(w in ("-X", "--method") and k + 1 < len(words) and words[k + 1].upper() != "GET"
-                   for k, w in enumerate(words))
-            or any(w.startswith("--method=") and w.split("=", 1)[1].upper() != "GET" for w in words)
-        )
+        # An explicit method decides; else fields make gh send a POST.
+        method = next((words[k + 1].upper() for k, w in enumerate(words)
+                       if w in ("-X", "--method") and k + 1 < len(words)), "")
+        method = method or next((w.split("=", 1)[1].upper() for w in words if w.startswith("--method=")), "")
+        fields = any(w in API_WRITE or w.startswith(("--field=", "--raw-field=")) for w in words)
+        api_write = bool(api) and (method != "GET" if method else fields)
         found += refs
         found += [(r, acted) for r in named]
         found += [(r, api_write or acted) for r in api]

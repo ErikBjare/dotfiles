@@ -70,7 +70,16 @@ case "$1" in
         # ...and statusline.py's "already exported" cache for this pane, so
         # the next session in it exports even if its values are the same.
         rm -f "${TMPDIR:-/tmp}"/claude-statusline/tmux-*-"${TMUX_PANE#%}".json ;;
-    idle | working | waiting | done | blocked | error)
+    idle) # SessionStart (all three agents): a new session owns this pane, so
+        # refs a previous session left (killed before SessionEnd) are dropped,
+        # and statusline.py's export cache with them: a statusline that runs
+        # here re-exports this session's own refs on its next render.
+        tmux set-option -pF -t "$TMUX_PANE" @agent-state-since \
+            "#{?#{&&:#{==:#{@agent-state},$1},#{@agent-state-since}},#{@agent-state-since},$(date +%s)}" \; \
+            set-option -p -t "$TMUX_PANE" @agent-state "$1" \; \
+            set-option -pu -t "$TMUX_PANE" @agent-refs
+        rm -f "${TMPDIR:-/tmp}"/claude-statusline/tmux-*-"${TMUX_PANE#%}".json ;;
+    working | waiting | done | blocked | error)
         tmux set-option -pF -t "$TMUX_PANE" @agent-state-since \
             "#{?#{&&:#{==:#{@agent-state},$1},#{@agent-state-since}},#{@agent-state-since},$(date +%s)}" \; \
             set-option -p -t "$TMUX_PANE" @agent-state "$1" ;;
