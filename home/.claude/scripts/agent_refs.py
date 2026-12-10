@@ -67,8 +67,13 @@ SHORT_VALUE_FLAGS = {
 DEFAULT_SHORT_VALUE_FLAGS = {"-b", "-F", "-t", "-q"}
 API_WRITE = {"-f", "-F", "--field", "--raw-field", "--input"}
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
-# Words that run the rest of the line as the command (timeout takes a duration).
-WRAPPERS = {"command", "exec", "env", "time", "nohup", "sudo", "nice", "timeout"}
+# Words that run the rest of the line as the command, with their options
+# that take a value (timeout also takes a duration).
+WRAPPERS = {
+    "command": set(), "exec": {"-a"}, "env": {"-u", "-C", "-S", "--unset", "--chdir"},
+    "time": set(), "nohup": set(), "sudo": {"-u", "-g", "-h", "-p", "-C", "-U", "-D", "-r", "-t"},
+    "nice": {"-n", "--adjustment"}, "timeout": {"-k", "-s", "--kill-after", "--signal"},
+}
 
 
 def segments(code):
@@ -148,10 +153,16 @@ def command_words(words):
     i = 0
     while i < len(words):
         word = words[i]
-        if re.fullmatch(r"[A-Za-z_]\w*=.*", word) or word.startswith("-") and i and words[i - 1] in WRAPPERS:
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", word):
             i += 1
         elif word in WRAPPERS:
-            i += 2 if word == "timeout" else 1
+            i += 1
+            while i < len(words) and words[i].startswith("-") and words[i] != "--":
+                i += 2 if words[i] in WRAPPERS[word] else 1
+            if i < len(words) and words[i] == "--":
+                i += 1
+            if word == "timeout":
+                i += 1  # the duration
         else:
             break
     return words[i:]
@@ -199,7 +210,9 @@ def command_refs(command, cwd="", repos=None):
     found = []
     # Heredoc bodies (PR/commit text, scripts, test fixtures) name refs in
     # passing; they are not commands on them.
-    code = HEREDOC.sub("\n", command)
+    # Keep the line that opens the heredoc (`cat <<'EOF' | gh pr comment 12
+    # --body-file -`): only its body and terminator go.
+    code = HEREDOC.sub(lambda m: m[0][:m[0].index("\n") + 1], command)
     here = cwd
     for segment in segments(code):
         words = split_words(segment)

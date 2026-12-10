@@ -73,7 +73,8 @@ class CommandRefsTests(unittest.TestCase):
     def test_gh_counts_only_where_it_runs(self):
         self.assertEqual(refs("echo gh pr merge 99 -R o/r"), [])
         self.assertEqual(refs("echo gh api -X PUT repos/o/r/pulls/7/merge"), [])
-        for prefix in ("GH_PAGER= ", "env GH_TOKEN=x ", "timeout 30 ", "command ", "/opt/homebrew/bin/"):
+        for prefix in ("GH_PAGER= ", "env GH_TOKEN=x ", "timeout 30 ", "command ", "/opt/homebrew/bin/",
+                       "nice -n 10 ", "sudo -u bob ", "env -u VAR ", "timeout -k 5 60 ", "timeout --signal=KILL 9 "):
             self.assertEqual(refs(prefix + "gh pr merge 9 -R o/r"), [("o/r#9", True)], prefix)
 
     def test_cd_with_quoted_paths(self):
@@ -85,6 +86,11 @@ class CommandRefsTests(unittest.TestCase):
         cmd = "gh pr comment 3 -R o/r --body-file - <<'EOF'\nsee o/r#9 and gh pr merge 10\nEOF\n"
         self.assertEqual(refs(cmd), [("o/r#3", True)])
         self.assertEqual(refs("python3 - <<'PY'\nprint('https://github.com/o/r/pull/1')\nPY"), [])
+        # The line that opens the heredoc is still a command.
+        self.assertEqual(refs("cat <<'EOF' | gh pr comment 12 -R o/r --body-file -\nLGTM o/r#9\nEOF"),
+                         [("o/r#12", True)])
+        self.assertEqual(refs("python3 - <<'PY' && gh pr merge 13 -R o/r\nx = 1\nPY\ngh pr view 14 -R o/r"),
+                         [("o/r#13", True), ("o/r#14", False)])
 
     def test_repo_from_git_remotes_prefers_the_gh_base(self):
         with tempfile.TemporaryDirectory() as d:
