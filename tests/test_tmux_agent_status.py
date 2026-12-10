@@ -210,6 +210,33 @@ class SinceTests(unittest.TestCase):
                        capture_output=True, text=True, check=True)  # fmt: skip
         self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@cc-model}"), "Opus")
 
+    def test_session_start_drops_refs_a_killed_session_left(self):
+        # A Claude Code session exported refs, then died without SessionEnd.
+        script = PATH.parents[1] / ".claude/scripts/statusline.py"
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        transcript = Path(tmp, "t.jsonl")
+        transcript.write_text(json.dumps({
+            "type": "assistant", "timestamp": "2026-01-01T00:00:00Z",
+            "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash",
+                                     "input": {"command": "gh pr merge 9 -R o/old"}}]},
+        }) + "\n")  # fmt: skip
+        data = {"session_id": "s1", "transcript_path": str(transcript), "model": {"display_name": "Opus"}}
+        env = {**os.environ, "TMUX": f"{self.sock},1,0", "TMUX_PANE": self.pane, "TMPDIR": tmp + "/"}
+        statusline = lambda: subprocess.run(["python3", str(script)], input=json.dumps(data), env=env,  # noqa: E731
+                                            capture_output=True, text=True, check=True)
+        refs = lambda: self.tmux("display", "-p", "-t", self.pane, "#{@agent-refs}")  # noqa: E731
+        statusline()
+        self.assertEqual(refs(), "o/old#9:a:1767225600")
+        # The next session's SessionStart (any agent, e.g. agy with no
+        # statusline) drops them...
+        subprocess.run(["sh", str(self.HOOK), "idle"], env=env, input="", check=True)
+        self.assertEqual(refs(), "")
+        self.assertEqual(self.read().split(" ")[0], "idle")
+        # ...and a resumed Claude Code session re-exports its own, unchanged values.
+        statusline()
+        self.assertEqual(refs(), "o/old#9:a:1767225600")
+
     @unittest.skipUnless(shutil.which("lsof"), "lsof not installed")
     def test_stop_with_background_work_is_waiting(self):
         # A run_in_background shell holds its task output file open; Claude

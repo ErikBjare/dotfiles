@@ -58,18 +58,28 @@ set -- "$state"
 # ("working" fires after every tool call); vtabs shows it as an age ("2m").
 # Same command as set_state() in ~/.tmux/agent-status.py.
 case "$1" in
-    clear) # SessionEnd: also the statusline's @cc-* (vtabs widget) numbers
+    clear) # SessionEnd: also the statusline's @cc-* (vtabs widget) numbers and @agent-refs
         tmux set-option -pu -t "$TMUX_PANE" @agent-state \; \
             set-option -pu -t "$TMUX_PANE" @agent-state-since \; \
             set-option -pu -t "$TMUX_PANE" @agent-harness \; \
             set-option -pu -t "$TMUX_PANE" @cc-model \; \
             set-option -pu -t "$TMUX_PANE" @cc-ctx \; \
             set-option -pu -t "$TMUX_PANE" @cc-cost \; \
-            set-option -pu -t "$TMUX_PANE" @cc-cache-exp
+            set-option -pu -t "$TMUX_PANE" @cc-cache-exp \; \
+            set-option -pu -t "$TMUX_PANE" @agent-refs
         # ...and statusline.py's "already exported" cache for this pane, so
         # the next session in it exports even if its values are the same.
         rm -f "${TMPDIR:-/tmp}"/claude-statusline/tmux-*-"${TMUX_PANE#%}".json ;;
-    idle | working | waiting | done | blocked | error)
+    idle) # SessionStart (all three agents): a new session owns this pane, so
+        # refs a previous session left (killed before SessionEnd) are dropped,
+        # and statusline.py's export cache with them: a statusline that runs
+        # here re-exports this session's own refs on its next render.
+        tmux set-option -pF -t "$TMUX_PANE" @agent-state-since \
+            "#{?#{&&:#{==:#{@agent-state},$1},#{@agent-state-since}},#{@agent-state-since},$(date +%s)}" \; \
+            set-option -p -t "$TMUX_PANE" @agent-state "$1" \; \
+            set-option -pu -t "$TMUX_PANE" @agent-refs
+        rm -f "${TMPDIR:-/tmp}"/claude-statusline/tmux-*-"${TMUX_PANE#%}".json ;;
+    working | waiting | done | blocked | error)
         tmux set-option -pF -t "$TMUX_PANE" @agent-state-since \
             "#{?#{&&:#{==:#{@agent-state},$1},#{@agent-state-since}},#{@agent-state-since},$(date +%s)}" \; \
             set-option -p -t "$TMUX_PANE" @agent-state "$1" ;;
