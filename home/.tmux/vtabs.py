@@ -2484,7 +2484,7 @@ def shown_signature(panes, remotes, widget, procs, now):
     for wid, info in sorted(remotes.items()):
         rows = [
             (p["session_name"], p["window_id"], p["window_index"], p["window_active"],
-             pane_label(p), state_of(p), age(p.get("@agent-state-since", ""), now))
+             pane_label(p), state_of(p), age(p.get("@agent-state-since", ""), now), harness(p))
             for p in info.get("panes") or [] if not p["sidebar"]
         ]  # fmt: skip
         remote[wid] = (info["host"], info["session"], info.get("lost"), info.get("failed"), rows)

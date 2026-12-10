@@ -237,6 +237,11 @@ class HarnessTests(unittest.TestCase):
         a = pane(pane_title="✳ Task", pane_current_command="claude")
         self.assertNotEqual(vtabs.shown_signature([a], {}, [], {}, 1000),
                             vtabs.shown_signature([dict(a, pane_current_command="codex")], {}, [], {}, 1000))
+        # ...also on a remote row (title unchanged, claude -> less).
+        r = remote_pane(pane_title="✳ Task", pane_current_command="claude")
+        view = lambda rp: {"$0:@1": {"host": "box", "session": "main", "panes": [rp]}}  # noqa: E731
+        self.assertNotEqual(vtabs.shown_signature([], view(r), [], {}, 1000),
+                            vtabs.shown_signature([], view(dict(r, pane_current_command="less")), [], {}, 1000))
 
     def test_narrow_rows_keep_the_state_glyph(self):
         p = pane(pane_title="✳ Task", pane_current_command="claude", state="blocked", since="900")
