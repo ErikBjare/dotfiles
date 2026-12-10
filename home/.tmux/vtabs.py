@@ -397,6 +397,9 @@ HARNESSES = {
 }
 
 
+GPTME_PROCESS = re.compile(r"(?i)python[\d.]*|gptme")
+
+
 def harness(pane):
     """The agent harness in a pane: @agent-harness (set by agent-status.py
     for gptme, which runs as a python process), else its command's name."""
@@ -405,9 +408,12 @@ def harness(pane):
         return command
     if command in SHELLS:  # back at a shell: whatever ran has ended
         return None
-    # The tag only names a live agent: one that still reports a state.
+    # The tag (gptme) only names a live agent: one that still reports a
+    # state, in a process that can be it (not e.g. vim after a killed gptme).
     tag = pane.get("@agent-harness")
-    return tag if tag in HARNESSES and pane.get("@agent-state") else None
+    if tag in HARNESSES and pane.get("@agent-state") and GPTME_PROCESS.fullmatch(command):
+        return tag
+    return None
 
 
 def window_info(panes):
@@ -2471,7 +2477,7 @@ def shown_signature(panes, remotes, widget, procs, now):
             first = wpanes[0]
             wins.append((
                 wid, first["session_name"], first["window_index"], first["window_bell_flag"],
-                info["label"], info["state"], info["extra"],
+                info["label"], info["state"], info["extra"], info["harness"],
                 age(info["since"], now) if info["state"] else "",
             ))  # fmt: skip
     remote = {}

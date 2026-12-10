@@ -230,6 +230,13 @@ class HarnessTests(unittest.TestCase):
         self.assertIsNone(vtabs.harness(pane(pane_current_command="vim", **{"@agent-harness": "gptme"})))
         self.assertEqual(vtabs.harness(pane(pane_current_command="Python", state="working",
                                             **{"@agent-harness": "gptme"})), "gptme")  # fmt: skip
+        # ...nor over a program that cannot be gptme (gptme killed, then `; vim`).
+        self.assertIsNone(vtabs.harness(pane(pane_current_command="vim", state="working",
+                                             **{"@agent-harness": "gptme"})))  # fmt: skip
+        # Hidden sidebars repaint when only the mark changes.
+        a = pane(pane_title="✳ Task", pane_current_command="claude")
+        self.assertNotEqual(vtabs.shown_signature([a], {}, [], {}, 1000),
+                            vtabs.shown_signature([dict(a, pane_current_command="codex")], {}, [], {}, 1000))
 
     def test_narrow_rows_keep_the_state_glyph(self):
         p = pane(pane_title="✳ Task", pane_current_command="claude", state="blocked", since="900")
