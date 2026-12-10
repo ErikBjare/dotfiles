@@ -1813,18 +1813,24 @@ class StabilityAndPerfTests(unittest.TestCase):
             "  301   300 autossh -M 0 bob",
             "  302   301 ssh -N -T bob",
             "  400     1 ssh -p 2222 direct@host tmux new -A -s dev",
+            # ProxyCommand child with lower PID (PID wrap) must lose to shallower outer ssh.
+            "   50   501 ssh -W [target]:22 bastion",
+            "  500     1 -fish",
+            "  501   500 ssh -J bastion target",
         ])
         panes = [
             pane(pane_id="%1", pane_pid="100", pane_current_command="ssh"),
             pane(pane_id="%2", pane_pid="200", pane_current_command="mosh-client"),
             pane(pane_id="%3", pane_pid="300", pane_current_command="autossh"),
             pane(pane_id="%4", pane_pid="400", pane_current_command="ssh"),
+            pane(pane_id="%5", pane_pid="500", pane_current_command="ssh"),
         ]
         got = vtabs.parse_remote_children(ps_text, panes)
         self.assertEqual(got["100"], {"host": "erb-main3", "conn": ("--", "erb-main3"), "argv_session": "goldfish"})
         self.assertEqual(got["200"], {"host": "erb-main3", "conn": ("--", "erb-main3"), "argv_session": "ops"})
         self.assertEqual(got["300"], {"host": "bob", "conn": ("--", "bob"), "argv_session": None})
         self.assertEqual(got["400"], {"host": "host", "conn": ("-p", "2222", "--", "direct@host"), "argv_session": "dev"})
+        self.assertEqual(got["500"], {"host": "target", "conn": ("-J", "bastion", "--", "target"), "argv_session": None})
 
     def test_mosh_label_strips_prefix_before_unwrapping(self):
         self.assertEqual(
@@ -1890,8 +1896,14 @@ class StabilityAndPerfTests(unittest.TestCase):
             r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="⠐ Working")])
             r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="⠠ Working")])
             self.assertEqual(len(calls), 1)
-            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="[other:1] New")])
+            # Wrapped remote titles with mid-string spinners also do not re-trigger ps.
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="[work:1] ⠂ Task (/p)")])
             self.assertEqual(len(calls), 2)
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="[work:1] ⠐ Task (/p)")])
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="[work:1] ⠠ Task (/p)")])
+            self.assertEqual(len(calls), 2)
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="[other:1] New")])
+            self.assertEqual(len(calls), 3)
 
     def test_remotes_collect_cleanup_and_shared_mtime_guard(self):
         tmp = tempfile.mkdtemp()

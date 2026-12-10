@@ -1438,21 +1438,26 @@ def parse_remote_children(ps_text, panes):
             parent[pid], cmds[pid] = ppid, command
 
     def owner(pid):
-        seen, cur = set(), pid
+        seen, cur, depth = set(), pid, 0
         while cur and cur not in seen:
             if cur in pids:
-                return cur
+                return cur, depth
             seen.add(cur)
             cur = parent.get(cur)
-        return None
+            depth += 1
+        return None, None
 
-    found = {}
+    found, depths = {}, {}
     for pid, command in cmds.items():
         if info := conn_info(command.split()):
-            pane_pid = owner(pid)
-            if pane_pid and pane_pid not in found:
+            pane_pid, depth = owner(pid)
+            # Shallowest descendant wins: e.g. `ssh -J bastion host` (depth 1)
+            # beats its ProxyCommand child `ssh -W [host]:22 bastion` (depth 2)
+            # regardless of PID order.
+            if pane_pid and (pane_pid not in depths or depth < depths[pane_pid]):
                 host, conn, argv_session = info
                 found[pane_pid] = {"host": host, "conn": conn, "argv_session": argv_session}
+                depths[pane_pid] = depth
     return found
 
 
@@ -1710,8 +1715,9 @@ def load_remote(host, now, ckey=None, stale_ok=False, clients=False):
 
 def _discover_title_key(title):
     """Normalize a remote pane title for discovery: ignore braille spinner ticks
-    so a spinning remote agent never triggers `ps -ax` every second."""
-    return re.sub(r"^[\u2800-\u28ff\s]+", "", title.strip().removeprefix(MOSH_PREFIX))
+    (bare or inside wrapped remote titles) so a spinning remote agent never
+    triggers `ps -ax` every second."""
+    return re.sub(r"[\u2800-\u28ff]", "", title.strip().removeprefix(MOSH_PREFIX)).strip()
 
 
 class Remotes:
