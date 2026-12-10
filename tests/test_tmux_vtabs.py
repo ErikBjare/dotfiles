@@ -1641,7 +1641,6 @@ class InputTests(unittest.TestCase):
         self.tmux.assert_called_once_with("last-pane", "-t", "%0")
 
 
-@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class RefTests(unittest.TestCase):
     """@agent-refs (agent_refs.py via statusline.py): row labels and find."""
 
@@ -1703,6 +1702,7 @@ class RefTests(unittest.TestCase):
         self.assertEqual(vtabs.find_matches(("o", "app", "12"), [], dict(remotes, **{"$0:@9": dict(remotes["$0:@9"], lost=True)})), [])
 
 
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class ServerTests(unittest.TestCase):
     def setUp(self):
         # A stuck test must fail loudly, not stall the suite (and CI) for good.
