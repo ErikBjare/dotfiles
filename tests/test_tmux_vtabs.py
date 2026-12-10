@@ -840,6 +840,15 @@ class MoshAndSessionTests(unittest.TestCase):
         self.assertEqual(pick("~ @ erb-main3", rp, clients, "229x81", previous="work"), "work")
         # ...else the most recently active client's session.
         self.assertEqual(pick("~ @ erb-main3", rp, clients, "229x81"), "ops")
+        # Several clients on one session: any of them can match, and the
+        # latest of them ranks the session.
+        many = [
+            {"session": "work", "size": "80x24", "activity": 100},
+            {"session": "ops", "size": "229x81", "activity": 200},
+            {"session": "work", "size": "229x81", "activity": 300},
+        ]
+        self.assertEqual(pick("~ @ erb-main3", rp, many, "229x81"), "work")
+        self.assertEqual(pick("~ @ erb-main3", rp, many[:2], "80x24"), "work")
         # A wrong hint (no such window) narrows nothing.
         self.assertEqual(pick("gone @ erb-main3", rp, clients, "229x81", previous="work"), "work")
         # No client rows (an older cache): sessions tmux marks attached.

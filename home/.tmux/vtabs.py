@@ -1340,10 +1340,18 @@ def pick_session(title, panes, clients, size, previous=None):
         return named
     if not panes:
         return previous or None
-    attached = {c["session"]: c for c in sorted(clients, key=lambda c: c["activity"])}
-    if not attached:  # no client list: sessions tmux says are attached
-        attached = {p["session_name"]: None for p in panes if p["session_attached"] != "0"}
-    candidates = list(attached)
+    # Per session, all its clients' sizes and the latest activity among them
+    # (a session can have several clients, e.g. a phone and this pane).
+    sizes, active = {}, {}
+    for c in clients:
+        sizes.setdefault(c["session"], set()).add(c["size"])
+        active[c["session"]] = max(active.get(c["session"], 0), c["activity"])
+    if not sizes:  # no client list: sessions tmux says are attached
+        for p in panes:
+            if p["session_attached"] != "0":
+                sizes.setdefault(p["session_name"], set())
+                active.setdefault(p["session_name"], 0)
+    candidates = sorted(sizes, key=lambda s: active[s])  # most recent last
 
     def narrow(keep):
         nonlocal candidates
@@ -1357,7 +1365,7 @@ def pick_session(title, panes, clients, size, previous=None):
             if p["window_active"] == "1" and p.get("window_name") == win
         }  # fmt: skip
         narrow(lambda s: s in shown)
-    narrow(lambda s: attached[s] and attached[s]["size"] == size)
+    narrow(lambda s: size in sizes[s])
     if previous in candidates:
         return previous
     return candidates[-1] if candidates else None  # clients sort by activity
