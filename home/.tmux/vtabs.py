@@ -54,7 +54,8 @@ end by tests/e2e_vtabs.py (on demand).
 PRs and issues: a window running an agent shows, after its title, the PR or
 issue its session last acted on ("repo#N", @agent-refs from agent_refs.py via
 statusline.py). `vtabs.py SOCKET find REF` (URL, owner/repo#N or repo#N)
-switches to the pane whose session touched it, acted on before only viewed,
+switches to the pane whose session touched it (exit 1: none, 3: could not
+switch, e.g. no client), acted on before only viewed,
 then most recent; remote panes too, in the session their ssh window shows.
 vtabs-find.sh wraps it for Raycast (the front Chrome tab's PR by default).
 
@@ -447,9 +448,10 @@ def window_info(panes):
     }
 
 
-# Harnesses whose statusline writes @agent-refs (statusline.py). Any of them
-# starting in a pane overwrites it on its first render; under anything else
-# the value is a leftover (e.g. Claude Code killed before SessionEnd).
+# Harnesses whose statusline can write @agent-refs (statusline.py: Claude
+# Code; agy once its /statusline runs statusline.py). Their SessionStart hook
+# (tmux-agent-status.sh idle) drops a value a previous session left; under
+# any other program the value is a leftover.
 REF_WRITERS = {"claude", "agy"}
 
 
@@ -3000,9 +3002,12 @@ def find(text="", *flags):
             local = parse_remote_target(target)[3]
             remote_select(target, remotes[local]["conn"], p["pane_id"])
             ssh_pane = remotes[local].get("pane")
-            tmux("switch-client", "-t", local, *([";", "select-pane", "-t", ssh_pane] if ssh_pane else []))
+            done = tmux("switch-client", "-t", local, *([";", "select-pane", "-t", ssh_pane] if ssh_pane else []))
         else:
-            tmux("switch-client", "-t", target, ";", "select-pane", "-t", p["pane_id"])
+            done = tmux("switch-client", "-t", target, ";", "select-pane", "-t", p["pane_id"])
+        if done.returncode:  # no client to switch, or the pane is gone
+            print(f"found {name} but could not switch: {done.stderr.strip() or 'tmux failed'}")
+            raise SystemExit(3)
     for acted, when, p, target in matches:
         where = f"{p['remote']}:" if p.get("remote") else ""
         ago = age(str(when), now)

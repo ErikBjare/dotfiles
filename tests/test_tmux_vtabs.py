@@ -1718,7 +1718,8 @@ class RefTests(unittest.TestCase):
         with patch.object(vtabs, "snapshot", return_value=[ssh]), \
                 patch.object(vtabs.Shared, "read", return_value=remotes), \
                 patch.object(vtabs, "remote_select", lambda *a: calls.append(("remote", *a))), \
-                patch.object(vtabs, "tmux", lambda *a, **k: calls.append(("tmux", *a))), \
+                patch.object(vtabs, "tmux", lambda *a, **k: calls.append(("tmux", *a)) or types.SimpleNamespace(
+                    returncode=0, stderr="")), \
                 patch("sys.stdout"):
             vtabs.find("o/app#12")
         self.assertEqual(calls[0], ("remote", "remote|box|work|@5|$0:@9", ("--", "box"), "%42"))
@@ -1961,6 +1962,14 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.tmux("display", "-p", "#{window_index} #{pane_id}"), f"2 {target}")
         self.assertEqual(run("o/app#13").returncode, 1)
+        # No client to switch: says so and fails, so Raycast does not claim a jump.
+        self.tmux("detach-client", "-a")
+        for client in self.tmux("list-clients", "-F", "#{client_name}").splitlines():
+            self.tmux("detach-client", "-t", client)
+        self.wait_for(lambda: not self.tmux("list-clients"))
+        failed = run("o/app#12")
+        self.assertEqual(failed.returncode, 3, failed.stdout)
+        self.assertIn("could not switch", failed.stdout)
         self.assertEqual(run("not a ref").returncode, 2)
 
     def test_conf_hooks_and_binding_parse(self):

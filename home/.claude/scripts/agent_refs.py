@@ -95,7 +95,8 @@ def segments(code):
             continue
         elif ch in "'\"":
             quote = ch
-        elif ch in ";|\n" or code.startswith("&&", i):
+        elif ch in ";|\n" or ch == "&" and not (cur and cur[-1] in "<>") and code[i + 1:i + 2] != ">":
+            # & also ends a command (in the background), but not in 2>&1 or &>
             out.append("".join(cur))
             cur = []
             i += 2 if code.startswith(("&&", "||"), i) else 1
@@ -204,6 +205,25 @@ def gh_number_refs(words, cwd, repos):
     return out
 
 
+# gh api options that take a value (the endpoint is the first other word).
+API_VALUE_FLAGS = {"-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header",
+                   "--input", "-q", "--jq", "-t", "--template", "--hostname", "--preview", "--cache"}
+
+
+def api_endpoint(args):
+    """The endpoint argument of `gh api ARGS`: a ref in a field value
+    (-f 'body=see repos/o/r/pulls/9') is payload, not the target."""
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in API_VALUE_FLAGS:
+            skip = True
+        elif not arg.startswith("-"):
+            return arg
+    return ""
+
+
 def command_refs(command, cwd="", repos=None):
     """[(owner/repo#N, acted)] named by one shell command line."""
     repos = {} if repos is None else repos
@@ -227,7 +247,7 @@ def command_refs(command, cwd="", repos=None):
         run = command_words(words)
         api = []
         if run[:1] and os.path.basename(run[0]) == "gh" and "api" in run[1:2]:
-            endpoint = segment
+            endpoint = api_endpoint(run[2:])
             if "{owner}" in endpoint or "{repo}" in endpoint:
                 # gh fills these from the current directory's repository.
                 owner, _, name = github_repo(here, repos).partition("/")

@@ -55,6 +55,10 @@ class CommandRefsTests(unittest.TestCase):
         self.assertEqual(refs("gh api repos/o/r/pulls/7/comments/1/replies -f body=x"), [("o/r#7", True)])
         self.assertEqual(refs("gh api -X PUT repos/o/r/pulls/7/merge-async"), [("o/r#7", True)])
         self.assertEqual(refs("gh api --method GET repos/o/r/issues/8"), [("o/r#8", False)])
+        # Only the endpoint argument names the target, not field values.
+        self.assertEqual(refs("gh api repos/o/r/issues/7/comments -f 'body=See repos/o/r/pulls/99'"), [("o/r#7", True)])
+        self.assertEqual(refs("gh api -H 'Accept: x' --method POST repos/o/r/pulls/5/reviews --input r.json"),
+                         [("o/r#5", True)])
         # {owner}/{repo} are the current directory's repository; unresolved: nothing.
         repos = {"/w": "acme/app", "/x": ""}
         self.assertEqual(refs("gh api repos/{owner}/{repo}/issues/7/comments -f body=hi", "/w", repos),
@@ -86,6 +90,12 @@ class CommandRefsTests(unittest.TestCase):
         repos = {"/work/my repo": "acme/app", "/w": "x/wrong"}
         self.assertEqual(refs("cd '/work/my repo' && gh pr merge 12", "/w", repos), [("acme/app#12", True)])
         self.assertEqual(refs('cd /work/my\\ repo; gh pr merge 12', "/w", repos), [("acme/app#12", True)])
+
+    def test_background_ampersand_ends_a_command(self):
+        self.assertEqual(refs("gh pr view 3 -R o/r & gh pr merge 4 -R o/r"), [("o/r#3", False), ("o/r#4", True)])
+        self.assertEqual(refs("sleep 5 & gh pr merge 4 -R o/r"), [("o/r#4", True)])
+        self.assertEqual(refs("gh pr merge 4 -R o/r 2>&1 | tail"), [("o/r#4", True)])
+        self.assertEqual(refs("gh pr merge 4 -R o/r &>/dev/null"), [("o/r#4", True)])
 
     def test_heredoc_bodies_do_not_count(self):
         cmd = "gh pr comment 3 -R o/r --body-file - <<'EOF'\nsee o/r#9 and gh pr merge 10\nEOF\n"
