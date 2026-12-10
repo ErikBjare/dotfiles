@@ -1909,6 +1909,32 @@ class StabilityAndPerfTests(unittest.TestCase):
             vtabs.pick_session("user@box: ~", rp_two, two_work, "87x30", claimed={"work": 1}),
             "work",
         )
+        # Linked local window: same pane_id listed in two sessions counts as ONE claim.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        conn = ("--", "box")
+        ckey = vtabs.conn_key("box", conn)
+        tsv = [vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS) for p in rp_two]
+        tsv += [vtabs.SEP.join(["client", c["session"], *c["size"].split("x"), str(c["activity"])])
+                for c in two_work]  # fmt: skip
+        p1_a = pane(session_id="$0", window_id="@1", pane_id="%1", pane_pid="10",
+                    pane_current_command="ssh", pane_width="87", pane_height="30",
+                    pane_title="plan @ box")  # fmt: skip
+        p1_b = dict(p1_a, session_id="$1", session_name="other")  # linked window
+        p2 = pane(session_id="$0", window_id="@2", window_index="2", pane_id="%2", pane_pid="20",
+                  pane_current_command="ssh", pane_width="87", pane_height="30",
+                  pane_title="user@box: ~")  # fmt: skip
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                patch.object(vtabs, "tmux", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            cache = vtabs.cache_dir()
+            cache.mkdir(parents=True)
+            (cache / f"remote-{ckey}.tsv").write_text("\n".join(tsv) + "\n")
+            rem = vtabs.Remotes()
+            rem.hosts = {"10": ("box", conn), "20": ("box", conn)}
+            view = rem.view([p1_a, p1_b, p2], time.time())
+        self.assertEqual(view[key(p1_a)]["session"], "work")
+        self.assertEqual(view[key(p1_b)]["session"], "work")
+        self.assertEqual(view[key(p2)]["session"], "work")
 
     def test_spinner_ticks_do_not_trigger_rediscovery(self):
         calls = []

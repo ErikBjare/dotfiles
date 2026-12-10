@@ -1889,29 +1889,31 @@ class Remotes:
                     out.setdefault(key(p), lost)
         claimed, resolved = {}, {}
         for p, host, conn, ckey, remote, clients in live:
+            if p["pane_id"] in resolved:
+                continue  # linked window: same pane listed in multiple sessions
             sess = pick_session(
                 p["pane_title"], remote, clients, f"{p['pane_width']}x{p['pane_height']}", strict=True
             )
             if sess:
                 resolved[p["pane_id"]] = sess
-                counts = claimed.setdefault(ckey, {})
-                counts[sess] = counts.get(sess, 0) + 1
+                claimed.setdefault(ckey, {}).setdefault(sess, set()).add(p["pane_id"])
         for p, host, conn, ckey, remote, clients in live:
             session = resolved.get(p["pane_id"])
-            if session is None:
+            if session is None and p["pane_id"] not in resolved:
                 old = (p.get("@vtabs-ssh", "").split("|", 2) + ["", ""])[:3]
+                counts = {s: len(pids) for s, pids in claimed.get(ckey, {}).items()}
                 session = pick_session(
                     p["pane_title"], remote, clients,
                     f"{p['pane_width']}x{p['pane_height']}",
                     previous=old[2] if old[1] == ckey and old[2] else None,
                     argv_session=self.argv_sessions.get(p["pane_pid"]),
-                    claimed=claimed.get(ckey),
+                    claimed=counts,
                     status_probe=self._probe_status,
                     pane_id=p["pane_id"],
                 )  # fmt: skip
+                resolved[p["pane_id"]] = session
                 if session:
-                    counts = claimed.setdefault(ckey, {})
-                    counts[session] = counts.get(session, 0) + 1
+                    claimed.setdefault(ckey, {}).setdefault(session, set()).add(p["pane_id"])
             out[key(p)] = {
                 "host": host, "conn": conn, "session": session, "panes": remote,
                 "failed": ckey in self.failed,
