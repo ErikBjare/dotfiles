@@ -5,6 +5,7 @@ tmux server on a private socket with vtabs.conf loaded; mouse tests attach a
 client through a pty. No live tmux is touched.
 """
 
+import faulthandler
 import fcntl
 import importlib.util
 import json
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import termios
 import time
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -769,6 +771,313 @@ def key(p):
     return vtabs.key(p)
 
 
+class MoshAndSessionTests(unittest.TestCase):
+    def test_mosh_client_reaches_the_host_as_mosh_did(self):
+        # The mosh wrapper execs: mosh-client "-# ARGS |" IP PORT (ps splits it).
+        for cmd, want in [
+            ("/opt/homebrew/bin/mosh-client -# erb-main3 | 10.0.0.3 60001",
+             ("erb-main3", ("--", "erb-main3"))),
+            ("mosh-client -# --predict=always me@box | 10.0.0.1 60002",
+             ("box", ("--", "me@box"))),
+            ("mosh-client -# -p 60010 --ssh=ssh -p 2222 -i key box -- tmux a | 1.2.3.4 60010",
+             ("box", ("-p", "2222", "-i", "key", "--", "box"))),
+            ("mosh-client -# --ssh ssh box | 1.2.3.4 60010", ("box", ("--", "box"))),
+            # mosh's own options after the split --ssh value stay mosh's.
+            ("mosh-client -# --ssh=ssh -i key -p 60010 box | 1.2.3.4 60010",
+             ("box", ("-i", "key", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -p 2222 --predict=always box | 1.2.3.4 60010",
+             ("box", ("-p", "2222", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -i key -p 60000:60010 box | 1.2.3.4 60010",
+             ("box", ("-i", "key", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -i key -p 61001 box | 1.2.3.4 61001",
+             ("box", ("-i", "key", "--", "box"))),
+            # ...but an ssh port that is not the one mosh uses stays ssh's.
+            ("mosh-client -# --ssh=ssh -p 61001 box | 1.2.3.4 60001",
+             ("box", ("-p", "61001", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -p 60005 -p 60000:60010 box | 1.2.3.4 60003",
+             ("box", ("-p", "60005", "--", "box"))),
+            # mosh -o (--predict-overwrite), clustered ssh flags, --local.
+            ("mosh-client -# --ssh=ssh -o box | 1.2.3.4 60001",
+             ("box", ("--", "box"))),
+            ("mosh-client -# --ssh=ssh -o StrictHostKeyChecking=no box | 1.2.3.4 60001",
+             ("box", ("-o", "StrictHostKeyChecking=no", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -Atp 2222 box | 1.2.3.4 60001",
+             ("box", ("-A", "-p", "2222", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -p 50000 box | 1.2.3.4 50000",
+             ("box", ("--", "box"))),
+            ("mosh-client -# --local box | 127.0.0.1 60001", None),
+            ("mosh-client -# -- box | 1.2.3.4 60010", ("box", ("--", "box"))),
+            ("mosh-client 1.2.3.4 60010", None),  # run by hand: no destination
+            # A quoted --ssh value cannot be split back: unknown, not the jump host.
+            ("""mosh-client -# --ssh=ssh -o ProxyCommand="ssh -W %h:%p bastion" box | 1.2.3.4 60010""",
+             None),
+            ("mosh-client -# --predict=always | 1.2.3.4 60010", None),
+        ]:  # fmt: skip
+            self.assertEqual(vtabs.conn_target(cmd.split()), want, cmd)
+        # The same host over ssh and mosh shares one cache.
+        self.assertEqual(
+            vtabs.conn_key(*vtabs.conn_target("ssh erb-main3".split())),
+            vtabs.conn_key(*vtabs.conn_target("mosh-client -# erb-main3 | 1.2.3.4 60001".split())),
+        )
+        self.assertIsNone(vtabs.conn_target("vim ssh".split()))
+
+    def test_session_from_title_forms(self):
+        for title, session in [
+            ("[main] ✳ Local-style title (~/Programming)", "main"),  # set-titles-string here
+            ("[mosh] [work:2] ✳ x (~)", "work"),
+            ("[mosh] claude:notes @ erb-main3", None),  # names no session
+            ("plan @ erb-main3", None),
+        ]:
+            self.assertEqual(vtabs.remote_session(title), session, title)
+        self.assertEqual(vtabs.title_window("[mosh] claude:notes @ erb-main3"), "claude:notes")
+        self.assertEqual(vtabs.title_window("a @ b @ host"), "a @ b")
+        self.assertIsNone(vtabs.title_window("✳ no host"))
+
+    def remote(self):
+        """A host with two attached sessions (the erb-main3 case)."""
+        rp = [
+            remote_pane(session_name="work", window_id="@13", window_name="plan"),
+            remote_pane(session_name="ops", window_id="@8", window_name="claude:notes",
+                        pane_id="%2"),
+            remote_pane(session_name="erb", window_id="@10", window_name="claude:notes",
+                        session_attached="0", pane_id="%3"),
+        ]  # fmt: skip
+        clients = [
+            {"session": "ops", "size": "229x81", "activity": 200},
+            {"session": "work", "size": "229x81", "activity": 100},
+        ]
+        return rp, clients
+
+    def test_session_picked_by_shown_window_name(self):
+        rp, clients = self.remote()
+        pick = vtabs.pick_session
+        self.assertEqual(pick("plan @ erb-main3", rp, clients, "229x81"), "work")
+        self.assertEqual(pick("[mosh] claude:notes @ erb-main3", rp, clients, "229x81"), "ops")
+        # An explicit session in the title wins.
+        self.assertEqual(pick("[erb] x (~)", rp, clients, "229x81"), "erb")
+
+    def test_session_picked_by_client_size_then_kept(self):
+        rp, clients = self.remote()
+        clients[1]["size"] = "100x40"
+        pick = vtabs.pick_session
+        # The title names no window there: the client at this pane's size.
+        self.assertEqual(pick("~ @ erb-main3", rp, clients, "100x40"), "work")
+        # Indistinguishable: keep what was resolved before, never flip...
+        clients[1]["size"] = "229x81"
+        self.assertEqual(pick("~ @ erb-main3", rp, clients, "229x81", previous="work"), "work")
+        # ...else the most recently active client's session.
+        self.assertEqual(pick("~ @ erb-main3", rp, clients, "229x81"), "ops")
+        # Several clients on one session: any of them can match, and the
+        # latest of them ranks the session.
+        many = [
+            {"session": "work", "size": "80x24", "activity": 100},
+            {"session": "ops", "size": "229x81", "activity": 200},
+            {"session": "work", "size": "229x81", "activity": 300},
+        ]
+        self.assertEqual(pick("~ @ erb-main3", rp, many, "229x81"), "work")
+        self.assertEqual(pick("~ @ erb-main3", rp, many[:2], "80x24"), "work")
+        # A plain shell over ssh on that host: no hint points anywhere.
+        self.assertIsNone(pick("user@box: ~", rp, clients, "120x30"))
+        # ...also after it showed a session (detached there): no stale answer.
+        self.assertIsNone(pick("user@box: ~", rp, clients, "120x30", previous="work"))
+        self.assertEqual(pick("user@box: ~", rp, clients[:1], "120x30"), "ops")  # only one attached
+        # A bracketed window name is no session there: "[wip] x @ host".
+        self.assertEqual(pick("[wip] x @ erb-main3", rp, clients, "229x81", previous="work"), "work")
+        # A wrong hint (no such window) narrows nothing.
+        self.assertEqual(pick("gone @ erb-main3", rp, clients, "229x81", previous="work"), "work")
+        # No client rows (an older cache): sessions tmux marks attached.
+        # (Two attached, nothing matches: no guess; the shown window still works.)
+        self.assertIsNone(pick("~ @ h", rp, [], "1x1"))
+        self.assertEqual(pick("plan @ h", rp, [], "1x1"), "work")
+        self.assertIsNone(pick("~ @ h", None, [], "1x1"))
+
+    def test_status_probe_ignores_screen_content(self):
+        match = vtabs.match_status_line
+        # Status bar off (or at the bottom) and ordinary output on the top line.
+        lines = ["1 file changed, 3 insertions(+)", "", "❯ "]
+        self.assertEqual(match(lines, {"0", "1"}), "1")  # without the window: fooled
+        self.assertIsNone(match(lines, {"0", "1"}, window="zsh"))
+        # A real status bar names the shown window.
+        self.assertEqual(match(["❯ ", "[0] 0:zsh* 1:vim"], {"0", "1"}, window="zsh"), "0")
+        self.assertEqual(
+            match(["❯ ", " bob-operator   1  claude:erbot +   erb-main3"],
+                  {"bob-operator", "fleet-scout"}, window="claude:erbot"),
+            "bob-operator",
+        )  # fmt: skip
+
+    def test_bracketed_window_name_is_not_a_session_that_exists(self):
+        rp = [
+            remote_pane(session_name="ops", window_id="@1", window_name="[wip] notes", pane_id="%1"),
+            remote_pane(session_name="wip", window_id="@2", window_name="zsh", pane_id="%2",
+                        session_attached="0"),
+        ]  # fmt: skip
+        clients = [{"session": "ops", "size": "100x40", "activity": 1}]
+        title = "[wip] notes @ box"
+        self.assertEqual(vtabs.pick_session(title, rp, clients, "100x40"), "ops")
+        self.assertEqual(vtabs.pick_session(title, rp, clients, "100x40", strict=True), "ops")
+        # A real [sess] title (no such window) still names the session.
+        self.assertEqual(vtabs.pick_session("[wip] ✳ x (~)", rp, clients, "100x40"), "wip")
+        # Before the first poll: the bracket in a "win @ host" title is not trusted.
+        self.assertIsNone(vtabs.pick_session(title, None, [], "100x40"))
+        self.assertIsNone(vtabs.pick_session(title, None, [], "100x40", strict=True))
+        self.assertEqual(vtabs.pick_session("[wip] ✳ x (~)", None, [], "100x40"), "wip")
+
+    def test_bare_mosh_title_names_no_session(self):
+        # mosh-client titles "[mosh] " while the remote sets no title.
+        for title in ("[mosh] ", "[mosh]", " [mosh] "):
+            self.assertIsNone(vtabs.remote_session(title), title)
+            self.assertIsNone(vtabs.pick_session(title, None, [], "1x1"), title)
+        self.assertEqual(vtabs.remote_session("[mosh] [work:1] x (~)"), "work")
+
+    def test_poll_output_round_trips_panes_and_clients(self):
+        rp, _ = self.remote()
+        line = vtabs.SEP.join(rp[0].get(f, "") for f in vtabs.FIELDS)
+        text = f"{line}\nclient{vtabs.SEP}work{vtabs.SEP}229{vtabs.SEP}81{vtabs.SEP}1700\n"
+        panes, clients = vtabs.parse_remote(text, "box")
+        self.assertEqual([p["session_name"] for p in panes], ["work"])
+        self.assertEqual(panes[0]["window_name"], "plan")
+        self.assertEqual(clients, [{"session": "work", "size": "229x81", "activity": 1700}])
+        # A cache from before window_name (e.g. a kept disconnected tree).
+        old = vtabs.SEP.join(rp[0].get(f, "") for f in vtabs.OLD_FIELDS)
+        panes, _ = vtabs.parse_remote(old + "\n", "box")
+        self.assertEqual((panes[0]["session_name"], panes[0]["window_name"]), ("work", ""))
+        cmd = vtabs.poll_command()
+        self.assertIn("tmux list-panes -a -F", cmd)
+        self.assertIn("tmux list-clients -F", cmd)
+        self.assertEqual(len(shlex.split(cmd)), 10)  # each format is one argument
+
+    def test_view_names_the_session_and_tags_it_for_after_disconnect(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}).start()
+        self.addCleanup(patch.stopall)
+        rp, clients = self.remote()
+        cache = vtabs.cache_dir()
+        cache.mkdir(parents=True)
+        conn = ("--", "erb-main3")
+        ckey = vtabs.conn_key("erb-main3", conn)
+        lines = [vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS) for p in rp]
+        lines += [vtabs.SEP.join(["client", c["session"], *c["size"].split("x"), str(c["activity"])])
+                  for c in clients]  # fmt: skip
+        (cache / f"remote-{ckey}.tsv").write_text("\n".join(lines) + "\n")
+        local = pane(pane_pid="10", pane_current_command="mosh-client", pane_width="229",
+                     pane_height="81", pane_title="[mosh] plan @ erb-main3")
+        r = vtabs.Remotes()
+        r.hosts = {"10": ("erb-main3", conn)}
+        calls = []
+        with patch.object(vtabs, "tmux", lambda *a: calls.append(a)):
+            view = r.view([local], time.time())
+        self.assertEqual(view[key(local)]["session"], "work")
+        self.assertIn(f"erb-main3|{ckey}|work", calls[0])
+        rows = vtabs.build([local], local, 40, 20, remotes=view)
+        self.assertIn("⇄ erb-main3 · work", text(rows)[1])
+
+    def test_disconnected_session_stays_listed_live(self):
+        lost = remote_pane(session_name="beta", window_id="@1", pane_id="%1", pane_pid="100")
+        live = remote_pane(session_name="beta", window_id="@1", pane_id="%1", pane_pid="100",
+                           state="blocked", since="900")  # fmt: skip
+        alpha = remote_pane(session_name="alpha", window_id="@2", pane_id="%2", pane_pid="101")
+        remotes = {
+            "$0:@1": {"host": "box", "session": "beta", "lost": True, "panes": [lost], "conn": None},
+            "$0:@2": {"host": "box", "session": "alpha", "panes": [live, alpha],
+                      "conn": ("--", "box")},
+        }  # fmt: skip
+        # The dim tree shows no state: a blocked agent there must show here.
+        self.assertEqual(vtabs.remote_elsewhere(remotes), {"box": {"beta": (1, "blocked")}})
+
+    def test_set_if_values_are_literal_in_tmux(self):
+        if not shutil.which("tmux"):
+            self.skipTest("tmux not installed")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sock, pwned = os.path.join(tmp, "s"), os.path.join(tmp, "pwned")
+        env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+        run = lambda *a: subprocess.run(["tmux", "-S", sock, *a], env=env,  # noqa: E731
+                                        capture_output=True, text=True, timeout=10).stdout.strip()
+        run("-f", "/dev/null", "new-session", "-d", "-s", "t", "sleep 60")
+        self.addCleanup(run, "kill-server")
+        p = run("display", "-p", "#{pane_id}")
+        # A session name from a remote-set title: spaces, commas, braces, #(...).
+        old = f"box|k|my proj, #(touch {pwned}) {{x}}"
+        run("set-option", "-p", "-t", p, "@vtabs-ssh", old)
+        new = f"{old} #{{pane_id}} 2"
+        run(*vtabs.set_if(p, "@vtabs-ssh", old, new))
+        self.assertEqual(run("show", "-pv", "-t", p, "@vtabs-ssh"), new)
+        run(*vtabs.set_if(p, "@vtabs-ssh", old, "other"))  # no longer old: unchanged
+        self.assertEqual(run("show", "-pv", "-t", p, "@vtabs-ssh"), new)
+        self.assertFalse(os.path.exists(pwned))
+        self.assertEqual(vtabs.remote_session("[work:1]"), "work")  # empty inner title
+
+    def test_temp_files_of_dead_sidebars_are_swept(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}).start()
+        self.addCleanup(patch.stopall)
+        cache = vtabs.cache_dir()
+        cache.mkdir(parents=True)
+        old, new = cache / "remote-h-1.123.part", cache / "remote-h-1.456.part"
+        old.write_text("x")
+        new.write_text("y")
+        os.utime(old, (0, 0))
+        vtabs.Remotes()
+        self.assertEqual((old.exists(), new.exists()), (False, True))
+
+
+class SwitchStabilityTests(unittest.TestCase):
+    """What a hidden sidebar draws is what tmux shows on a switch."""
+
+    def test_own_finished_turn_is_drawn_seen_while_hidden(self):
+        a = pane(window_id="@1", window_index="1", pane_id="%1", state="done", since="900")
+        b = pane(window_id="@2", window_index="2", pane_id="%2", state="done", since="900",
+                 window_active="0")
+        side_b = pane(window_id="@2", window_index="2", pane_id="%3", sidebar=True,
+                      window_active="0", pane_active="0")  # fmt: skip
+        rows = vtabs.build([a, b, side_b], side_b, 40, 20, now=1000, hidden=True)
+        glyph = lambda r: r[0][-1]  # noqa: E731
+        self.assertEqual(glyph(rows[1]), ("+", "1;38;5;123"))  # window 1: unseen
+        self.assertEqual(glyph(rows[2]), ("+", "1;38;5;242"))  # own window: seen
+        # Shown (e.g. in an unfocused terminal): the real, unseen state.
+        rows = vtabs.build([a, b, side_b], side_b, 40, 20, now=1000)
+        self.assertEqual(glyph(rows[2]), ("+", "1;38;5;123"))
+
+    def test_signature_ignores_noise_and_catches_what_is_shown(self):
+        a = pane(pane_title="✳ Task", pane_current_command="claude", history_size="10", cursor_y="3")
+        sig = lambda *p, now=1000: vtabs.shown_signature(list(p), {}, [], {}, now)  # noqa: E731
+        base = sig(a)
+        # Output scrolling past and a spinner frame are not something shown.
+        self.assertEqual(base, sig(dict(a, history_size="99", cursor_y="7", pane_title="⠂ Task")))
+        self.assertNotEqual(base, sig(dict(a, pane_title="✳ Other task")))
+        self.assertNotEqual(base, sig(dict(a, **{"@agent-state": "done", "@agent-state-since": "990"})))
+        b = dict(a, **{"@agent-state": "done", "@agent-state-since": "990"})
+        self.assertEqual(sig(b, now=1000), sig(b, now=1010))
+        self.assertNotEqual(sig(b, now=1000), sig(b, now=1100))  # "now" -> "1m"
+
+    def test_hidden_sidebar_reads_the_published_view(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}).start()
+        self.addCleanup(patch.stopall)
+        patch.object(vtabs, "SOCKET", "/tmp/test-shared").start()
+        me = pane(window_id="@1", pane_id="%9", sidebar=True)
+        other = pane(window_id="@2", pane_id="%8", sidebar=True)
+        bar = types.SimpleNamespace(
+            panes=[me, other], me=me, widget=[], procs={},
+            remotes={"$0:@1": {"host": "h", "conn": ("--", "h"), "session": "s", "panes": [],
+                               "failed": False}},
+        )  # fmt: skip
+        woken = []
+        shared = vtabs.Shared()
+        with patch.object(vtabs, "tmux", lambda *a: woken.append(a)):
+            shared.publish(bar, time.time())
+            self.assertEqual(woken, [])  # first sight: nothing to compare with
+            bar.panes = [me, other, pane(window_id="@3", pane_title="✳ New")]
+            shared.publish(bar, time.time())
+        self.assertEqual(woken, [("wait-for", "-S", "vtabs-@2")])  # not itself
+        got = vtabs.Shared.read(time.time())
+        self.assertEqual(got["$0:@1"]["conn"], ("--", "h"))
+        self.assertIsNone(vtabs.Shared.read(time.time() + 60))  # nobody keeps it current
+
+
 class StaleStateTests(unittest.TestCase):
     def test_agent_state_dropped_once_pane_stays_at_a_shell(self):
         gone = pane(pane_id="%1", pane_current_command="fish", state="done", since="100", seen="100")
@@ -820,12 +1129,85 @@ class StallTests(unittest.TestCase):
         self.assertEqual(bar.me, side)
         self.assertIn("TimeoutExpired", self.log.read_text())
 
+    def test_hook_commands_never_fail_in_tmux(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        env = {**{k: v for k, v in os.environ.items() if k != "TMUX"}, "XDG_CACHE_HOME": tmp}
+        # No such server: every tmux call fails. A hook's run-shell must still
+        # see exit 0 (tmux would show the failure over the active pane).
+        for command in ("tidy", "fit", "refresh", "ensure", "seen"):
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), os.path.join(tmp, "nope"), command],
+                env=env, capture_output=True, text=True, timeout=30,
+            )  # fmt: skip
+            self.assertEqual(result.returncode, 0, (command, result.stderr))
+        self.assertTrue((Path(tmp) / "tmux-vtabs" / "sidebar-error.log").exists())  # logged instead
+
+    def test_update_rides_out_transient_failures(self):
+        sock = tempfile.NamedTemporaryFile(delete=False)
+        self.addCleanup(os.unlink, sock.name)
+        bar = vtabs.Sidebar("%0")
+        me = pane(pane_id="%0")
+        results = iter([SystemExit("server busy"), OSError(35, "fork: Resource temporarily unavailable"),
+                        [pane(pane_id="%1")], [me]])  # fmt: skip
+
+        def snapshot():
+            r = next(results)
+            if isinstance(r, BaseException):
+                raise r
+            return r
+
+        with patch.object(vtabs, "SOCKET", sock.name), patch.object(vtabs, "snapshot", snapshot), \
+                patch.object(vtabs.time, "sleep"):
+            self.assertTrue(bar.update())  # errors, then a listing without it once: still here
+        self.assertFalse(self.log.with_name("sidebar-exits.log").exists())
+
     def test_update_exits_when_server_or_pane_is_gone(self):
         bar = vtabs.Sidebar("%0")
         with patch.object(vtabs, "snapshot", side_effect=SystemExit("no server running")):
             self.assertFalse(bar.update())
         with patch.object(vtabs, "snapshot", return_value=[pane(pane_id="%1")]):
             self.assertFalse(bar.update())
+        exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
+        self.assertEqual(len(exits), 2)
+        self.assertIn("%0", exits[0])
+        self.assertIn("list-panes failed: no server running", exits[0])
+        self.assertIn("own pane not in list-panes (1 panes)", exits[1])
+
+    def test_exit_log_is_bounded_and_one_line_per_exit(self):
+        with patch.object(vtabs, "EXIT_LOG_KEEP", 3):
+            for i in range(60):
+                vtabs.note_exit("%0", f"crashed: Traceback\n  frame\nValueError: {i}")
+        exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
+        self.assertLess(len(exits), 30)  # trimmed now and then, not grown to 60
+        self.assertTrue(exits[-1].endswith("frame | ValueError: 59"))
+
+    def test_sidebars_exiting_together_lose_no_exit_lines(self):
+        # e.g. toggle off: every sidebar's SIGHUP handler writes at once.
+        code = "import sys, vtabs; vtabs.note_exit(f'%{sys.argv[1]}', 'signal SIGHUP')"
+        env = {**os.environ, "XDG_CACHE_HOME": str(self.log.parent.parent),
+               "PYTHONPATH": str(SCRIPT.parent)}  # fmt: skip
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(i)], env=env) for i in range(20)]
+        for proc in procs:
+            proc.wait(timeout=30)
+        exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
+        self.assertEqual(sorted(line.split()[2] for line in exits), sorted(f"%{i}" for i in range(20)))
+        # ...also while trims run (tiny limit: most writers trim).
+        self.log.with_name("sidebar-exits.log").unlink()
+        code = ("import sys, vtabs; vtabs.EXIT_LOG_KEEP = 25; "
+                "vtabs.note_exit(f'%{sys.argv[1]}', 'signal SIGHUP ' + 'x' * 1000)")  # fmt: skip
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(i)], env=env) for i in range(20)]
+        for proc in procs:
+            proc.wait(timeout=30)
+        exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
+        self.assertEqual(len(exits), 20)  # each trim keeps 25: none dropped
+
+    def test_signal_exit_is_not_a_list_panes_failure(self):
+        bar = vtabs.Sidebar("%0")
+        with patch.object(vtabs, "snapshot", side_effect=SystemExit(129)):  # killed() mid-snapshot
+            with self.assertRaises(SystemExit):
+                bar.update()
+        self.assertFalse(self.log.with_name("sidebar-exits.log").exists())
 
     def test_missing_sidebars(self):
         panes = [
@@ -1211,17 +1593,22 @@ class InputTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class ServerTests(unittest.TestCase):
     def setUp(self):
+        # A stuck test must fail loudly, not stall the suite (and CI) for good.
+        faulthandler.dump_traceback_later(120, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.sock = os.path.join(self.tmp, "s")
-        # The remembered width file goes here, not into the real state dir;
-        # set before the server starts so sidebars inherit it.
-        # Also the widget/remote caches and ActivityWatch: test sidebars must
-        # not overwrite the live sidebars' widget or query the real AW.
-        env = unittest.mock.patch.dict(os.environ, {
-            "XDG_STATE_HOME": self.tmp, "XDG_CACHE_HOME": self.tmp,
+        # Isolate state, cache, config (no real widget.d plugins), AW, and strip
+        # TMUX/TMUX_PANE so tests run safely from inside a live tmux session.
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        clean_env.update({
+            "XDG_STATE_HOME": self.tmp,
+            "XDG_CACHE_HOME": self.tmp,
+            "XDG_CONFIG_HOME": self.tmp,
             "AW_URL": "http://127.0.0.1:9",
-        })  # fmt: skip
+        })
+        env = unittest.mock.patch.dict(os.environ, clean_env, clear=True)
         env.start()
         self.addCleanup(env.stop)
         conf = Path(self.tmp, "vtabs.conf")
@@ -1242,7 +1629,7 @@ class ServerTests(unittest.TestCase):
 
     def tmux(self, *args):
         return subprocess.run(
-            ["tmux", "-S", self.sock, *args], capture_output=True, text=True
+            ["tmux", "-S", self.sock, *args], capture_output=True, text=True, timeout=20
         ).stdout.strip()
 
     def vtabs(self, *args):
@@ -1289,6 +1676,15 @@ class ServerTests(unittest.TestCase):
         # Width is restored after the window resizes.
         self.tmux("resize-window", "-t", "main:1", "-x", "160")
         self.wait_for(lambda: self.panes()[0][3] == "32")
+
+    def test_killed_sidebar_records_why(self):
+        self.vtabs("toggle")
+        side = self.sidebar()
+        self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
+        self.tmux("kill-pane", "-t", side)
+        log = Path(self.tmp, "tmux-vtabs", "sidebar-exits.log")
+        self.wait_for(lambda: log.exists() and f"{side} " in log.read_text())
+        self.assertIn("signal SIGHUP", log.read_text())
 
     def test_chooser_empty_agent_title_falls_back_to_window_name(self):
         conf = (SCRIPT.parent / "agent-status.conf").read_text()
@@ -1408,9 +1804,15 @@ class ServerTests(unittest.TestCase):
         """Attach a client through a pty; returns a send(bytes) function."""
         pid, fd = pty.fork()
         if pid == 0:
+            os.environ.pop("TMUX", None)
+            os.environ.pop("TMUX_PANE", None)
             os.environ["TERM"] = "xterm-256color"
             os.execvp("tmux", ["tmux", "-S", self.sock, "attach", "-t", "main"])
+        # Cleanups run last-first: kill, close, reap. On macOS a killed
+        # client blocks in exit until its pty output drains, so the master
+        # must be closed before waitpid or the suite hangs for good.
         self.addCleanup(os.waitpid, pid, 0)
+        self.addCleanup(os.close, fd)
         self.addCleanup(os.kill, pid, 9)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
 
@@ -1504,6 +1906,10 @@ class ServerTests(unittest.TestCase):
             self.tmux("select-pane", "-t", real)
             send(b"\x02\t")
             self.wait_for(lambda: self.where() == "1 side")
+            # Wait until the sidebar has painted the focused state and settled in select().
+            self.wait_for(
+                lambda: "↑↓ switch" in self.tmux("capture-pane", "-p", "-t", self.sidebar("main:1"))
+            )
             send(b"j" + suffix)
             self.wait_for(lambda: self.where() == "2 main")
 
@@ -1517,6 +1923,253 @@ class ServerTests(unittest.TestCase):
         # Window 1 keeps focus on its own pane, not the clicked sidebar.
         active = self.tmux("display", "-p", "-t", "main:1", "#{?@vtabs,side,main}")
         self.assertEqual(active, "main")
+
+
+class StabilityAndPerfTests(unittest.TestCase):
+    def test_parse_remote_children_walks_ancestors_for_ssh_mosh_autossh(self):
+        ps_text = "\n".join([
+            "  100     1 -fish",
+            "  101   100 ssh erb-main3 -t tmux a -t goldfish",
+            "  200     1 -fish",
+            "  201   200 /opt/homebrew/bin/mosh-client -# erb-main3 -- tmux a -t ops | 10.0.0.3 60001",
+            "  300     1 -fish",
+            "  301   300 autossh -M 0 bob",
+            "  302   301 ssh -N -T bob",
+            "  400     1 ssh -p 2222 direct@host tmux new -A -s dev",
+            # ProxyCommand child with lower PID (PID wrap) must lose to shallower outer ssh.
+            "   50   501 ssh -W [target]:22 bastion",
+            "  500     1 -fish",
+            "  501   500 ssh -J bastion target",
+        ])
+        panes = [
+            pane(pane_id="%1", pane_pid="100", pane_current_command="ssh"),
+            pane(pane_id="%2", pane_pid="200", pane_current_command="mosh-client"),
+            pane(pane_id="%3", pane_pid="300", pane_current_command="autossh"),
+            pane(pane_id="%4", pane_pid="400", pane_current_command="ssh"),
+            pane(pane_id="%5", pane_pid="500", pane_current_command="ssh"),
+        ]
+        got = vtabs.parse_remote_children(ps_text, panes)
+        self.assertEqual(got["100"], {"host": "erb-main3", "conn": ("--", "erb-main3"), "argv_session": "goldfish"})
+        self.assertEqual(got["200"], {"host": "erb-main3", "conn": ("--", "erb-main3"), "argv_session": "ops"})
+        self.assertEqual(got["300"], {"host": "bob", "conn": ("--", "bob"), "argv_session": None})
+        self.assertEqual(got["400"], {"host": "host", "conn": ("-p", "2222", "--", "direct@host"), "argv_session": "dev"})
+        self.assertEqual(got["500"], {"host": "target", "conn": ("-J", "bastion", "--", "target"), "argv_session": None})
+
+    def test_mosh_label_strips_prefix_before_unwrapping(self):
+        self.assertEqual(
+            vtabs.pane_label(pane(pane_current_command="mosh-client", pane_title="[mosh] [work:1] ✳ Fix bug (/proj)")),
+            "Fix bug",
+        )
+
+    def test_pick_session_disambiguates_duplicate_window_names_and_sizes(self):
+        rp = [
+            remote_pane(session_name="bob-operator", window_id="@8", window_name="claude:erbot"),
+            remote_pane(session_name="fleet-scout", window_id="@12", window_name="claude:erbot", pane_id="%2"),
+        ]
+        clients = [
+            {"session": "bob-operator", "size": "236x81", "activity": 100},
+            {"session": "fleet-scout", "size": "236x81", "activity": 200},
+        ]
+        probe = lambda pid, t, cands: vtabs.match_status_line(  # noqa: E731
+            ["❯ ", " bob-operator   1  claude:erbot +   erb-main3"], cands
+        )
+        # Status bar wins when available.
+        self.assertEqual(
+            vtabs.pick_session(
+                "[mosh] claude:erbot @ erb-main3", rp, clients, "236x81",
+                argv_session="fleet-scout", status_probe=probe, pane_id="%9",
+            ),
+            "bob-operator",
+        )
+        # Default numeric tmux status bar: `[0] 0:claude* 1:zsh` matches only "0",
+        # never mid-line window index `1:`.
+        self.assertEqual(vtabs.match_status_line(["❯ ", "[0] 0:claude* 1:zsh"], {"0", "1"}), "0")
+        self.assertIsNone(vtabs.match_status_line(["❯ ", "[0] 0:claude* 1:zsh"], {"1"}))
+        # Without status bar, argv_session breaks the tie.
+        self.assertEqual(
+            vtabs.pick_session(
+                "[mosh] claude:erbot @ erb-main3", rp, clients, "236x81", argv_session="bob-operator"
+            ),
+            "bob-operator",
+        )
+        # Without argv_session, claimed sessions from sibling panes break the tie.
+        self.assertEqual(
+            vtabs.pick_session(
+                "[mosh] claude:erbot @ erb-main3", rp, clients, "236x81", claimed={"fleet-scout"}
+            ),
+            "bob-operator",
+        )
+        # Sibling claim must not override an already-resolved previous session
+        # (multiple local panes can legitimately attach to the same remote session).
+        self.assertEqual(
+            vtabs.pick_session(
+                "[mosh] claude:erbot @ erb-main3", rp, clients, "236x81",
+                previous="fleet-scout", claimed={"fleet-scout"},
+            ),
+            "fleet-scout",
+        )
+        # Early label before the first remote poll completes.
+        self.assertEqual(
+            vtabs.pick_session("goldfish-plan @ erb-main3", None, [], "236x81", argv_session="goldfish"),
+            "goldfish",
+        )
+        # A plain ssh shell (`user@box: ~`) at the same WxH as a sibling pane
+        # must NOT steal a session whose remote client is already claimed.
+        one_work = [{"session": "work", "size": "87x30", "activity": 100}]
+        work_and_ops = [
+            {"session": "work", "size": "87x30", "activity": 100},
+            {"session": "ops", "size": "80x24", "activity": 200},
+        ]
+        rp_two = [
+            remote_pane(session_name="work", window_id="@1", window_name="plan"),
+            remote_pane(session_name="ops", window_id="@2", window_name="notes", pane_id="%2"),
+        ]
+        self.assertIsNone(
+            vtabs.pick_session("user@box: ~", rp_two, one_work, "87x30", claimed={"work": 1})
+        )
+        self.assertIsNone(
+            vtabs.pick_session("user@box: ~", rp_two, work_and_ops, "87x30", claimed={"work": 1})
+        )
+        # Phone-plus-window case: work has 229x81 (claimed) + 80x24 (phone), plus
+        # another session ops; a plain shell at 229x81 must still return None.
+        work_phone_and_ops = [
+            {"session": "work", "size": "229x81", "activity": 100},
+            {"session": "work", "size": "80x24", "activity": 110},
+            {"session": "ops", "size": "229x81", "activity": 200},
+        ]
+        self.assertIsNone(
+            vtabs.pick_session(
+                "user@box: ~", rp_two, work_phone_and_ops, "229x81",
+                previous="work", claimed={"work": 1},
+            )
+        )
+        # If work actually has TWO attached clients at 87x30, a second pane can claim it.
+        two_work = one_work + [{"session": "work", "size": "87x30", "activity": 150}]
+        self.assertEqual(
+            vtabs.pick_session("user@box: ~", rp_two, two_work, "87x30", claimed={"work": 1}),
+            "work",
+        )
+        # Linked local window: same pane_id listed in two sessions counts as ONE claim.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        conn = ("--", "box")
+        ckey = vtabs.conn_key("box", conn)
+        tsv = [vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS) for p in rp_two]
+        tsv += [vtabs.SEP.join(["client", c["session"], *c["size"].split("x"), str(c["activity"])])
+                for c in two_work]  # fmt: skip
+        p1_a = pane(session_id="$0", window_id="@1", pane_id="%1", pane_pid="10",
+                    pane_current_command="ssh", pane_width="87", pane_height="30",
+                    pane_title="plan @ box")  # fmt: skip
+        p1_b = dict(p1_a, session_id="$1", session_name="other")  # linked window
+        p2 = pane(session_id="$0", window_id="@2", window_index="2", pane_id="%2", pane_pid="20",
+                  pane_current_command="ssh", pane_width="87", pane_height="30",
+                  pane_title="user@box: ~")  # fmt: skip
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                patch.object(vtabs, "tmux", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            cache = vtabs.cache_dir()
+            cache.mkdir(parents=True)
+            (cache / f"remote-{ckey}.tsv").write_text("\n".join(tsv) + "\n")
+            rem = vtabs.Remotes()
+            rem.hosts = {"10": ("box", conn), "20": ("box", conn)}
+            view = rem.view([p1_a, p1_b, p2], time.time())
+        self.assertEqual(view[key(p1_a)]["session"], "work")
+        self.assertEqual(view[key(p1_b)]["session"], "work")
+        self.assertEqual(view[key(p2)]["session"], "work")
+
+    def test_spinner_ticks_do_not_trigger_rediscovery(self):
+        calls = []
+        fake = lambda panes: calls.append(1) or {"10": ("box", ("--", "box"))}  # noqa: E731
+        with patch.object(vtabs, "ssh_children", fake):
+            r = vtabs.Remotes()
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="⠂ Working")])
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="⠐ Working")])
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="⠠ Working")])
+            self.assertEqual(len(calls), 1)
+            # Wrapped remote titles with mid-string spinners also do not re-trigger ps.
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="[work:1] ⠂ Task (/p)")])
+            self.assertEqual(len(calls), 2)
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="[work:1] ⠐ Task (/p)")])
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="[work:1] ⠠ Task (/p)")])
+            self.assertEqual(len(calls), 2)
+            r.discover([pane(pane_pid="10", pane_current_command="ssh", pane_title="[other:1] New")])
+            self.assertEqual(len(calls), 3)
+
+    def test_remotes_collect_cleanup_and_shared_mtime_guard(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+            cache = vtabs.cache_dir()
+            cache.mkdir(parents=True)
+            part_hung = cache / "remote-h-2.124.part"
+            part_hung.write_text("partial")
+            hung = unittest.mock.Mock(**{"poll.return_value": None})
+            r = vtabs.Remotes()
+            r.running = {"h-2": (hung, part_hung)}
+            r.last = {"h-2": time.monotonic() - 25}
+            r.collect()
+            hung.kill.assert_called_once()
+            hung.wait.assert_called_once()
+            self.assertFalse(part_hung.exists())
+            # Shared fresh cache published by another sidebar skips duplicate poll.
+            conn = ("--", "box")
+            ckey = vtabs.conn_key("box", conn)
+            dest = cache / f"remote-{ckey}.tsv"
+            dest.write_text("fresh\n")
+            r.hosts = {"10": ("box", conn)}
+            with patch.object(vtabs.subprocess, "Popen") as popen:
+                r.poll()
+                popen.assert_not_called()
+            # Own slow poll (finished >0.5s after start) must NOT double the interval.
+            r.own_mtime[ckey] = dest.stat().st_mtime
+            r.last[ckey] = time.monotonic() - vtabs.REMOTE_EVERY - 0.1
+            with patch.object(vtabs.subprocess, "Popen") as popen:
+                r.poll()
+                popen.assert_called_once()
+            r.cleanup()
+            # Same for Procs: own slow scan does not double PROC_EVERY.
+            scan = vtabs.Procs()
+            ppath = scan.path()
+            ppath.write_text("{}")
+            with patch.object(vtabs.subprocess, "Popen") as popen:
+                scan.maybe_run()
+                popen.assert_not_called()  # fresh file from another sidebar
+            scan.own_mtime = ppath.stat().st_mtime
+            scan.started = time.monotonic() - vtabs.PROC_EVERY - 0.1
+            with patch.object(vtabs.subprocess, "Popen") as popen:
+                scan.maybe_run()
+                popen.assert_called_once()
+
+    def test_batched_options_use_one_tmux_call(self):
+        calls = []
+        values = vtabs.SEP.join(("my-widget", "15", "900", "72", "12345"))
+
+        def fake(*args, check=False):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, values + "\n", "")
+
+        with patch.object(vtabs, "SOCKET", "/tmp/test-opt-sock"), \
+                patch.object(vtabs, "tmux", fake), \
+                patch.object(vtabs, "_opt_cache", {}), \
+                patch.object(vtabs, "_opt_meta", ("", 0.0)):
+            vtabs.refresh_options(force=True)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(vtabs.cached_option("@vtabs-widget"), "my-widget")
+            self.assertEqual(vtabs.cached_option("@vtabs-widget-interval"), "15")
+            self.assertEqual(vtabs.cached_option("@vtabs-waiting-max"), "900")
+            self.assertEqual(vtabs.cached_option("@cc-7d"), "72")
+            self.assertEqual(vtabs.cached_option("@cc-7d-reset"), "12345")
+            vtabs.refresh_options()
+            self.assertEqual(len(calls), 1)
+
+    def test_click_uses_last_painted_rows(self):
+        bar = vtabs.Sidebar("%0")
+        bar.panes = [pane(pane_id="%0", sidebar=True), pane(pane_id="%1")]
+        bar.me = bar.panes[0]
+        bar.last_rows = [([("hdr", "")], None, False), ([("row", "")], "$0:@2", False)]
+        with patch.object(vtabs, "tmux", return_value=subprocess.CompletedProcess([], 0, "", "")) as tmux, \
+                patch.object(vtabs, "build", side_effect=AssertionError("should use last_rows")):
+            bar.keys(b"\x1b[<0;5;2M")
+        self.assertEqual(tmux.call_args.args[:3], ("switch-client", "-t", "$0:@2"))
 
 
 if __name__ == "__main__":

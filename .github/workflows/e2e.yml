@@ -1,0 +1,37 @@
+name: E2E (tmux vtabs)
+
+# Real tmux servers, sidebars, and a fake ssh/mosh remote
+# (tests/e2e_vtabs.py). Runs on PRs that touch vtabs, and on demand:
+#   gh workflow run e2e.yml --ref <branch>
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "home/.tmux/vtabs*"
+      - "home/.tmux/remote.py"
+      - "tests/e2e_vtabs.py"
+      - ".github/workflows/e2e.yml"
+
+jobs:
+  vtabs:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tmux
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q tmux
+          else
+            brew install tmux
+          fi
+          tmux -V
+
+      - name: E2E
+        run: python3 tests/e2e_vtabs.py -v
