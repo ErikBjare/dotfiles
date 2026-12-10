@@ -65,6 +65,17 @@ class CommandRefsTests(unittest.TestCase):
         self.assertEqual(refs(cmd), [("o/r#12", True), ("o/r#3", False)])
         self.assertEqual(agent_refs.segments('a "b\\" ; c" && d \\; e | f'), ['a "b\\" ; c" ', " d \\; e ", " f"])
 
+    def test_gh_counts_only_where_it_runs(self):
+        self.assertEqual(refs("echo gh pr merge 99 -R o/r"), [])
+        self.assertEqual(refs("echo gh api -X PUT repos/o/r/pulls/7/merge"), [])
+        for prefix in ("GH_PAGER= ", "env GH_TOKEN=x ", "timeout 30 ", "command ", "/opt/homebrew/bin/"):
+            self.assertEqual(refs(prefix + "gh pr merge 9 -R o/r"), [("o/r#9", True)], prefix)
+
+    def test_cd_with_quoted_paths(self):
+        repos = {"/work/my repo": "acme/app", "/w": "x/wrong"}
+        self.assertEqual(refs("cd '/work/my repo' && gh pr merge 12", "/w", repos), [("acme/app#12", True)])
+        self.assertEqual(refs('cd /work/my\\ repo; gh pr merge 12', "/w", repos), [("acme/app#12", True)])
+
     def test_heredoc_bodies_do_not_count(self):
         cmd = "gh pr comment 3 -R o/r --body-file - <<'EOF'\nsee o/r#9 and gh pr merge 10\nEOF\n"
         self.assertEqual(refs(cmd), [("o/r#3", True)])

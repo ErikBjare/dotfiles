@@ -54,7 +54,8 @@ VALUE_FLAGS = {"-L", "--limit", "-b", "--body", "-t", "--title", "-m", "--milest
                "-F", "--body-file", "--json", "-q", "--jq", "--template", "-c"}
 API_WRITE = {"-f", "-F", "--field", "--raw-field", "--input"}
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
-CD = re.compile(r"^\s*cd\s+(\S+)\s*$")
+# Words that run the rest of the line as the command (timeout takes a duration).
+WRAPPERS = {"command", "exec", "env", "time", "nohup", "sudo", "nice", "timeout"}
 
 
 def segments(code):
@@ -125,11 +126,28 @@ def github_repo(cwd, repos):
     return repos[cwd]
 
 
+def command_words(words):
+    """The words from the executed program on: leading VAR=value assignments
+    and wrappers (env, exec, timeout 30, ...) skipped, so that `gh` counts
+    only when it runs, not as an argument (`echo gh pr merge 9`)."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", word) or word.startswith("-") and i and words[i - 1] in WRAPPERS:
+            i += 1
+        elif word in WRAPPERS:
+            i += 2 if word == "timeout" else 1
+        else:
+            break
+    return words[i:]
+
+
 def gh_number_refs(words, cwd, repos):
     """Refs from `gh pr|issue VERB ... N [-R owner/repo]` in one command's words."""
     out = []
-    for i, word in enumerate(words):
-        if word != "gh" or i + 2 >= len(words):
+    words = command_words(words)
+    for i, word in enumerate(words[:1]):
+        if os.path.basename(word) != "gh" or i + 2 >= len(words):
             continue
         kind, verb = words[i + 1], words[i + 2]
         if verb not in GH_VERBS.get(kind, ()):
@@ -168,16 +186,18 @@ def command_refs(command, cwd="", repos=None):
     code = HEREDOC.sub("\n", command)
     here = cwd
     for segment in segments(code):
-        if m := CD.match(segment):
-            path = os.path.expanduser(m.group(1).strip("'\""))
+        words = split_words(segment)
+        if len(words) == 2 and words[0] == "cd":
+            path = os.path.expanduser(words[1])
             here = path if os.path.isabs(path) else os.path.join(here or "/", path)
             continue
-        words = split_words(segment)
         acted = any(os.path.basename(w) in ("pr-watch.py", "pr-watch") for w in words)
         refs = gh_number_refs(words, here, repos)
         named = [f"{m[1]}/{m[2]}#{m[3]}" for m in URL.finditer(segment)]
         named += [f"{m[1]}/{m[2]}#{m[3]}" for m in SHORT.finditer(segment)]
-        api = [f"{m[1]}/{m[2]}#{m[3]}" for m in API.finditer(segment)] if "api" in words else []
+        run = command_words(words)
+        api = ([f"{m[1]}/{m[2]}#{m[3]}" for m in API.finditer(segment)]
+               if run[:1] and os.path.basename(run[0]) == "gh" and "api" in run[1:2] else [])
         # An explicit method decides; else fields make gh send a POST.
         method = next((words[k + 1].upper() for k, w in enumerate(words)
                        if w in ("-X", "--method") and k + 1 < len(words)), "")
