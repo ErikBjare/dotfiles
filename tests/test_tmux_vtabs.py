@@ -1907,6 +1907,19 @@ class StabilityAndPerfTests(unittest.TestCase):
         self.assertIsNone(
             vtabs.pick_session("user@box: ~", rp_two, work_and_ops, "87x30", claimed={"work": 1})
         )
+        # Phone-plus-window case: work has 229x81 (claimed) + 80x24 (phone), plus
+        # another session ops; a plain shell at 229x81 must still return None.
+        work_phone_and_ops = [
+            {"session": "work", "size": "229x81", "activity": 100},
+            {"session": "work", "size": "80x24", "activity": 110},
+            {"session": "ops", "size": "229x81", "activity": 200},
+        ]
+        self.assertIsNone(
+            vtabs.pick_session(
+                "user@box: ~", rp_two, work_phone_and_ops, "229x81",
+                previous="work", claimed={"work": 1},
+            )
+        )
         # If work actually has TWO attached clients at 87x30, a second pane can claim it.
         two_work = one_work + [{"session": "work", "size": "87x30", "activity": 150}]
         self.assertEqual(

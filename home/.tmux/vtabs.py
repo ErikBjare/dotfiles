@@ -1638,13 +1638,16 @@ def pick_session(
     matched = False  # did any hint point at a session (else: no guessing)
     win_matched = False
 
-    def narrow(keep):
+    def narrow(keep, evidence=True):
         nonlocal candidates, matched
         kept = [s for s in candidates if keep(s)]
         if kept:  # a hint that rules out everything is a wrong hint
-            candidates, matched = kept, True
+            candidates = kept
+            if evidence:
+                matched = True
 
-    if (win := title_window(title)) is not None:
+    win = title_window(title)
+    if win is not None:
         shown = {
             p["session_name"] for p in panes
             if p["window_active"] == "1" and p.get("window_name") == win
@@ -1664,7 +1667,10 @@ def pick_session(
             if argv_session and any(p["session_name"] == argv_session for p in panes):
                 return argv_session
             return None
-    narrow(lambda s: size in sizes[s])
+    # Client size narrows candidates, and only establishes evidence when the
+    # title already looks like a nested tmux (`win @ host`): a plain shell
+    # (`user@box: ~`) shares the same WxH as every sibling window under vtabs.
+    narrow(lambda s: size in sizes[s], evidence=win is not None)
     if len(candidates) > 1:
         if status_probe and pane_id and (probed := status_probe(pane_id, title, set(candidates))):
             return probed
@@ -1672,7 +1678,7 @@ def pick_session(
             return previous
         if argv_session in candidates:
             return argv_session
-        if claimed_counts:
+        if matched and claimed_counts:
             unclaimed = [s for s in candidates if s not in claimed_counts]
             if len(unclaimed) == 1:
                 return unclaimed[0]
