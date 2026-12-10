@@ -169,7 +169,6 @@ class E2E(unittest.TestCase):
             set -g @vtabs-enabled on
             set -g @vtabs-widget none
             set -g default-shell /bin/sh
-            set -g default-command "/bin/sh"
             source {vconf}
         """))
         cls.ltmux("-f", str(lconf), "new-session", "-d", "-s", "main", "-x", "120", "-y", "30")
@@ -280,6 +279,13 @@ class E2E(unittest.TestCase):
         p4, p5 = self.real_pane(4), self.real_pane(5)
         self.type(4, "exec sleep 3600")
         self.type(5, "exec sleep 3600")
+        self.wait(
+            lambda: (
+                self.ltmux("display", "-p", "-t", p4, "#{pane_current_command}").strip() == "sleep"
+                and self.ltmux("display", "-p", "-t", p5, "#{pane_current_command}").strip() == "sleep"
+            ),
+            "windows 4 and 5 running sleep",
+        )
         self.ltmux("select-pane", "-t", p4, "-T", "✳ Task four")
         time.sleep(2 * SETTLE)
         now = str(int(time.time()))
