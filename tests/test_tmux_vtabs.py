@@ -15,6 +15,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -2113,6 +2114,31 @@ class ServerTests(unittest.TestCase):
         active = self.tmux("display", "-p", "-t", "main:1", "#{?@vtabs,side,main}")
         self.assertEqual(active, "main")
 
+    def test_hub_restart_reconnects_panes_without_dropping_sidebars(self):
+        self.vtabs("toggle")
+        side = self.sidebar()
+        self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
+        # Kill the hub socket/process; sidebars must stay open and respawn it.
+        ps_out = subprocess.check_output(["ps", "-Ao", "pid,command"], text=True)
+        hub_pids = [
+            int(line.split()[0])
+            for line in ps_out.splitlines()
+            if self.sock in line and " hub" in line and "vtabs.py" in line
+        ]
+        self.assertEqual(len(hub_pids), 1, hub_pids)
+        os.kill(hub_pids[0], signal.SIGKILL)
+        self.tmux("new-window", "-t", "main", "sleep 600")
+        self.wait_for(lambda: "3 " in self.tmux("capture-pane", "-p", "-t", side), timeout=8)
+        self.assertEqual(self.sidebar("main:1"), side)  # same sidebar pane survived
+
+    def test_python_fallback_client_without_c_shim(self):
+        with patch.dict(os.environ, {"VTABS_NO_SHIM": "1"}):
+            self.vtabs("toggle")
+            side = self.sidebar()
+            self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
+            self.vtabs("toggle")
+            self.wait_for(lambda: [p[1] for p in self.panes()] == ["main"])
+
 
 class StabilityAndPerfTests(unittest.TestCase):
     def test_parse_remote_children_walks_ancestors_for_ssh_mosh_autossh(self):
@@ -2330,7 +2356,7 @@ class StabilityAndPerfTests(unittest.TestCase):
 
     def test_batched_options_use_one_tmux_call(self):
         calls = []
-        values = vtabs.SEP.join(("my-widget", "15", "900", "72", "12345"))
+        values = vtabs.SEP.join(("my-widget", "15", "900", "72", "12345", "on", ""))
 
         def fake(*args, check=False):
             calls.append(args)
@@ -2347,8 +2373,58 @@ class StabilityAndPerfTests(unittest.TestCase):
             self.assertEqual(vtabs.cached_option("@vtabs-waiting-max"), "900")
             self.assertEqual(vtabs.cached_option("@cc-7d"), "72")
             self.assertEqual(vtabs.cached_option("@cc-7d-reset"), "12345")
+            self.assertEqual(vtabs.cached_option("@vtabs-enabled"), "on")
+            self.assertEqual(vtabs.cached_option("@vtabs-suspended"), "")
             vtabs.refresh_options()
             self.assertEqual(len(calls), 1)
+
+    def test_shim_start_command_recognized_as_sidebar(self):
+        shim = "exec /tmp/vtabs-pane-0123456789 /h/.tmux/vtabs.py /s /tmp/hub.sock /tmp/exits.log /usr/bin/python3"
+        self.assertTrue(vtabs.is_sidebar(pane(pane_start_command=shim)))
+        self.assertTrue(vtabs.is_sidebar(pane(pane_start_command=f'"{shim}"')))
+        self.assertFalse(vtabs.is_sidebar(pane(pane_start_command="vim vtabs-pane-1234")))
+
+    def test_mark_seen_skips_list_clients_when_only_hidden_windows_unseen(self):
+        hidden_done = pane(
+            window_id="@2", window_active="0", session_attached="1",
+            pane_id="%2", state="done", since="100",
+        )
+        with patch.object(vtabs, "tmux") as m:
+            vtabs.mark_seen([hidden_done])
+            m.assert_not_called()
+
+    def test_shown_signature_ignores_unshown_remote_session_age_ticks(self):
+        local = [pane(window_id="@1", pane_id="%1", pane_current_command="ssh")]
+        remotes = {
+            "$0:@1": {
+                "host": "box", "conn": ("--", "box"), "session": "shown", "failed": False,
+                "panes": [
+                    remote_pane(session_name="shown", window_id="@1", pane_id="%1",
+                                state="working", since="100"),
+                    remote_pane(session_name="other", window_id="@2", pane_id="%2",
+                                state="working", since="950"),
+                ],
+            }
+        }
+        # At now=1000 "other" is "now" (50s); at now=1020 "other" is "1m" (70s),
+        # while "shown" stays "15m". Unshown sessions only display rolled-up state.
+        self.assertEqual(
+            vtabs.shown_signature(local, remotes, [], {}, now=1000),
+            vtabs.shown_signature(local, remotes, [], {}, now=1020),
+        )
+
+    def test_cells_and_clip_ascii_and_unicode_parity(self):
+        for s in ("", "hello", "1234567890", "✳ Task", "↳1 αβγ", "日本語test", "e\u0301clair"):
+            expected = sum(
+                0 if vtabs.unicodedata.combining(c)
+                else (2 if vtabs.unicodedata.east_asian_width(c) in "WF" else 1)
+                for c in s
+            )
+            self.assertEqual(vtabs.cells(s), expected, s)
+            for w in (0, 1, 3, 5, 20):
+                for ell in (False, True):
+                    c = vtabs.clip(s, w, ellipsis=ell)
+                    self.assertLessEqual(vtabs.cells(c), w, (s, w, ell, c))
 
     def test_click_uses_last_painted_rows(self):
         bar = vtabs.Sidebar("%0")

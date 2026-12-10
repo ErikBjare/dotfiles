@@ -6,6 +6,7 @@ Reports are terminal metadata, not authenticated evidence or authorization.
 Only root reports are shown; child record IDs cannot overwrite pane state.
 """
 
+import fnmatch
 import os
 import re
 import subprocess
@@ -16,6 +17,35 @@ SOCKET = os.environ.get("TMUX", "").split(",", 1)[0]
 
 VTABS = os.path.expanduser("~/.tmux/vtabs.py")
 STATES = {"idle", "working", "waiting", "done", "blocked", "error", "clear"}
+VTABS_STARTS = ("exec python3 *vtabs.py * render", "exec *vtabs-pane* *vtabs.py *")
+
+
+def _find_tmux():
+    """Find the real tmux binary, bypassing our shell wrapper when present."""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        cand = os.path.join(d, "tmux")
+        if not (os.path.isfile(cand) and os.access(cand, os.X_OK)):
+            continue
+        try:
+            with open(cand, "rb") as f:
+                head = f.read(4096)
+            if head.startswith(b"#!") and (b"TMUX_STASH" in head or b"tmux wrapper" in head):
+                continue
+        except OSError:
+            continue
+        return cand
+    return "tmux"
+
+
+TMUX_BIN = _find_tmux()
+
+
+def _is_vtabs_start(start):
+    if len(start) > 1 and start[0] == start[-1] == '"':
+        start = start[1:-1]
+    return any(fnmatch.fnmatchcase(start, pat) for pat in VTABS_STARTS)
 
 
 class Parser:
@@ -27,26 +57,42 @@ class Parser:
         self.escape = False
 
     def feed(self, data):
-        for byte in data:
+        n = len(data)
+        i = 0
+        while i < n:
             if self.buffer is None:
-                if self.escape and byte == 93:  # ESC ]
-                    self.buffer = bytearray()
+                if self.escape:
+                    self.escape = False
+                    if data[i] == 93:  # ]
+                        self.buffer = bytearray()
+                        i += 1
+                        continue
+                # Fast-path in C: skip directly to the next ESC ] sequence.
+                pos = data.find(b"\x1b]", i)
+                if pos == -1:
+                    self.escape = data[-1] == 27
+                    return
+                self.buffer = bytearray()
+                i = pos + 2
+                continue
+
+            # Inside an OSC payload: scan in C for terminators / aborts / ESC.
+            buf = self.buffer
+            while i < n:
+                byte = data[i]
+                i += 1
+                if byte == 7 or (self.escape and byte == 92):
+                    payload = bytes(buf[:-1] if byte == 92 else buf)
+                    self.buffer = None
+                    self.escape = False
+                    self.parse(payload)
+                    break
+                if byte in (24, 26) or len(buf) >= 4096:
+                    self.buffer = None
+                    self.escape = False
+                    break
+                buf.append(byte)
                 self.escape = byte == 27
-                continue
-            if byte == 7 or (self.escape and byte == 92):
-                payload = bytes(self.buffer)
-                if byte == 92:
-                    payload = payload[:-1]
-                self.buffer = None
-                self.escape = False
-                self.parse(payload)
-                continue
-            if byte in (24, 26) or len(self.buffer) >= 4096:
-                self.buffer = None
-                self.escape = False
-                continue
-            self.buffer.append(byte)
-            self.escape = byte == 27
 
     def parse(self, payload):
         if payload == b"133;A" or payload.startswith(b"133;A;"):
@@ -68,7 +114,7 @@ class Parser:
 
 def tmux(*args):
     return subprocess.run(
-        ["tmux", "-S", SOCKET, *args],
+        [TMUX_BIN, "-S", SOCKET, *args],
         capture_output=True,
         text=True,
         timeout=2,
@@ -148,11 +194,24 @@ def watch(pane):
 def install():
     # Conditional runs in tmux's command queue: no check/install race.
     # -o alone TOGGLES an existing pipe off, so never use it here.
-    result = tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pipe}")
+    # Skip vtabs sidebar panes: they never emit OSC 7501/133 and repainting
+    # them through pipe-pane wastes a Python process per window.
+    result = tmux(
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}:#{pane_pipe}:#{@vtabs}:#{pane_start_command}",
+    )
     if result.returncode:
         raise SystemExit(result.stderr)
     for line in result.stdout.splitlines():
-        pane, _, piped = line.partition(":")
+        parts = line.split(":", 3)
+        pane = parts[0]
+        piped = parts[1] if len(parts) > 1 else ""
+        vtabs_flag = parts[2] if len(parts) > 2 else ""
+        start_cmd = parts[3] if len(parts) > 3 else ""
+        if vtabs_flag == "1" or _is_vtabs_start(start_cmd):
+            continue
         if re.fullmatch(r"%\d+", pane) and piped == "0":
             tmux(
                 "if-shell",
