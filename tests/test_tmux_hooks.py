@@ -53,8 +53,10 @@ class HookTests(TmuxServerTest):
             result = self.run_hook(state)
             self.assertEqual((result.returncode, result.stdout), (0, ""))
             self.assertEqual(self.state(), state)
+        self.tmux("set-option", "-p", "-t", self.pane, "@agent-harness", "gptme")
         self.run_hook("clear")
         self.assertEqual(self.state(), "")
+        self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@agent-harness}").strip(), "")
 
     def test_unknown_state_is_ignored(self):
         self.run_hook("working")

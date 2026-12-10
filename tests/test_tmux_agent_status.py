@@ -92,15 +92,19 @@ class ReporterTests(unittest.TestCase):
         # README: `tmux set-option -pu -t %PANE @agent-state` happens between
         # these reports, outside the watcher; the repeat must not be dropped.
         sets = self.run_reports(["working", "working"])
-        self.assertEqual(sets, [module.set_state("%3", "working", 1000)] * 2)
+        tagged = (*module.set_state("%3", "working", 1000), ";",
+                  "set-option", "-p", "-t", "%3", "@agent-harness", "gptme")  # fmt: skip
+        self.assertEqual(sets, [tagged] * 2)
 
     def test_repeated_prompt_clears_are_collapsed(self):
         sets = self.run_reports(["clear", "clear", "done", "clear", "clear"])
         unset = (
             "set-option", "-pu", "-t", "%3", "@agent-state", ";",
-            "set-option", "-pu", "-t", "%3", "@agent-state-since",
+            "set-option", "-pu", "-t", "%3", "@agent-state-since", ";",
+            "set-option", "-pu", "-t", "%3", "@agent-harness",
         )  # fmt: skip
-        done = module.set_state("%3", "done", 1000)
+        done = (*module.set_state("%3", "done", 1000), ";",
+                "set-option", "-p", "-t", "%3", "@agent-harness", "gptme")  # fmt: skip
         self.assertEqual(sets, [unset, done, unset])
 
 

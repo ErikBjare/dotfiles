@@ -61,6 +61,7 @@ case "$1" in
     clear) # SessionEnd: also the statusline's @cc-* (vtabs widget) numbers
         tmux set-option -pu -t "$TMUX_PANE" @agent-state \; \
             set-option -pu -t "$TMUX_PANE" @agent-state-since \; \
+            set-option -pu -t "$TMUX_PANE" @agent-harness \; \
             set-option -pu -t "$TMUX_PANE" @cc-model \; \
             set-option -pu -t "$TMUX_PANE" @cc-ctx \; \
             set-option -pu -t "$TMUX_PANE" @cc-cost \; \

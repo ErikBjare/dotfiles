@@ -50,7 +50,7 @@ def pane(**kw):
         pane_active="1",
         pane_width="32",
         pane_height="20",
-        pane_current_command="claude",
+        pane_current_command="vim",
         pane_current_path="/home/u/proj",
         pane_title="",
         pane_start_command="",
@@ -80,7 +80,7 @@ class LayoutTests(unittest.TestCase):
             "proj",
         )
         host = next(iter(vtabs.HOSTNAMES))
-        self.assertEqual(vtabs.pane_label(pane(pane_title=host)), "claude:proj")
+        self.assertEqual(vtabs.pane_label(pane(pane_title=host, pane_current_command="claude")), "claude:proj")
         self.assertEqual(
             vtabs.pane_label(pane(pane_current_command="ssh", pane_title="~ @ node1")),
             "~ @ node1",
@@ -95,7 +95,7 @@ class LayoutTests(unittest.TestCase):
             ]
         )
         self.assertEqual(
-            info, {"label": "agent", "state": "blocked", "since": "", "extra": 1}
+            info, {"label": "agent", "state": "blocked", "since": "", "extra": 1, "harness": None}
         )
         self.assertIsNone(vtabs.window_info([pane(sidebar=True)]))
 
@@ -205,6 +205,54 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(lines[-1], " ▸ work  10w                  !")
         self.assertEqual(len(lines), 4)
         self.assertEqual(len(vtabs.build(panes, panes[0], 32, 2)), 2)
+
+
+class HarnessTests(unittest.TestCase):
+    def test_each_harness_has_its_mark(self):
+        def row(**kw):
+            p = pane(pane_title="✳ Task", state="working", since="990", **kw)
+            return vtabs.build([p], p, 40, 5, now=1000)[1][0]
+
+        for command, glyph, colour in [("claude", "✳", 173), ("agy", "✦", 75), ("codex", "◎", 252)]:
+            segs = row(pane_current_command=command)
+            self.assertIn((" " + glyph, f"38;5;{colour}"), segs, command)
+            self.assertEqual("".join(t for t, _ in segs).count(glyph), 1)  # the title's ✳ is stripped
+        # gptme runs as python: its OSC 7501 bridge tags the pane.
+        self.assertIn((" ◆", "38;5;114"), row(pane_current_command="Python", **{"@agent-harness": "gptme"}))
+        # Anything else: no mark, the row as before.
+        self.assertEqual(len(row(pane_current_command="vim")), len(row(pane_current_command="claude")) - 1)
+        self.assertEqual(cells_of(row(pane_current_command="claude")), 40 - 1)  # same width
+        # A leftover tag: not at a shell, and not over a running agent's own name.
+        self.assertIsNone(vtabs.harness(pane(pane_current_command="fish", **{"@agent-harness": "gptme"})))
+        self.assertEqual(vtabs.harness(pane(pane_current_command="claude", **{"@agent-harness": "gptme"})), "claude")
+        self.assertIn("@agent-harness", vtabs.AGENT_OPTIONS)  # dropped with stale agent state
+        # A tag left behind with no agent state (e.g. vim after gptme): no mark.
+        self.assertIsNone(vtabs.harness(pane(pane_current_command="vim", **{"@agent-harness": "gptme"})))
+        self.assertEqual(vtabs.harness(pane(pane_current_command="Python", state="working",
+                                            **{"@agent-harness": "gptme"})), "gptme")  # fmt: skip
+        # ...nor over a program that cannot be gptme (gptme killed, then `; vim`).
+        self.assertIsNone(vtabs.harness(pane(pane_current_command="vim", state="working",
+                                             **{"@agent-harness": "gptme"})))  # fmt: skip
+        # Hidden sidebars repaint when only the mark changes.
+        a = pane(pane_title="✳ Task", pane_current_command="claude")
+        self.assertNotEqual(vtabs.shown_signature([a], {}, [], {}, 1000),
+                            vtabs.shown_signature([dict(a, pane_current_command="codex")], {}, [], {}, 1000))
+        # ...also on a remote row (title unchanged, claude -> less).
+        r = remote_pane(pane_title="✳ Task", pane_current_command="claude")
+        view = lambda rp: {"$0:@1": {"host": "box", "session": "main", "panes": [rp]}}  # noqa: E731
+        self.assertNotEqual(vtabs.shown_signature([], view(r), [], {}, 1000),
+                            vtabs.shown_signature([], view(dict(r, pane_current_command="less")), [], {}, 1000))
+
+    def test_narrow_rows_keep_the_state_glyph(self):
+        p = pane(pane_title="✳ Task", pane_current_command="claude", state="blocked", since="900")
+        for cols in range(13, 22):  # (12 overflows on master too: label minimum)
+            segs = vtabs.build([p], p, cols, 5, now=1000)[1][0]
+            self.assertLessEqual(cells_of(segs), cols, cols)
+            self.assertEqual(segs[-1][0], "!", cols)
+
+
+def cells_of(segs):
+    return sum(vtabs.cells(t) for t, _ in segs)
 
 
 class AgeAndSeenTests(unittest.TestCase):
@@ -399,7 +447,7 @@ class RemoteTests(unittest.TestCase):
         lines = text(rows)
         self.assertIn("↳1 Remote task", lines[2])
         self.assertTrue(lines[2].endswith("1m +"))
-        self.assertIn("↳2 Busy one", lines[3])  # inferred working from the spinner
+        self.assertIn("↳2 ✳ Busy one", lines[3])  # a Claude Code pane: its star  # inferred working from the spinner
         self.assertTrue(lines[3].endswith("~"))
         # The host's other sessions: one group at the bottom, not per ssh window.
         self.assertEqual(lines[4], "")
