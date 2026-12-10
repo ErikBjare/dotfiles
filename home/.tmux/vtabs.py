@@ -1093,7 +1093,7 @@ SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
 # (tmux's default). A tmux started over ssh titles "win @ host" (master.conf),
 # which names no session: see pick_session().
 REMOTE_SESSION = (
-    re.compile(r"^\[([^\]:]+)(?::[^\]]*)?\]\s"),
+    re.compile(r"^\[([^\]:]+)(?::[^\]]*)?\](?:\s|$)"),
     re.compile(r'^([^:\s"]+):\d+:\S+ - "'),
 )
 # mosh-client puts this before the remote's title (unless MOSH_TITLE_NOPREFIX).
@@ -1524,11 +1524,8 @@ class Remotes:
                     "host": host, "conn": conn, "session": session, "panes": remote,
                     "failed": ckey in self.failed,
                 }  # fmt: skip
-                # host|key|session: no tab (the snapshot separator); host and key hold no "|".
-                # The tag reaches a format (set_if): a session from a title is
-                # text a remote program set, so only a plain name is kept.
-                safe = session if session and SAFE_NAME.fullmatch(session) else ""
-                tag = "|".join((host, ckey, safe))
+                # host|key|session: no tab (the snapshot separator); host and key hold no "|"
+                tag = "|".join((host, ckey, session or ""))
                 if p.get("@vtabs-ssh") != tag or p.get("@vtabs-ssh-lost"):
                     tmux(
                         "set-option", "-p", "-t", p["pane_id"], "@vtabs-ssh", tag, ";",
@@ -1638,17 +1635,18 @@ def snapshot_tree(ckey, pane, at):
         pass
 
 
-# Session names fit to store in a value that tmux format-expands (set_if).
-SAFE_NAME = re.compile(r"[\w.@+=-]+")
+def fmt_escape(text):
+    """`text` as a literal inside a tmux format (#, and the , } of #{...})."""
+    return text.replace("#", "##").replace(",", "#,").replace("}", "#}")
 
 
 def set_if(pane, name, old, new, when=None):
     """tmux args setting pane option `name` to `new` only if option
     `when[0]` (default: `name`) still holds `when[1]` (default: `old`). One
-    tmux command, so no other client can interleave. Values must not hold
-    format syntax (#,{}): callers pass plain words."""
+    tmux command, so no other client can interleave. Values are escaped: a
+    session name can come from a title a remote program set."""
     cond, expect = when or (name, old)
-    value = f"#{{?#{{==:#{{{cond}}},{expect}}},{new},#{{{name}}}}}"
+    value = f"#{{?#{{==:#{{{cond}}},{fmt_escape(expect)}}},{fmt_escape(new)},#{{{name}}}}}"
     return ("set-option", "-pF", "-t", pane, name, value)
 
 

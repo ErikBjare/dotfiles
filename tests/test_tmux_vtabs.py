@@ -927,19 +927,28 @@ class MoshAndSessionTests(unittest.TestCase):
         # The dim tree shows no state: a blocked agent there must show here.
         self.assertEqual(vtabs.remote_elsewhere(remotes), {"box": {"beta": (1, "blocked")}})
 
-    def test_tag_keeps_only_plain_session_names(self):
+    def test_set_if_values_are_literal_in_tmux(self):
+        if not shutil.which("tmux"):
+            self.skipTest("tmux not installed")
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}).start()
-        self.addCleanup(patch.stopall)
-        local = pane(pane_pid="10", pane_current_command="ssh", pane_title="[#(touch x)] t (~)")
-        r = vtabs.Remotes()
-        r.hosts = {"10": ("box", ("--", "box"))}
-        calls = []
-        with patch.object(vtabs, "tmux", lambda *a: calls.append(a)):
-            view = r.view([local], time.time())
-        self.assertEqual(view[key(local)]["session"], "#(touch x)")  # shown as text only
-        self.assertTrue(calls[0][5].endswith("|"), calls[0])  # not stored where tmux expands it
+        sock, pwned = os.path.join(tmp, "s"), os.path.join(tmp, "pwned")
+        env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+        run = lambda *a: subprocess.run(["tmux", "-S", sock, *a], env=env,  # noqa: E731
+                                        capture_output=True, text=True, timeout=10).stdout.strip()
+        run("-f", "/dev/null", "new-session", "-d", "-s", "t", "sleep 60")
+        self.addCleanup(run, "kill-server")
+        p = run("display", "-p", "#{pane_id}")
+        # A session name from a remote-set title: spaces, commas, braces, #(...).
+        old = f"box|k|my proj, #(touch {pwned}) {{x}}"
+        run("set-option", "-p", "-t", p, "@vtabs-ssh", old)
+        new = f"{old} #{{pane_id}} 2"
+        run(*vtabs.set_if(p, "@vtabs-ssh", old, new))
+        self.assertEqual(run("show", "-pv", "-t", p, "@vtabs-ssh"), new)
+        run(*vtabs.set_if(p, "@vtabs-ssh", old, "other"))  # no longer old: unchanged
+        self.assertEqual(run("show", "-pv", "-t", p, "@vtabs-ssh"), new)
+        self.assertFalse(os.path.exists(pwned))
+        self.assertEqual(vtabs.remote_session("[work:1]"), "work")  # empty inner title
 
     def test_temp_files_of_dead_sidebars_are_swept(self):
         tmp = tempfile.mkdtemp()

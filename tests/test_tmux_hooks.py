@@ -92,23 +92,23 @@ class HookTests(TmuxServerTest):
         # A subagent's hook never titles the pane.
         hook("working", {"conversationId": "sub", "rootConversationId": "c1"})
         time.sleep(0.5)
-        self.assertNotEqual(title(), "A subagent")
+        self.assertNotIn("A subagent", title())
         hook("working", {"conversationId": "c1", "rootConversationId": "c1"})
-        wait("Fix the flaky test")  # one line: it is a terminal title
+        wait("✦ Fix the flaky test")  # one line: it is a terminal title
         # Known: tool calls stop looking it up; a turn's end looks again.
         self.tmux("select-pane", "-t", self.pane, "-T", "agy")
         hook("working", {"conversationId": "c1"})
         time.sleep(0.5)
         self.assertEqual(title(), "agy")
         hook("done", {"conversationId": "c1"})
-        wait("Fix the flaky test")
+        wait("✦ Fix the flaky test")
         # No title yet (or no database): the title is left alone.
         hook("done", {"conversationId": "c2"})
         time.sleep(0.5)
-        self.assertEqual(title(), "Fix the flaky test")
+        self.assertEqual(title(), "✦ Fix the flaky test")
         # Model-written text is a title, never a tmux format: nothing runs.
         hook("done", {"conversationId": "c3"})
-        wait(evil)
+        wait("✦ " + evil)
         time.sleep(0.3)
         self.assertFalse(os.path.exists(pwned))
 

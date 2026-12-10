@@ -23,6 +23,9 @@ import sys
 from pathlib import Path
 
 DB = "~/.gemini/antigravity-cli/conversation_summaries.db"
+# Like Claude Code's "✳ ": marks the title as an agent's, for ActivityWatch
+# rules and the like (vtabs strips leading glyphs from labels).
+PREFIX = "✦ "
 
 
 def lookup(conversation: str) -> str:
@@ -51,6 +54,7 @@ def main(argv: list[str]) -> None:
     title = lookup(conversation)
     if not title:
         return
+    title = PREFIX + title
     current = subprocess.run(
         ["tmux", "display", "-p", "-t", pane, "#{pane_title}"],
         capture_output=True, text=True, timeout=5,
