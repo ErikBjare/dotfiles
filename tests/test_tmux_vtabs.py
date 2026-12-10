@@ -1858,6 +1858,10 @@ class StabilityAndPerfTests(unittest.TestCase):
             ),
             "bob-operator",
         )
+        # Default numeric tmux status bar: `[0] 0:claude* 1:zsh` matches only "0",
+        # never mid-line window index `1:`.
+        self.assertEqual(vtabs.match_status_line(["❯ ", "[0] 0:claude* 1:zsh"], {"0", "1"}), "0")
+        self.assertIsNone(vtabs.match_status_line(["❯ ", "[0] 0:claude* 1:zsh"], {"1"}))
         # Without status bar, argv_session breaks the tie.
         self.assertEqual(
             vtabs.pick_session(

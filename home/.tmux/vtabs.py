@@ -1581,15 +1581,18 @@ def title_window(title):
 
 
 def match_status_line(lines, candidates):
-    """Find which candidate tmux session name appears on the remote status bar
-    (bottom or top non-empty line of a captured pane). Longest match wins."""
+    """Find which candidate tmux session name sits at the left edge of the remote
+    status bar (bottom or top non-empty line of a captured pane). Anchored to
+    status-left so mid-line window indices like `1:zsh` never match; longest
+    match wins, tie-broken deterministically by name."""
     nonempty = [line for line in lines if line.strip()]
     if not nonempty or not candidates:
         return None
     edge_lines = [nonempty[-1]] + ([nonempty[0]] if len(nonempty) > 1 else [])
+    ordered = sorted(candidates, key=lambda name: (-len(name), name))
     for line in edge_lines:
-        for name in sorted(candidates, key=len, reverse=True):
-            pat = rf"(?:^|[\s\[\(\u2500-\u257f\ue0b0-\ue0b3]){re.escape(name)}(?:$|[\s\]\):\u2500-\u257f\ue0b0-\ue0b3])"
+        for name in ordered:
+            pat = rf"^[\s\[\(\u2500-\u257f\ue0b0-\ue0b3]*{re.escape(name)}(?:$|[\s\]\)\u2500-\u257f\ue0b0-\ue0b3])"
             if re.search(pat, line):
                 return name
     return None
