@@ -1613,20 +1613,27 @@ def pick_session(
     # "[wip] notes @ host" is a window named "[wip] notes", not session wip.
     if named and any(p["session_name"] == named for p in panes):
         return named
-    # Per session, all its clients' sizes and the latest activity among them
+    # Per session, all its clients' sizes, count, and latest activity among them
     # (a session can have several clients, e.g. a phone and this pane).
-    sizes, active = {}, {}
+    sizes, active, client_counts = {}, {}, {}
     for c in clients:
         sizes.setdefault(c["session"], set()).add(c["size"])
         active[c["session"]] = max(active.get(c["session"], 0), c["activity"])
+        client_counts[c["session"]] = client_counts.get(c["session"], 0) + 1
     if not sizes:  # no client list: sessions tmux says are attached
         for p in panes:
             if p["session_attached"] != "0":
                 sizes.setdefault(p["session_name"], set())
                 active.setdefault(p["session_name"], 0)
+    all_attached = len(sizes)
     candidates = sorted(sizes, key=lambda s: active[s])  # most recent last
+    claimed_counts = (
+        dict(claimed) if isinstance(claimed, dict)
+        else {s: 1 for s in (claimed or ())}
+    )
 
     matched = False  # did any hint point at a session (else: no guessing)
+    win_matched = False
 
     def narrow(keep):
         nonlocal candidates, matched
@@ -1640,9 +1647,20 @@ def pick_session(
             if p["window_active"] == "1" and p.get("window_name") == win
         }  # fmt: skip
         narrow(lambda s: s in shown)
+        win_matched = matched
     if strict:
         # Pass 1: only claim sessions unambiguously identified by title/window.
-        return candidates[0] if matched and len(candidates) == 1 else None
+        return candidates[0] if win_matched and len(candidates) == 1 else None
+    # When no window title matched (e.g. a plain `user@box: ~` shell at the same
+    # WxH as a sibling tmux pane), a remote session whose attached clients are
+    # already accounted for by sibling panes has no unclaimed client left here.
+    if not win_matched and client_counts and claimed_counts:
+        unclaimed_pool = [s for s in candidates if client_counts.get(s, 0) > claimed_counts.get(s, 0)]
+        candidates = unclaimed_pool
+        if not candidates:
+            if argv_session and any(p["session_name"] == argv_session for p in panes):
+                return argv_session
+            return None
     narrow(lambda s: size in sizes[s])
     if len(candidates) > 1:
         if status_probe and pane_id and (probed := status_probe(pane_id, title, set(candidates))):
@@ -1651,13 +1669,13 @@ def pick_session(
             return previous
         if argv_session in candidates:
             return argv_session
-        if claimed:
-            unclaimed = [s for s in candidates if s not in claimed]
+        if claimed_counts:
+            unclaimed = [s for s in candidates if s not in claimed_counts]
             if len(unclaimed) == 1:
                 return unclaimed[0]
     if matched and previous in candidates:  # e.g. two clients at this size
         return previous
-    if matched or len(candidates) == 1:
+    if matched or (all_attached == 1 and len(candidates) == 1):
         return candidates[-1] if candidates else None  # clients sort by activity
     if argv_session and any(p["session_name"] == argv_session for p in panes):
         return argv_session
@@ -1876,7 +1894,8 @@ class Remotes:
             )
             if sess:
                 resolved[p["pane_id"]] = sess
-                claimed.setdefault(ckey, set()).add(sess)
+                counts = claimed.setdefault(ckey, {})
+                counts[sess] = counts.get(sess, 0) + 1
         for p, host, conn, ckey, remote, clients in live:
             session = resolved.get(p["pane_id"])
             if session is None:
@@ -1891,7 +1910,8 @@ class Remotes:
                     pane_id=p["pane_id"],
                 )  # fmt: skip
                 if session:
-                    claimed.setdefault(ckey, set()).add(session)
+                    counts = claimed.setdefault(ckey, {})
+                    counts[session] = counts.get(session, 0) + 1
             out[key(p)] = {
                 "host": host, "conn": conn, "session": session, "panes": remote,
                 "failed": ckey in self.failed,

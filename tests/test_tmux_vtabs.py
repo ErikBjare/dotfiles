@@ -1886,6 +1886,29 @@ class StabilityAndPerfTests(unittest.TestCase):
             vtabs.pick_session("goldfish-plan @ erb-main3", None, [], "236x81", argv_session="goldfish"),
             "goldfish",
         )
+        # A plain ssh shell (`user@box: ~`) at the same WxH as a sibling pane
+        # must NOT steal a session whose remote client is already claimed.
+        one_work = [{"session": "work", "size": "87x30", "activity": 100}]
+        work_and_ops = [
+            {"session": "work", "size": "87x30", "activity": 100},
+            {"session": "ops", "size": "80x24", "activity": 200},
+        ]
+        rp_two = [
+            remote_pane(session_name="work", window_id="@1", window_name="plan"),
+            remote_pane(session_name="ops", window_id="@2", window_name="notes", pane_id="%2"),
+        ]
+        self.assertIsNone(
+            vtabs.pick_session("user@box: ~", rp_two, one_work, "87x30", claimed={"work": 1})
+        )
+        self.assertIsNone(
+            vtabs.pick_session("user@box: ~", rp_two, work_and_ops, "87x30", claimed={"work": 1})
+        )
+        # If work actually has TWO attached clients at 87x30, a second pane can claim it.
+        two_work = one_work + [{"session": "work", "size": "87x30", "activity": 150}]
+        self.assertEqual(
+            vtabs.pick_session("user@box: ~", rp_two, two_work, "87x30", claimed={"work": 1}),
+            "work",
+        )
 
     def test_spinner_ticks_do_not_trigger_rediscovery(self):
         calls = []
