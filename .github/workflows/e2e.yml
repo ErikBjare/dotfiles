@@ -1,10 +1,16 @@
 name: E2E (tmux vtabs)
 
-# On demand: real tmux servers, sidebars, and a fake ssh/mosh remote
-# (tests/e2e_vtabs.py). Run it before merging vtabs changes:
+# Real tmux servers, sidebars, and a fake ssh/mosh remote
+# (tests/e2e_vtabs.py). Runs on PRs that touch vtabs, and on demand:
 #   gh workflow run e2e.yml --ref <branch>
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - "home/.tmux/vtabs*"
+      - "home/.tmux/remote.py"
+      - "tests/e2e_vtabs.py"
+      - ".github/workflows/e2e.yml"
 
 jobs:
   vtabs:
