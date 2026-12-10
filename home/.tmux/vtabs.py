@@ -3848,6 +3848,14 @@ def refresh():
 def ensure(target=None):
     if not enabled():
         return
+    need = [
+        wid
+        for wid, wpanes in windows(snapshot()).items()
+        if (not target or wid == target) and not any(p["sidebar"] for p in wpanes)
+    ]
+    if not need:
+        refresh()
+        return
     script = os.path.abspath(__file__)
     shim = pane_shim_path()
     if shim is not None:
@@ -3859,18 +3867,12 @@ def ensure(target=None):
     else:
         cmd = f"exec python3 {shlex.quote(script)} {shlex.quote(SOCKET)} render"
     split = f"split-window -fhbd -l {width()} -t "
-    to_split = []
-    for wid, wpanes in windows(snapshot()).items():
-        if target and wid != target:
-            continue
-        if any(p["sidebar"] for p in wpanes):
-            continue
-        to_split.append(
-            ("if-shell", "-F", "-t", wid, HAS_SIDEBAR, "", split + f"{wid} {tmux_quote(cmd)}")
-        )
-    if to_split:
-        ensure_hub()
-        _tmux_batch(to_split)
+    to_split = [
+        ("if-shell", "-F", "-t", wid, HAS_SIDEBAR, "", split + f"{wid} {tmux_quote(cmd)}")
+        for wid in need
+    ]
+    ensure_hub()
+    _tmux_batch(to_split)
     refresh()
 
 

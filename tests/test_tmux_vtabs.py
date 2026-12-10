@@ -2133,12 +2133,14 @@ class ServerTests(unittest.TestCase):
 
     def test_python_fallback_client_without_c_shim(self):
         self.tmux("set-environment", "-g", "VTABS_NO_SHIM", "1")
+        self.tmux("set-environment", "-t", "main", "VTABS_NO_SHIM", "1")
         with patch.dict(os.environ, {"VTABS_NO_SHIM": "1"}):
             self.vtabs("toggle")
             side = self.sidebar()
             self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
             # Load-bearing check: neither ensure() nor render() compiled the C shim.
             self.assertEqual(list(Path(self.tmp, "tmux-vtabs").glob("vtabs-pane-*")), [])
+            self.assertIn(" render", self.tmux("display", "-p", "-t", side, "#{pane_start_command}"))
             self.vtabs("toggle")
             self.wait_for(lambda: [p[1] for p in self.panes()] == ["main"])
 
