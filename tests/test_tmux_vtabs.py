@@ -2469,6 +2469,39 @@ class StabilityAndPerfTests(unittest.TestCase):
         singles = [c for c in calls if c[:2] == ("kill-pane", "-t") and ";" not in c]
         self.assertEqual(singles, [("kill-pane", "-t", "%2"), ("kill-pane", "-t", "%missing"), ("kill-pane", "-t", "%4")])
 
+    def test_hub_procs_keeps_ps_results_when_lsof_missing(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        r_fd, w_fd = os.pipe()
+        self.addCleanup(os.close, r_fd)
+        self.addCleanup(os.close, w_fd)
+
+        class FakeProc:
+            def __init__(self, out):
+                self._out = out
+                self.waited = False
+
+            def communicate(self, timeout=None):
+                self.waited = True
+                return self._out, ""
+
+        ps_proc = FakeProc("  100     1 S    fish\n  101   100 T    vim\n")
+
+        def fake_popen(argv, **kw):
+            if argv[0] == "lsof":
+                raise FileNotFoundError("lsof")
+            return ps_proc
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                patch.object(vtabs, "SOCKET", "/tmp/test-hubprocs"), \
+                patch.object(vtabs.subprocess, "Popen", fake_popen):
+            hp = vtabs.HubProcs(w_fd)
+            hp._scan({"100": "%1"})
+            data, mtime = hp.view(time.time())
+        self.assertTrue(ps_proc.waited)
+        self.assertGreater(mtime, 0)
+        self.assertEqual(data, {"%1": {"ports": [], "stopped": ["vim"]}})
+
     def test_cells_and_clip_ascii_and_unicode_parity(self):
         for s in ("", "hello", "1234567890", "✳ Task", "↳1 αβγ", "日本語test", "e\u0301clair"):
             expected = sum(

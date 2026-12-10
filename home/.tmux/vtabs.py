@@ -3108,27 +3108,32 @@ class HubProcs:
         t.start()
 
     def _scan(self, pane_map):
+        def start(argv):
+            try:
+                return subprocess.Popen(
+                    argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                )
+            except OSError:
+                return None
+
+        def finish(proc):
+            if proc is None:
+                return ""
+            try:
+                out, _ = proc.communicate(timeout=10)
+                return out
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                return ""
+            except OSError:
+                return ""
+
         try:
-            ps_p = subprocess.Popen(
-                ["ps", "-ax", "-o", "pid=,ppid=,stat=,args="],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-            )
-            lsof_p = subprocess.Popen(
-                ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-            )
-            try:
-                ps_out, _ = ps_p.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                ps_p.kill()
-                ps_p.wait()
-                ps_out = ""
-            try:
-                lsof_out, _ = lsof_p.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                lsof_p.kill()
-                lsof_p.wait()
-                lsof_out = ""
+            ps_p = start(["ps", "-ax", "-o", "pid=,ppid=,stat=,args="])
+            lsof_p = start(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"])
+            ps_out = finish(ps_p)
+            lsof_out = finish(lsof_p)
             found = pane_procs(ps_out, lsof_out, pane_map)
             path = Procs.path()
             try:
