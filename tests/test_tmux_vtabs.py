@@ -1866,6 +1866,15 @@ class StabilityAndPerfTests(unittest.TestCase):
             ),
             "bob-operator",
         )
+        # Sibling claim must not override an already-resolved previous session
+        # (multiple local panes can legitimately attach to the same remote session).
+        self.assertEqual(
+            vtabs.pick_session(
+                "[mosh] claude:erbot @ erb-main3", rp, clients, "236x81",
+                previous="fleet-scout", claimed={"fleet-scout"},
+            ),
+            "fleet-scout",
+        )
         # Early label before the first remote poll completes.
         self.assertEqual(
             vtabs.pick_session("goldfish-plan @ erb-main3", None, [], "236x81", argv_session="goldfish"),
@@ -1900,14 +1909,34 @@ class StabilityAndPerfTests(unittest.TestCase):
             hung.kill.assert_called_once()
             hung.wait.assert_called_once()
             self.assertFalse(part_hung.exists())
-            # Shared fresh cache skips duplicate poll after window switch.
+            # Shared fresh cache published by another sidebar skips duplicate poll.
             conn = ("--", "box")
             ckey = vtabs.conn_key("box", conn)
-            (cache / f"remote-{ckey}.tsv").write_text("fresh\n")
+            dest = cache / f"remote-{ckey}.tsv"
+            dest.write_text("fresh\n")
             r.hosts = {"10": ("box", conn)}
             with patch.object(vtabs.subprocess, "Popen") as popen:
                 r.poll()
                 popen.assert_not_called()
+            # Own slow poll (finished >0.5s after start) must NOT double the interval.
+            r.own_mtime[ckey] = dest.stat().st_mtime
+            r.last[ckey] = time.monotonic() - vtabs.REMOTE_EVERY - 0.1
+            with patch.object(vtabs.subprocess, "Popen") as popen:
+                r.poll()
+                popen.assert_called_once()
+            r.cleanup()
+            # Same for Procs: own slow scan does not double PROC_EVERY.
+            scan = vtabs.Procs()
+            ppath = scan.path()
+            ppath.write_text("{}")
+            with patch.object(vtabs.subprocess, "Popen") as popen:
+                scan.maybe_run()
+                popen.assert_not_called()  # fresh file from another sidebar
+            scan.own_mtime = ppath.stat().st_mtime
+            scan.started = time.monotonic() - vtabs.PROC_EVERY - 0.1
+            with patch.object(vtabs.subprocess, "Popen") as popen:
+                scan.maybe_run()
+                popen.assert_called_once()
 
     def test_batched_options_use_one_tmux_call(self):
         calls = []

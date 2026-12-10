@@ -806,6 +806,7 @@ class Procs:
         self.proc = None
         self.started = -1e9
         self.mtime = None
+        self.own_mtime = None
         self.data = {}
 
     @staticmethod
@@ -826,6 +827,11 @@ class Procs:
                     pass
                 self.proc = None
             return
+        if self.proc.returncode == 0:
+            try:
+                self.own_mtime = self.path().stat().st_mtime
+            except OSError:
+                pass
         self.proc = None
 
     def cleanup(self):
@@ -848,8 +854,10 @@ class Procs:
         if now - self.started < PROC_EVERY:
             return
         try:  # another visible sidebar may have just published a fresh scan
-            if time.time() - self.path().stat().st_mtime < PROC_EVERY - 0.5:
-                self.started = now
+            mtime = self.path().stat().st_mtime
+            age_s = time.time() - mtime
+            if mtime != self.own_mtime and age_s < PROC_EVERY - 0.5:
+                self.started = now - max(0.0, age_s)
                 return
         except OSError:
             pass
@@ -1634,6 +1642,8 @@ def pick_session(
     if len(candidates) > 1:
         if status_probe and pane_id and (probed := status_probe(pane_id, title, set(candidates))):
             return probed
+        if matched and previous in candidates:  # keep an already-resolved session (multiple panes may share it)
+            return previous
         if argv_session in candidates:
             return argv_session
         if claimed:
@@ -1715,6 +1725,7 @@ class Remotes:
         self.running = {}  # ckey -> (Popen, tmp path)
         self.failed = set()  # ckeys whose last poll failed
         self.last = {}  # ckey -> monotonic time of the last poll start
+        self.own_mtime = {}  # ckey -> mtime of the last file this sidebar published
         self.status_cache = {}  # (pane_id, title, frozenset(cands)) -> (monotonic, session)
         sweep_parts()
 
@@ -1761,7 +1772,12 @@ class Remotes:
                 if proc.returncode == 0:
                     # Per-process temp names: sidebars of other clients or
                     # servers may poll the same host at the same time.
-                    os.replace(tmp, cache_dir() / f"remote-{ckey}.tsv")
+                    dest = cache_dir() / f"remote-{ckey}.tsv"
+                    os.replace(tmp, dest)
+                    try:
+                        self.own_mtime[ckey] = dest.stat().st_mtime
+                    except OSError:
+                        pass
                     self.failed.discard(ckey)
                 else:
                     tmp.unlink(missing_ok=True)
@@ -1792,8 +1808,10 @@ class Remotes:
                 continue
             # Another visible sidebar may have just refreshed the shared cache.
             try:
-                if wall - (cache_dir() / f"remote-{ckey}.tsv").stat().st_mtime < REMOTE_EVERY - 0.5:
-                    self.last[ckey] = now
+                mtime = (cache_dir() / f"remote-{ckey}.tsv").stat().st_mtime
+                age_s = wall - mtime
+                if mtime != self.own_mtime.get(ckey) and age_s < REMOTE_EVERY - 0.5:
+                    self.last[ckey] = now - max(0.0, age_s)
                     continue
             except OSError:
                 pass
