@@ -109,11 +109,14 @@ def reporter(pane):
             cleared = True
             tmux(
                 "set-option", "-pu", "-t", pane, "@agent-state", ";",
-                "set-option", "-pu", "-t", pane, "@agent-state-since",
+                "set-option", "-pu", "-t", pane, "@agent-state-since", ";",
+                "set-option", "-pu", "-t", pane, "@agent-harness",
             )  # fmt: skip
         else:
             cleared = False
-            tmux(*set_state(pane, state))
+            # OSC 7501 is gptme's report (vtabs marks the window with it;
+            # the other agents are told apart by their process name).
+            tmux(*set_state(pane, state), ";", "set-option", "-p", "-t", pane, "@agent-harness", "gptme")
             if state in ("done", "blocked", "error") and os.path.exists(VTABS):
                 # Finished while watched: vtabs marks it seen at once (dim +).
                 tmux("run-shell", "-b", 'python3 "$HOME/.tmux/vtabs.py" #{q:socket_path} seen')

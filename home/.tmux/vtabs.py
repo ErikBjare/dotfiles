@@ -117,6 +117,8 @@ FIELDS = (
     "@agent-seen @vtabs @cc-ctx @cc-cost @cc-cache-exp @cc-model "
     "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost"
 ).split()
+# Local panes only: remote polls (and their caches) keep FIELDS' layout.
+LOCAL_FIELDS = FIELDS + ["@agent-harness"]
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
 # double-quoted. Anything looser would match e.g. "nvim vtabs.py", and
@@ -222,13 +224,13 @@ def save_width(cols):
 
 def snapshot():
     """All panes, in tmux order (sessions by name, windows/panes by index)."""
-    fmt = SEP.join("#{%s}" % f for f in FIELDS)
+    fmt = SEP.join("#{%s}" % f for f in LOCAL_FIELDS)
     out = tmux("list-panes", "-a", "-F", fmt, check=True).stdout
     panes = []
     for line in out.splitlines():
         values = line.split(SEP)
-        if len(values) == len(FIELDS):
-            pane = dict(zip(FIELDS, values))
+        if len(values) == len(LOCAL_FIELDS):
+            pane = dict(zip(LOCAL_FIELDS, values))
             pane["sidebar"] = is_sidebar(pane)
             panes.append(pane)
     return panes
@@ -385,6 +387,23 @@ def rollup(states):
     return min(states, key=PRIORITY.get) if states else ""
 
 
+# Which agent runs in a pane, and how its window row marks it: Claude Code's
+# star in its orange, Antigravity's (agy) in Gemini blue, gptme, Codex.
+HARNESSES = {
+    "claude": ("✳", 173),
+    "agy": ("✦", 75),
+    "gptme": ("◆", 114),
+    "codex": ("◎", 252),
+}
+
+
+def harness(pane):
+    """The agent harness in a pane: @agent-harness (set by agent-status.py
+    for gptme, which runs as a python process), else its command's name."""
+    name = pane.get("@agent-harness") or pane["pane_current_command"]
+    return name if name in HARNESSES else None
+
+
 def window_info(panes):
     """Label, rolled-up state and extra pane count for one window."""
     real = [p for p in panes if not p["sidebar"]]
@@ -403,6 +422,7 @@ def window_info(panes):
         "state": rollup(state_of(p) for p in real),
         "since": rep.get("@agent-state-since", "") if state_of(rep) else "",
         "extra": len(real) - 1,
+        "harness": harness(rep),
     }
 
 
@@ -918,14 +938,16 @@ def window_rows(win, selected, idx_w, cols, now=0):
     extra = f" +{win['extra']}" if win["extra"] else ""
     when = age(win.get("since", ""), now) if win["state"] else ""
     when_w = max(AGE_W, cells(when)) + 1 if when else 0
-    # "▌NN " + label + extra + " " + [age + " "] + glyph + " "
-    text_w = max(cols - idx_w - 5 - when_w, 4)
+    mark = HARNESSES.get(win.get("harness"))
+    # "▌NN " + [harness " "] + label + extra + " " + [age + " "] + glyph + " "
+    text_w = max(cols - idx_w - 5 - when_w - (2 if mark else 0), 4)
     label = clip(win["label"], max(text_w - cells(extra), 1), ellipsis=True)
     glyph, colour = BADGES.get(win["state"], (" ", 0))
     fresh = win["state"] in ATTENTION  # blocked/error/unseen done
     segs = [
         ("▌" if selected else " ", "38;5;67" if selected == "parent" else "38;5;39" if selected else ""),
         (win["index"].rjust(idx_w), idx_sgr),
+        *([(" " + mark[0], f"38;5;{mark[1]}")] if mark else []),
         (" " + label, text_sgr),
         (extra, "38;5;242"),
         (" " * max(text_w - cells(label) - cells(extra), 0) + " ", ""),
