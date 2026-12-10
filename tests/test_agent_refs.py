@@ -58,6 +58,9 @@ class CommandRefsTests(unittest.TestCase):
     def test_quoted_newlines_and_separators_stay_in_their_command(self):
         cmd = 'gh pr comment 12 -R o/r --body "Example:\ngh pr merge 99 -R o/r; x && y\nlater"'
         self.assertEqual(refs(cmd), [("o/r#12", True)])
+        # -R after a multi-line body still names the repo (not the cwd's).
+        self.assertEqual(refs('gh pr comment 5 --body "Fixed.\n\nThanks" -R o/r', "/w", {"/w": "x/wrong"}),
+                         [("o/r#5", True)])
         cmd = "gh pr comment 12 -R o/r --body 'a | gh pr merge 98 -R o/r' && gh pr view 3 -R o/r"
         self.assertEqual(refs(cmd), [("o/r#12", True), ("o/r#3", False)])
         self.assertEqual(agent_refs.segments('a "b\\" ; c" && d \\; e | f'), ['a "b\\" ; c" ', " d \\; e ", " f"])
