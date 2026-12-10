@@ -902,6 +902,23 @@ class MoshAndSessionTests(unittest.TestCase):
             "bob-operator",
         )  # fmt: skip
 
+    def test_bracketed_window_name_is_not_a_session_that_exists(self):
+        rp = [
+            remote_pane(session_name="ops", window_id="@1", window_name="[wip] notes", pane_id="%1"),
+            remote_pane(session_name="wip", window_id="@2", window_name="zsh", pane_id="%2",
+                        session_attached="0"),
+        ]  # fmt: skip
+        clients = [{"session": "ops", "size": "100x40", "activity": 1}]
+        title = "[wip] notes @ box"
+        self.assertEqual(vtabs.pick_session(title, rp, clients, "100x40"), "ops")
+        self.assertEqual(vtabs.pick_session(title, rp, clients, "100x40", strict=True), "ops")
+        # A real [sess] title (no such window) still names the session.
+        self.assertEqual(vtabs.pick_session("[wip] ✳ x (~)", rp, clients, "100x40"), "wip")
+        # Before the first poll: the bracket in a "win @ host" title is not trusted.
+        self.assertIsNone(vtabs.pick_session(title, None, [], "100x40"))
+        self.assertIsNone(vtabs.pick_session(title, None, [], "100x40", strict=True))
+        self.assertEqual(vtabs.pick_session("[wip] ✳ x (~)", None, [], "100x40"), "wip")
+
     def test_bare_mosh_title_names_no_session(self):
         # mosh-client titles "[mosh] " while the remote sets no title.
         for title in ("[mosh] ", "[mosh]", " [mosh] "):
@@ -1153,6 +1170,15 @@ class StallTests(unittest.TestCase):
             proc.wait(timeout=30)
         exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
         self.assertEqual(sorted(line.split()[2] for line in exits), sorted(f"%{i}" for i in range(20)))
+        # ...also while trims run (tiny limit: most writers trim).
+        self.log.with_name("sidebar-exits.log").unlink()
+        code = ("import sys, vtabs; vtabs.EXIT_LOG_KEEP = 25; "
+                "vtabs.note_exit(f'%{sys.argv[1]}', 'signal SIGHUP ' + 'x' * 1000)")  # fmt: skip
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(i)], env=env) for i in range(20)]
+        for proc in procs:
+            proc.wait(timeout=30)
+        exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
+        self.assertEqual(len(exits), 20)  # each trim keeps 25: none dropped
 
     def test_signal_exit_is_not_a_list_panes_failure(self):
         bar = vtabs.Sidebar("%0")

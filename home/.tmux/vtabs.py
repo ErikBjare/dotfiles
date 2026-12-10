@@ -1223,15 +1223,24 @@ def note_exit(pane, reason):
         log = cache_dir() / "sidebar-exits.log"
         reason = " | ".join(str(reason).strip().splitlines()[-3:])
         # One append per exit (O_APPEND: sidebars dying together, e.g. on
-        # toggle, never clobber each other); trimmed now and then, by an
-        # atomic replace, so a concurrent reader never sees it truncated.
-        with open(log, "a") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {pane} pid={os.getpid()} {reason}\n")
-        if log.stat().st_size > EXIT_LOG_KEEP * 400:
-            lines = log.read_text().splitlines()[-EXIT_LOG_KEEP:]
-            tmp = log.with_name(f"{log.name}.{os.getpid()}.part")
-            tmp.write_text("\n".join(lines) + "\n")
-            os.replace(tmp, log)
+        # toggle, never clobber each other); trimmed now and then by an atomic
+        # replace. A lock spans append and trim, so a trim cannot drop another
+        # sidebar's line; non-blocking with a short retry, since a signal can
+        # arrive while this very process holds it (then: best effort).
+        with open(log.with_name("sidebar-exits.lock"), "a") as lock:
+            for _ in range(20):
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    time.sleep(0.01)
+            with open(log, "a") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {pane} pid={os.getpid()} {reason}\n")
+            if log.stat().st_size > EXIT_LOG_KEEP * 400:
+                lines = log.read_text().splitlines()[-EXIT_LOG_KEEP:]
+                tmp = log.with_name(f"{log.name}.{os.getpid()}.part")
+                tmp.write_text("\n".join(lines) + "\n")
+                os.replace(tmp, log)
     except Exception:
         pass
 
@@ -1657,10 +1666,17 @@ def pick_session(
     pane's remote status line, ssh/mosh argv, unclaimed sibling sessions, the
     one seen before if it still fits, else the most recently active one."""
     named = remote_session(title)
-    if not panes:
-        return named or argv_session or previous or None
-    # "[wip] notes @ host" is a window named "[wip] notes", not session wip.
-    if named and any(p["session_name"] == named for p in panes):
+    if not panes:  # no poll yet (or failing): nothing to check a name against
+        # In a "win @ host" title, "[wip] notes" is likely a window's name.
+        trusted = named if title_window(title) is None else None
+        return trusted or argv_session or previous or None
+    # "[wip] notes @ host" is a window named "[wip] notes", not session wip:
+    # when a window by that full name is shown, the window match decides.
+    full = title_window(title)
+    shown_as_window = full is not None and any(
+        p["window_active"] == "1" and p.get("window_name") == full for p in panes
+    )
+    if named and not shown_as_window and any(p["session_name"] == named for p in panes):
         return named
     # Per session, all its clients' sizes, count, and latest activity among them
     # (a session can have several clients, e.g. a phone and this pane).
