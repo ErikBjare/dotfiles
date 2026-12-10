@@ -55,6 +55,9 @@ class CommandRefsTests(unittest.TestCase):
         self.assertEqual(refs("gh api repos/o/r/pulls/7/comments/1/replies -f body=x"), [("o/r#7", True)])
         self.assertEqual(refs("gh api -X PUT repos/o/r/pulls/7/merge-async"), [("o/r#7", True)])
         self.assertEqual(refs("gh api --method GET repos/o/r/issues/8"), [("o/r#8", False)])
+        # Attached option values.
+        self.assertEqual(refs("gh api repos/o/r/issues/7/comments -fbody=hi"), [("o/r#7", True)])
+        self.assertEqual(refs("gh api -XGET repos/o/r/issues/7/comments -f per_page=100"), [("o/r#7", False)])
         # Only the endpoint argument names the target, not field values.
         self.assertEqual(refs("gh api repos/o/r/issues/7/comments -f 'body=See repos/o/r/pulls/99'"), [("o/r#7", True)])
         self.assertEqual(refs("gh api -H 'Accept: x' --method POST repos/o/r/pulls/5/reviews --input r.json"),

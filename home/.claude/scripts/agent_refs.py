@@ -255,10 +255,13 @@ def command_refs(command, cwd="", repos=None):
                     endpoint = endpoint.replace("{owner}", owner).replace("{repo}", name)
             api = [f"{m[1]}/{m[2]}#{m[3]}" for m in API.finditer(endpoint)]
         # An explicit method decides; else fields make gh send a POST.
+        # Values may be attached (-XGET, -fbody=x, --method=GET).
         method = next((words[k + 1].upper() for k, w in enumerate(words)
                        if w in ("-X", "--method") and k + 1 < len(words)), "")
         method = method or next((w.split("=", 1)[1].upper() for w in words if w.startswith("--method=")), "")
-        fields = any(w in API_WRITE or w.startswith(("--field=", "--raw-field=")) for w in words)
+        method = method or next((w[2:].upper() for w in words if w.startswith("-X") and len(w) > 2), "")
+        fields = any(w in API_WRITE or w.startswith(("--field=", "--raw-field="))
+                     or re.fullmatch(r"-[fF]\S+", w) for w in words)
         api_write = bool(api) and (method != "GET" if method else fields)
         found += refs
         found += [(r, acted) for r in named]
