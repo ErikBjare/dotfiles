@@ -156,6 +156,16 @@ class TranscriptTests(unittest.TestCase):
             {"type": "user", "message": {"content": "look at o/r#99"}},
         )
         self.assertEqual(agent_refs.refs_option("s", self.path), "o/r#1:a:1767225720 o/r#2:a:1767225665")
+        # Output of a command that only mentions gh pr create is not a creation.
+        self.write(
+            self.bash("grep -rn 'gh pr create' notes/", "2026-01-01T00:02:30Z", "t4"),
+            {"type": "user", "timestamp": "2026-01-01T00:02:31Z",
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "t4",
+                                      "content": "notes/a.md: https://github.com/o/r/pull/77\n"}]}},
+        )
+        self.assertNotIn("#77", agent_refs.refs_option("s", self.path))
+        self.assertTrue(agent_refs.runs_pr_create("cd /x && GH_PROMPT_DISABLED=1 gh pr create --fill"))
+        self.assertFalse(agent_refs.runs_pr_create("echo gh pr create"))
         # A sidechain (subagent) entry is not this session's work.
         self.write(dict(self.bash("gh pr merge 5 -R o/r", "2026-01-01T00:03:00Z"), isSidechain=True))
         self.assertNotIn("#5", agent_refs.refs_option("s", self.path))

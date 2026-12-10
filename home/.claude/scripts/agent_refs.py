@@ -224,6 +224,16 @@ def api_endpoint(args):
     return ""
 
 
+def runs_pr_create(command):
+    """Whether one of the command's segments runs `gh pr create` (not e.g.
+    `grep "gh pr create" notes`, whose output would hold unrelated URLs)."""
+    for segment in segments(HEREDOC.sub(lambda m: m[0][:m[0].index("\n") + 1], command)):
+        run = command_words(split_words(segment))
+        if run[:1] and os.path.basename(run[0]) == "gh" and run[1:3] == ["pr", "create"]:
+            return True
+    return False
+
+
 def command_refs(command, cwd="", repos=None):
     """[(owner/repo#N, acted)] named by one shell command line."""
     repos = {} if repos is None else repos
@@ -325,7 +335,7 @@ def scan_line(entry, state, cwd):
                 command = (block.get("input") or {}).get("command")
                 if isinstance(command, str):
                     commands.append((command, here))
-                    if re.search(r"\bgh\s+pr\s+create\b", command) and block.get("id"):
+                    if runs_pr_create(command) and block.get("id"):
                         pending[block["id"]] = 1
     elif entry.get("type") == "user":
         content = (entry.get("message") or {}).get("content")
