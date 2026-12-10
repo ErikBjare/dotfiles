@@ -15,6 +15,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -2113,6 +2114,36 @@ class ServerTests(unittest.TestCase):
         active = self.tmux("display", "-p", "-t", "main:1", "#{?@vtabs,side,main}")
         self.assertEqual(active, "main")
 
+    def test_hub_restart_reconnects_panes_without_dropping_sidebars(self):
+        self.vtabs("toggle")
+        side = self.sidebar()
+        self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
+        # Kill the hub socket/process; sidebars must stay open and respawn it.
+        ps_out = subprocess.check_output(["ps", "-Ao", "pid,command"], text=True)
+        hub_pids = [
+            int(line.split()[0])
+            for line in ps_out.splitlines()
+            if self.sock in line and " hub" in line and "vtabs.py" in line
+        ]
+        self.assertEqual(len(hub_pids), 1, hub_pids)
+        os.kill(hub_pids[0], signal.SIGKILL)
+        self.tmux("new-window", "-t", "main", "sleep 600")
+        self.wait_for(lambda: "3 " in self.tmux("capture-pane", "-p", "-t", side), timeout=8)
+        self.assertEqual(self.sidebar("main:1"), side)  # same sidebar pane survived
+
+    def test_python_fallback_client_without_c_shim(self):
+        self.tmux("set-environment", "-g", "VTABS_NO_SHIM", "1")
+        self.tmux("set-environment", "-t", "main", "VTABS_NO_SHIM", "1")
+        with patch.dict(os.environ, {"VTABS_NO_SHIM": "1"}):
+            self.vtabs("toggle")
+            side = self.sidebar()
+            self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
+            # Load-bearing check: neither ensure() nor render() compiled the C shim.
+            self.assertEqual(list(Path(self.tmp, "tmux-vtabs").glob("vtabs-pane-*")), [])
+            self.assertIn(" render", self.tmux("display", "-p", "-t", side, "#{pane_start_command}"))
+            self.vtabs("toggle")
+            self.wait_for(lambda: [p[1] for p in self.panes()] == ["main"])
+
 
 class StabilityAndPerfTests(unittest.TestCase):
     def test_parse_remote_children_walks_ancestors_for_ssh_mosh_autossh(self):
@@ -2330,7 +2361,7 @@ class StabilityAndPerfTests(unittest.TestCase):
 
     def test_batched_options_use_one_tmux_call(self):
         calls = []
-        values = vtabs.SEP.join(("my-widget", "15", "900", "72", "12345"))
+        values = vtabs.SEP.join(("my-widget", "15", "900", "72", "12345", "on", ""))
 
         def fake(*args, check=False):
             calls.append(args)
@@ -2347,8 +2378,206 @@ class StabilityAndPerfTests(unittest.TestCase):
             self.assertEqual(vtabs.cached_option("@vtabs-waiting-max"), "900")
             self.assertEqual(vtabs.cached_option("@cc-7d"), "72")
             self.assertEqual(vtabs.cached_option("@cc-7d-reset"), "12345")
+            self.assertEqual(vtabs.cached_option("@vtabs-enabled"), "on")
+            self.assertEqual(vtabs.cached_option("@vtabs-suspended"), "")
             vtabs.refresh_options()
             self.assertEqual(len(calls), 1)
+
+    def test_shim_start_command_recognized_as_sidebar(self):
+        shim = "exec /tmp/vtabs-pane-0123456789 /h/.tmux/vtabs.py /s /tmp/hub.sock /tmp/exits.log /usr/bin/python3"
+        self.assertTrue(vtabs.is_sidebar(pane(pane_start_command=shim)))
+        self.assertTrue(vtabs.is_sidebar(pane(pane_start_command=f'"{shim}"')))
+        self.assertFalse(vtabs.is_sidebar(pane(pane_start_command="vim vtabs-pane-1234")))
+
+    def test_mark_seen_skips_list_clients_when_only_hidden_windows_unseen(self):
+        hidden_done = pane(
+            window_id="@2", window_active="0", session_attached="1",
+            pane_id="%2", state="done", since="100",
+        )
+        with patch.object(vtabs, "tmux") as m:
+            vtabs.mark_seen([hidden_done])
+            m.assert_not_called()
+
+    def test_shown_signature_ignores_unshown_remote_session_age_ticks(self):
+        local = [pane(window_id="@1", pane_id="%1", pane_current_command="ssh")]
+        remotes = {
+            "$0:@1": {
+                "host": "box", "conn": ("--", "box"), "session": "shown", "failed": False,
+                "panes": [
+                    remote_pane(session_name="shown", window_id="@1", pane_id="%1",
+                                state="working", since="100"),
+                    remote_pane(session_name="other", window_id="@2", pane_id="%2",
+                                state="working", since="950"),
+                ],
+            }
+        }
+        # At now=1000 "other" is "now" (50s); at now=1020 "other" is "1m" (70s),
+        # while "shown" stays "15m". Unshown sessions only display rolled-up state.
+        self.assertEqual(
+            vtabs.shown_signature(local, remotes, [], {}, now=1000),
+            vtabs.shown_signature(local, remotes, [], {}, now=1020),
+        )
+
+    def test_shown_signature_changes_when_remote_active_pane_changes(self):
+        local = [pane(window_id="@1", pane_id="%1", pane_current_command="ssh")]
+        def make_remotes(first_active):
+            return {
+                "$0:@1": {
+                    "host": "box", "conn": ("--", "box"), "session": "shown", "failed": False,
+                    "panes": [
+                        remote_pane(session_name="shown", window_id="@1", pane_id="%1",
+                                    pane_current_command="vim", pane_title="first",
+                                    pane_active="1" if first_active else "0"),
+                        remote_pane(session_name="shown", window_id="@1", pane_id="%2",
+                                    pane_current_command="vim", pane_title="second",
+                                    pane_active="0" if first_active else "1"),
+                    ],
+                }
+            }
+        self.assertNotEqual(
+            vtabs.shown_signature(local, make_remotes(True), [], {}, now=1000),
+            vtabs.shown_signature(local, make_remotes(False), [], {}, now=1000),
+        )
+
+    def test_toggle_off_dedups_linked_windows_and_batch_isolates_failures(self):
+        calls = []
+
+        def fake(*args, check=False):
+            calls.append(args)
+            if args == ("show-options", "-gqv", "@vtabs-enabled"):
+                return subprocess.CompletedProcess(args, 0, "on\n", "")
+            # Simulate a mid-flight missing pane failing the combined batch.
+            if ";" in args and "%missing" in args:
+                return subprocess.CompletedProcess(args, 1, "", "can't find pane: %missing")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        # Linked window: %2 appears twice in snapshot() across two sessions.
+        panes = [
+            pane(session_id="$0", window_id="@1", pane_id="%2", sidebar=True),
+            pane(session_id="$1", window_id="@1", pane_id="%2", sidebar=True),
+            pane(session_id="$0", window_id="@2", pane_id="%missing", sidebar=True),
+            pane(session_id="$0", window_id="@3", pane_id="%4", sidebar=True),
+        ]
+        with patch.object(vtabs, "tmux", fake), \
+                patch.object(vtabs, "snapshot", return_value=panes), \
+                patch.object(vtabs, "wake_hub", return_value=True):
+            vtabs.toggle()
+        # Combined batch had %2 once (not twice), failed on %missing, then replayed individually.
+        batch = [c for c in calls if ";" in c]
+        self.assertEqual(len(batch), 1)
+        self.assertEqual(batch[0].count("%2"), 1)
+        singles = [c for c in calls if c[:2] == ("kill-pane", "-t") and ";" not in c]
+        self.assertEqual(singles, [("kill-pane", "-t", "%2"), ("kill-pane", "-t", "%missing"), ("kill-pane", "-t", "%4")])
+
+    def test_hub_procs_keeps_ps_results_when_lsof_missing(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        r_fd, w_fd = os.pipe()
+        self.addCleanup(os.close, r_fd)
+        self.addCleanup(os.close, w_fd)
+
+        class FakeProc:
+            def __init__(self, out):
+                self._out = out
+                self.waited = False
+
+            def communicate(self, timeout=None):
+                self.waited = True
+                return self._out, ""
+
+        ps_proc = FakeProc("  100     1 S    fish\n  101   100 T    vim\n")
+
+        def fake_popen(argv, **kw):
+            if argv[0] == "lsof":
+                raise FileNotFoundError("lsof")
+            return ps_proc
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), \
+                patch.object(vtabs, "SOCKET", "/tmp/test-hubprocs"), \
+                patch.object(vtabs.subprocess, "Popen", fake_popen):
+            hp = vtabs.HubProcs(w_fd)
+            hp._scan({"100": "%1"})
+            data, mtime = hp.view(time.time())
+        self.assertTrue(ps_proc.waited)
+        self.assertGreater(mtime, 0)
+        self.assertEqual(data, {"%1": {"ports": [], "stopped": ["vim"]}})
+
+    def test_hub_client_coalesces_pending_frames_without_truncating_in_flight(self):
+        sent_chunks = []
+
+        class SlowSock:
+            def __init__(self):
+                self.allow = 0
+
+            def fileno(self):
+                return 99
+
+            def send(self, buf):
+                if self.allow <= 0:
+                    raise BlockingIOError()
+                n = min(len(buf), self.allow)
+                sent_chunks.append(bytes(buf[:n]))
+                self.allow -= n
+                return n
+
+        sock = SlowSock()
+        c = vtabs.HubClient(sock)
+        # Partially send frame 1 (5 of 10 bytes); queue frames 2 and 3 while stalled.
+        sock.allow = 5
+        self.assertTrue(c.queue(b"<FRAME_01>"))
+        self.assertTrue(c.queue(b"<FRAME_02>"))
+        self.assertTrue(c.queue(b"<FRAME_03>"))
+        # Drain everything: frame 1 must finish intact, frame 2 dropped, frame 3 delivered whole.
+        sock.allow = 100
+        self.assertTrue(c.flush())
+        self.assertEqual(b"".join(sent_chunks), b"<FRAME_01><FRAME_03>")
+
+    def test_hub_socket_path_uses_private_0700_dir_for_long_cache_paths(self):
+        long_cache = "/" + "a" * 95
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": long_cache}, clear=False), \
+                patch.object(vtabs, "SOCKET", "/tmp/test-long-sock"):
+            p = vtabs.hub_socket_path()
+            self.assertLess(len(os.fsencode(p)), 100)
+            st = p.parent.lstat()
+            self.assertEqual(st.st_uid, os.geteuid())
+            self.assertEqual(st.st_mode & 0o077, 0)
+
+    def test_process_popup_is_non_blocking_and_inherits_pane_context(self):
+        started = []
+        waited = []
+
+        class FakePopen:
+            def __init__(self, argv, **kw):
+                started.append((argv, kw.get("env")))
+
+            def wait(self):
+                waited.append(True)
+                return 0
+
+        with patch.object(vtabs, "SOCKET", "/tmp/test-popup-sock"), \
+                patch.object(vtabs, "_TMUX_PANE_CTX", "%77"), \
+                patch.object(vtabs.subprocess, "Popen", FakePopen):
+            vtabs.process_popup("%5")
+        time.sleep(0.05)
+        self.assertEqual(len(started), 1)
+        argv, env = started[0]
+        self.assertIn("display-popup", argv)
+        self.assertEqual(env["TMUX_PANE"], "%77")
+        self.assertEqual(env["TMUX"], "/tmp/test-popup-sock,0,0")
+        self.assertEqual(waited, [True])
+
+    def test_cells_and_clip_ascii_and_unicode_parity(self):
+        for s in ("", "hello", "1234567890", "✳ Task", "↳1 αβγ", "日本語test", "e\u0301clair"):
+            expected = sum(
+                0 if vtabs.unicodedata.combining(c)
+                else (2 if vtabs.unicodedata.east_asian_width(c) in "WF" else 1)
+                for c in s
+            )
+            self.assertEqual(vtabs.cells(s), expected, s)
+            for w in (0, 1, 3, 5, 20):
+                for ell in (False, True):
+                    c = vtabs.clip(s, w, ellipsis=ell)
+                    self.assertLessEqual(vtabs.cells(c), w, (s, w, ell, c))
 
     def test_click_uses_last_painted_rows(self):
         bar = vtabs.Sidebar("%0")

@@ -69,6 +69,27 @@ class InstallTests(unittest.TestCase):
         self.assertIn(" #{q:socket_path}'", calls[1][-1])
         self.assertNotIn('"#{socket_path}"', calls[1][-1])
 
+    def test_vtabs_sidebars_are_skipped(self):
+        calls = []
+
+        def run(*args):
+            calls.append(args)
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "%1:0:1:fish\n"
+                    "%2:0::exec python3 /h/.tmux/vtabs.py /s render\n"
+                    '%3:0::"exec /c/vtabs-pane-abc /h/.tmux/vtabs.py /s /c/h.sock /c/e.log py"\n'
+                    "%4:0::fish\n"
+                ),
+                stderr="",
+            )
+
+        with patch.object(module, "tmux", run):
+            module.install()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][3], "%4")
+
     def test_conf_hooks_shell_escape_socket(self):
         conf = (PATH.parent / "agent-status.conf").read_text()
         installs = [line for line in conf.splitlines() if "--install" in line]

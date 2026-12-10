@@ -65,14 +65,17 @@ sidebar's state as JSON on stdin and prints lines (SGR colours allowed), like
 Claude Code's statusline. Only the visible sidebar runs it, in the background,
 when the state changed or @vtabs-widget-interval seconds (default 30) passed.
 
-No daemon: the server-wide @vtabs-enabled option is the only state besides
-that width and the caches. A sidebar wakes on its window's wait-for channel ("vtabs-@N",
-signalled by hooks), polls once a second while visible, and sleeps otherwise.
+One hub per tmux server (`vtabs.py SOCKET hub`) polls tmux once (1 s while a
+sidebar is visible, 5 s when detached, plus immediate wake on `vtabs-wake` or
+client input) and pushes changed frames over a Unix socket to a tiny C pane
+client (`vtabs-pane`, with a pure-Python fallback when no C compiler is
+available). If the hub exits or restarts, pane clients stay open and reconnect
+automatically.
 
     vtabs.py SOCKET toggle            show/hide sidebars in every window
     vtabs.py SOCKET focus             show sidebars if hidden, focus this one
     vtabs.py SOCKET ensure [@WINDOW]  add sidebars where missing, if enabled
-    vtabs.py SOCKET refresh           wake every sidebar (windows added/closed)
+    vtabs.py SOCKET refresh           wake the hub (windows added/closed)
     vtabs.py SOCKET tidy              close windows left with only a sidebar
     vtabs.py SOCKET fit               restore sidebar width after a resize
     vtabs.py SOCKET latest            go to the latest blocked/error/unseen window
@@ -80,30 +83,79 @@ signalled by hooks), polls once a second while visible, and sleeps otherwise.
     vtabs.py SOCKET seen              mark finished turns on focused clients seen
     vtabs.py SOCKET adopt [@WINDOW]   take that sidebar's width for all (drag end)
     vtabs.py SOCKET find REF [--list] go to the agent pane that touched a PR/issue
-    vtabs.py SOCKET render            the sidebar program (runs in the pane)
+    vtabs.py SOCKET render            the sidebar program (execs thin pane client)
+    vtabs.py SOCKET hub               the per-server hub daemon (auto-started)
 
 SOCKET is the tmux socket path, or - to take it from $TMUX.
 """
 
 import fcntl
 import fnmatch
+import functools
 import hashlib
 import json
 import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import termios
+import threading
 import time
 import traceback
 import unicodedata
 from pathlib import Path
 
 SOCKET = ""
+
+
+def _find_tmux():
+    """Find the real tmux binary, bypassing our shell wrapper when present."""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        cand = os.path.join(d, "tmux")
+        if not (os.path.isfile(cand) and os.access(cand, os.X_OK)):
+            continue
+        try:
+            with open(cand, "rb") as f:
+                head = f.read(4096)
+            if head.startswith(b"#!") and (b"TMUX_STASH" in head or b"tmux wrapper" in head):
+                continue
+        except OSError:
+            continue
+        return cand
+    return "tmux"
+
+
+TMUX_BIN = _find_tmux()
+_SERVER_ID_CACHE = ("", "")
+_TMUX_PANE_CTX = None  # originating pane_id while hub handles a client's input
+
+
+def _tmux_env():
+    """Child env for tmux calls; preserves originating pane context in hub()."""
+    if _TMUX_PANE_CTX is None:
+        return None
+    env = os.environ.copy()
+    env["TMUX_PANE"] = _TMUX_PANE_CTX
+    if SOCKET:
+        env["TMUX"] = f"{SOCKET},0,0"
+    return env
+
+
+def _server_id():
+    global _SERVER_ID_CACHE
+    if _SERVER_ID_CACHE[0] != SOCKET:
+        _SERVER_ID_CACHE = (SOCKET, hashlib.sha1(SOCKET.encode()).hexdigest()[:8])
+    return _SERVER_ID_CACHE[1]
 SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "nu", "xonsh"}
 # Priority order and glyphs match the status-bar badge in agent-status.conf.
 BADGES = {
@@ -133,9 +185,11 @@ LOCAL_FIELDS = FIELDS + ["@agent-harness"]
 # double-quoted. Anything looser would match e.g. "nvim vtabs.py", and
 # sidebars get killed on toggle off.
 START = "exec python3 *vtabs.py * render"
+SHIM_START = "exec *vtabs-pane* *vtabs.py *"
 HAS_SIDEBAR = (
     "#{||:#{window_zoomed_flag},#{P:#{?#{||:#{@vtabs},#{||:"
-    f'#{{m:{START},#{{pane_start_command}}}},#{{m:"{START}",#{{pane_start_command}}}}'
+    f'#{{m:{START},#{{pane_start_command}}}},#{{||:#{{m:"{START}",#{{pane_start_command}}}},'
+    f'#{{||:#{{m:{SHIM_START},#{{pane_start_command}}}},#{{m:"{SHIM_START}",#{{pane_start_command}}}}}}}}'
     "}},1,}}}"
 )
 SEP = "\t"  # tmux escapes control chars in output, but not tab; titles cannot hold one
@@ -144,7 +198,8 @@ HOSTNAMES = {socket.gethostname(), socket.gethostname().split(".")[0]}
 
 def tmux(*args, check=False):
     result = subprocess.run(
-        ["tmux", "-S", SOCKET, *args], capture_output=True, text=True, timeout=5
+        [TMUX_BIN, "-S", SOCKET, *args],
+        capture_output=True, text=True, timeout=5, env=_tmux_env(),
     )
     if check and result.returncode:
         raise SystemExit(result.stderr.strip() or f"tmux {args[0]} failed")
@@ -161,6 +216,8 @@ BATCHED_OPTIONS = (
     "@vtabs-waiting-max",
     "@cc-7d",
     "@cc-7d-reset",
+    "@vtabs-enabled",
+    "@vtabs-suspended",
 )
 OPTION_TTL = 10
 _opt_cache = {}
@@ -250,7 +307,11 @@ def is_sidebar(pane):
     start = pane["pane_start_command"]
     if len(start) > 1 and start[0] == start[-1] == '"':
         start = start[1:-1]
-    return bool(pane["@vtabs"]) or fnmatch.fnmatchcase(start, START)
+    return (
+        bool(pane["@vtabs"])
+        or fnmatch.fnmatchcase(start, START)
+        or fnmatch.fnmatchcase(start, SHIM_START)
+    )
 
 
 def windows(panes, per_session=False):
@@ -275,7 +336,10 @@ def key(pane):
 # ---------------------------------------------------------------- cell widths
 
 
+@functools.lru_cache(maxsize=2048)
 def char_cells(char):
+    if ord(char) < 128:
+        return 1
     if unicodedata.combining(char):
         return 0
     return 2 if unicodedata.east_asian_width(char) in "WF" else 1
@@ -283,21 +347,32 @@ def char_cells(char):
 
 def cells(text):
     """Terminal columns `text` occupies (CJK and most emoji take two)."""
+    if text.isascii():
+        return len(text)
     return sum(char_cells(c) for c in text)
 
 
 def clip(text, width, ellipsis=False):
     """Cut `text` to at most `width` columns, ending in … if cut and asked."""
+    if width <= 0:
+        return ""
+    if text.isascii():
+        if len(text) <= width:
+            return text
+        return (text[: width - 1] + "…") if ellipsis else text[:width]
     if cells(text) <= width:
         return text
     room = width - 1 if ellipsis else width
-    out, used = "", 0
+    out, used = [], 0
     for char in text:
-        if used + char_cells(char) > room:
+        cw = char_cells(char)
+        if used + cw > room:
             break
-        out += char
-        used += char_cells(char)
-    return out + ("…" if ellipsis and width > 0 else "")
+        out.append(char)
+        used += cw
+    if ellipsis:
+        out.append("…")
+    return "".join(out)
 
 
 def pad(text, width):
@@ -882,8 +957,7 @@ class Procs:
 
     @staticmethod
     def path():
-        server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
-        return cache_dir() / f"procs-{server}.json"
+        return cache_dir() / f"procs-{_server_id()}.json"
 
     def collect(self):
         """Reap a finished or hung background scan (safe while hidden)."""
@@ -952,15 +1026,26 @@ class Procs:
 
 
 def process_popup(pane):
-    """The process tree of `pane` in a popup (process-tree.sh, prefix+P)."""
+    """The process tree of `pane` in a popup (process-tree.sh, prefix+P).
+    Launched asynchronously and reaped in a background thread so an open popup
+    never blocks the shared hub."""
     script = Path(__file__).with_name("process-tree.sh")
     if not script.exists():
         tmux("display-message", "vtabs: process-tree.sh not installed")
         return
-    tmux(
-        "display-popup", "-E", "-w", "90%", "-h", "85%", "-t", pane,
-        "-d", "#{pane_current_path}", f"{shlex.quote(str(script))} {shlex.quote(pane)}",
-    )  # fmt: skip
+    try:
+        proc = subprocess.Popen(
+            [
+                TMUX_BIN, "-S", SOCKET, "display-popup", "-E", "-w", "90%", "-h", "85%",
+                "-t", pane, "-d", "#{pane_current_path}",
+                f"{shlex.quote(str(script))} {shlex.quote(pane)}",
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=_tmux_env(),
+        )
+        threading.Thread(target=proc.wait, daemon=True).start()
+    except OSError:
+        note_error()
 
 
 REMOTE_SGR = {"live": "38;5;116", "lost": "38;5;244"}  # ssh window labels
@@ -1030,14 +1115,25 @@ def paint(rows, cols, focused):
             base = "48;5;236"
         else:
             base = ("48;5;31" if focused else "48;5;25") if selected else "48;5;233"
-        line = f"\x1b[0;{base}m"
+        parts = [f"\x1b[0;{base}m"]
         used = 0
         for text, sgr in segs:
-            text = clip(text, max(cols - used, 0))
-            used += cells(text)
-            line += f"\x1b[0;{base}{';' + sgr if sgr else ''}m{text}"
-        line += f"\x1b[0;{base}m" + " " * max(cols - used, 0)
-        lines.append(line)
+            rem = cols - used
+            if rem <= 0:
+                text = ""
+                w = 0
+            else:
+                w = len(text) if text.isascii() else cells(text)
+                if w > rem:
+                    text = clip(text, rem)
+                    w = len(text) if text.isascii() else cells(text)
+            used += w
+            parts.append(f"\x1b[0;{base};{sgr}m{text}" if sgr else f"\x1b[0;{base}m{text}")
+        if used < cols:
+            parts.append(f"\x1b[0;{base}m" + " " * (cols - used))
+        else:
+            parts.append(f"\x1b[0;{base}m")
+        lines.append("".join(parts))
     return "\x1b[H" + "\x1b[0m\r\n".join(lines) + "\x1b[0m\x1b[J"
 
 
@@ -1370,8 +1466,7 @@ def heal(panes, now):
     HEAL_RETRY instead.
     """
     missing = set(missing_sidebars(panes))
-    server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
-    stamp = cache_dir() / f"heal-{server}"
+    stamp = cache_dir() / f"heal-{_server_id()}"
     if not missing:
         try:  # healed: a later loss of the same windows is a new one
             st = stamp.stat()
@@ -1908,17 +2003,28 @@ def parse_remote(text, host):
     return panes, clients
 
 
+_REMOTE_PARSE_CACHE = {}  # (path_str, host) -> (ino, mtime_ns, size, (panes, clients))
+
+
 def load_remote(host, now, ckey=None, stale_ok=False, clients=False):
     """The host's cached panes (marked remote), or None if missing or stale;
     with clients, (panes, clients)."""
     path = cache_dir() / f"remote-{ckey or host}.tsv"
     try:
-        if not stale_ok and now - path.stat().st_mtime > REMOTE_STALE:
+        st = path.stat()
+        if not stale_ok and now - st.st_mtime > REMOTE_STALE:
             return (None, []) if clients else None
-        text = path.read_text()
+        ck = (str(path), host)
+        cached = _REMOTE_PARSE_CACHE.get(ck)
+        if cached and cached[:3] == (st.st_ino, st.st_mtime_ns, st.st_size):
+            found = cached[3]
+        else:
+            found = parse_remote(path.read_text(), host)
+            if len(_REMOTE_PARSE_CACHE) > 64:
+                _REMOTE_PARSE_CACHE.clear()
+            _REMOTE_PARSE_CACHE[ck] = (st.st_ino, st.st_mtime_ns, st.st_size, found)
     except OSError:
         return (None, []) if clients else None
-    found = parse_remote(text, host)
     return found if clients else found[0]
 
 
@@ -2192,8 +2298,7 @@ def sweep_parts(older=300):
 def lost_path(pane, at):
     """Where a disconnected pane's tree is kept: per server, pane and sighting,
     named like a host cache so load_remote() reads it."""
-    server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
-    return cache_dir() / f"remote-lost-{server}-{pane.lstrip('%')}-{at}.tsv"
+    return cache_dir() / f"remote-lost-{_server_id()}-{pane.lstrip('%')}-{at}.tsv"
 
 
 def snapshot_tree(ckey, pane, at):
@@ -2285,6 +2390,7 @@ class Widget:
         self.sig = None
         self.started = 0.0
         self.started_at = 0.0
+        self._lines_cache = None  # (path_str, ino, mtime_ns, size, cols, lines)
 
     def command(self):
         cmd = cached_option("@vtabs-widget")
@@ -2297,8 +2403,7 @@ class Widget:
 
     def path(self):
         """One per tmux server."""
-        server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
-        return cache_dir() / f"widget-{server}.txt"
+        return cache_dir() / f"widget-{_server_id()}.txt"
 
     def collect(self):
         """Reap a finished or timed-out widget run (safe while hidden).
@@ -2396,11 +2501,18 @@ class Widget:
     def lines(self, cols):
         if self.command() is None:
             return []
+        path = self.path()
         try:
-            text = self.path().read_text(errors="replace")
+            st = path.stat()
+            ck = (str(path), st.st_ino, st.st_mtime_ns, st.st_size, cols)
+            if self._lines_cache is not None and self._lines_cache[:5] == ck:
+                return self._lines_cache[5]
+            text = path.read_text(errors="replace")
         except OSError:
             return []
-        return [sgr_segments(" " + line, cols) for line in text.splitlines()[:6]]
+        parsed = [sgr_segments(" " + line, cols) for line in text.splitlines()[:6]]
+        self._lines_cache = (*ck, parsed)
+        return parsed
 
 
 SGR = re.compile(r"\x1b\[([0-9;]*)m")
@@ -2469,6 +2581,9 @@ def widget_state(panes, me, remotes, now):
 SHARED_FRESH = 10  # seconds a visible sidebar's published remotes stay usable
 
 
+_SHARED_READ_CACHE = None  # (path_str, ino, mtime_ns, size, found)
+
+
 class Shared:
     """What the visible sidebar knows that every sidebar shows.
 
@@ -2488,35 +2603,54 @@ class Shared:
 
     @staticmethod
     def path():
-        server = hashlib.sha1(SOCKET.encode()).hexdigest()[:8]
-        return cache_dir() / f"remotes-{server}.json"
+        return cache_dir() / f"remotes-{_server_id()}.json"
 
     @classmethod
     def read(cls, now):
         """The published remotes, or None if no sidebar is visible to keep
         them current."""
+        global _SHARED_READ_CACHE
         try:
             path = cls.path()
-            if now - path.stat().st_mtime > SHARED_FRESH:
+            st = path.stat()
+            if now - st.st_mtime > SHARED_FRESH:
                 return None
+            ck = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+            if _SHARED_READ_CACHE is not None and _SHARED_READ_CACHE[:4] == ck:
+                return _SHARED_READ_CACHE[4]
             found = json.loads(path.read_text())
         except (OSError, ValueError):
             return None
         for info in found.values():  # JSON made the ssh args a list
             if info.get("conn") is not None:
                 info["conn"] = tuple(info["conn"])
+        _SHARED_READ_CACHE = (*ck, found)
         return found
 
-    def publish(self, bar, now):
-        data = json.dumps(bar.remotes, sort_keys=True)
+    def publish_remotes(self, remotes):
+        """Write remotes to the shared cache only when changed; otherwise bump mtime."""
+        data = json.dumps(remotes, sort_keys=True)
         mono = time.monotonic()
-        if data != self.written or mono - self.written_at > SHARED_FRESH / 2:
-            path = self.path()
+        path = self.path()
+        if data != self.written:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
             tmp.write_text(data)
             os.replace(tmp, path)
             self.written, self.written_at = data, mono
+        elif mono - self.written_at > SHARED_FRESH / 2:
+            try:
+                os.utime(path, None)
+                self.written_at = mono
+            except OSError:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
+                tmp.write_text(data)
+                os.replace(tmp, path)
+                self.written, self.written_at = data, mono
+
+    def publish(self, bar, now):
+        self.publish_remotes(bar.remotes)
         sig = shown_signature(bar.panes, bar.remotes, bar.widget, bar.procs, now)
         if sig != self.sig:
             if self.sig is not None:
@@ -2539,14 +2673,17 @@ def shown_signature(panes, remotes, widget, procs, now):
             ))  # fmt: skip
     remote = {}
     for wid, info in sorted(remotes.items()):
+        shown_sess = info["session"]
         rows = [
             (p["session_name"], p["window_id"], p["window_index"], p["window_active"],
-             pane_label(p), state_of(p), age(p.get("@agent-state-since", ""), now), harness(p),
-             shown_ref(p))
-            for p in info.get("panes") or [] if not p["sidebar"]
+             p.get("pane_active", ""), pane_label(p), state_of(p),
+             age(p.get("@agent-state-since", ""), now), harness(p), shown_ref(p))
+            for p in info.get("panes") or []
+            if not p["sidebar"] and p["session_name"] == shown_sess
         ]  # fmt: skip
-        remote[wid] = (info["host"], info["session"], info.get("lost"), info.get("failed"), rows)
-    return json.dumps([wins, remote, widget, procs], sort_keys=True, default=str)
+        remote[wid] = (info["host"], shown_sess, info.get("lost"), info.get("failed"), rows)
+    elsewhere = remote_elsewhere(remotes)
+    return json.dumps([wins, remote, elsewhere, widget, procs], sort_keys=True, default=str)
 
 
 def wake_others(panes, own_window):
@@ -2558,20 +2695,1055 @@ def wake_others(panes, own_window):
         tmux(*args[:-1])
 
 
-def render():
-    pane = os.environ["TMUX_PANE"]
-    if not enabled() and not option("@vtabs-suspended"):
-        tmux("kill-pane", "-t", pane)  # e.g. restored by resurrect after a toggle off
+# ---------------------------------------------------------------- hub & pane shim
+
+# Tiny POSIX C pane client (~0.7 MB RSS vs ~25 MB per Python interpreter).
+# Holds the pane's PTY open, puts it in raw/mouse/focus mode, relays stdin and
+# SIGWINCH to the single per-server `vtabs.py hub` over a Unix socket, writes
+# rendered ANSI frames straight to stdout, logs SIGHUP/SIGTERM to
+# sidebar-exits.log, and auto-reconnects (spawning a fresh hub) if the hub
+# restarts. Falls back to pure Python if no C compiler is available.
+PANE_SHIM_C = r"""
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_exit_sig = 0;
+static int g_winch_w = -1;
+
+static void on_exit_sig(int sig) {
+    g_exit_sig = sig;
+}
+
+static void on_winch(int sig) {
+    (void)sig;
+    if (g_winch_w >= 0) {
+        char b = 1;
+        ssize_t r = write(g_winch_w, &b, 1);
+        (void)r;
+    }
+}
+
+static double mono_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return (double)time(NULL);
+}
+
+static int write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        if (g_exit_sig) return -1;
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, 200);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static void log_exit(const char *exit_log, const char *pane, int sig) {
+    if (!exit_log || !exit_log[0]) return;
+    char lock_path[1024];
+    const char *slash = strrchr(exit_log, '/');
+    if (slash && (size_t)(slash - exit_log) < sizeof(lock_path) - 32) {
+        size_t dlen = (size_t)(slash - exit_log);
+        memcpy(lock_path, exit_log, dlen);
+        memcpy(lock_path + dlen, "/sidebar-exits.lock", 20);
+    } else {
+        snprintf(lock_path, sizeof(lock_path), "sidebar-exits.lock");
+    }
+    int lfd = open(lock_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (lfd >= 0) {
+        for (int i = 0; i < 20; i++) {
+            if (flock(lfd, LOCK_EX | LOCK_NB) == 0) break;
+            usleep(10000);
+        }
+    }
+    int fd = open(exit_log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        time_t now = time(NULL);
+        struct tm tm_now;
+        localtime_r(&now, &tm_now);
+        char ts[32];
+        strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+        const char *sname = sig == SIGHUP ? "SIGHUP" : (sig == SIGTERM ? "SIGTERM" : "SIGNAL");
+        char line[256];
+        int len = snprintf(line, sizeof(line), "%s %s pid=%ld signal %s\n",
+                           ts, pane, (long)getpid(), sname);
+        if (len > 0) {
+            ssize_t r = write(fd, line, (size_t)len);
+            (void)r;
+        }
+        close(fd);
+    }
+    if (lfd >= 0) {
+        flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+}
+
+static void get_size(int *cols, int *rows) {
+    struct winsize ws;
+    if (ioctl(0, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        *cols = ws.ws_col;
+        *rows = ws.ws_row;
+    } else {
+        *cols = 32;
+        *rows = 24;
+    }
+}
+
+static void spawn_hub(const char *py, const char *vtabs_py, const char *tmux_sock) {
+    pid_t p1 = fork();
+    if (p1 < 0) return;
+    if (p1 == 0) {
+        setsid();
+        pid_t p2 = fork();
+        if (p2 == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, 0);
+                dup2(dn, 1);
+                dup2(dn, 2);
+                if (dn > 2) close(dn);
+            }
+            execlp(py, py, vtabs_py, tmux_sock, "hub", (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int st;
+    while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+}
+
+static int try_connect(const char *hub_sock) {
+    struct stat st;
+    if (lstat(hub_sock, &st) != 0 || !S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) {
+        return -1;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(hub_sock) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    strncpy(addr.sun_path, hub_sock, sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    return fd;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 6) return 2;
+    const char *vtabs_py = argv[1];
+    const char *tmux_sock = argv[2];
+    const char *hub_sock = argv[3];
+    const char *exit_log = argv[4];
+    const char *py_exe = argv[5];
+    const char *pane = getenv("TMUX_PANE");
+    if (!pane || !pane[0]) return 1;
+
+    int wpipe[2];
+    if (pipe(wpipe) != 0) return 1;
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(wpipe[i], F_GETFL, 0);
+        if (fl >= 0) fcntl(wpipe[i], F_SETFL, fl | O_NONBLOCK);
+        fcntl(wpipe[i], F_SETFD, FD_CLOEXEC);
+    }
+    g_winch_w = wpipe[1];
+
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_exit_sig;
+    sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sa.sa_handler = on_winch;
+    sigaction(SIGWINCH, &sa, NULL);
+
+    static const char init_seq[] =
+        "\x1b]2;vtabs\x1b\\\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[2J";
+    write_all(1, init_seq, sizeof(init_seq) - 1);
+
+    struct termios attrs;
+    if (tcgetattr(0, &attrs) == 0) {
+        attrs.c_lflag &= (tcflag_t)~(ECHO | ICANON | ISIG);
+        tcsetattr(0, TCSANOW, &attrs);
+    }
+    int fl0 = fcntl(0, F_GETFL, 0);
+    if (fl0 >= 0) fcntl(0, F_SETFL, fl0 | O_NONBLOCK);
+
+    int hub_fd = -1;
+    double last_spawn = -10.0;
+    int retry_ms = 25;
+    int connect_tries = 0;
+    char buf[16384];
+
+    for (;;) {
+        if (g_exit_sig) {
+            log_exit(exit_log, pane, g_exit_sig);
+            _exit(128 + g_exit_sig);
+        }
+        if (hub_fd < 0) {
+            hub_fd = try_connect(hub_sock);
+            if (hub_fd >= 0) {
+                retry_ms = 25;
+                connect_tries = 0;
+                int cols, rows;
+                get_size(&cols, &rows);
+                char hello[128];
+                int n = snprintf(hello, sizeof(hello), "P %s %d %d\n", pane, cols, rows);
+                if (n <= 0 || write_all(hub_fd, hello, (size_t)n) < 0) {
+                    close(hub_fd);
+                    hub_fd = -1;
+                }
+            } else {
+                /* Wait briefly on startup before spawning a hub: ensure() already
+                   started one, so 20+ newly split panes avoid racing to boot 20 Pythons. */
+                connect_tries++;
+                double now = mono_now();
+                if (connect_tries >= 4 && now - last_spawn >= 1.0) {
+                    last_spawn = now;
+                    spawn_hub(py_exe, vtabs_py, tmux_sock);
+                }
+                struct pollfd pfds[2] = {
+                    { .fd = 0, .events = POLLIN, .revents = 0 },
+                    { .fd = wpipe[0], .events = POLLIN, .revents = 0 },
+                };
+                int pr = poll(pfds, 2, retry_ms);
+                if (retry_ms < 250) retry_ms = retry_ms < 50 ? 50 : retry_ms * 2;
+                if (pr > 0) {
+                    if (pfds[0].revents & (POLLIN | POLLHUP)) {
+                        ssize_t r = read(0, buf, sizeof(buf));
+                        if (r == 0) _exit(0);
+                    }
+                    if (pfds[1].revents & POLLIN) {
+                        ssize_t r = read(wpipe[0], buf, sizeof(buf));
+                        (void)r;
+                    }
+                }
+                continue;
+            }
+        }
+
+        struct pollfd pfds[3] = {
+            { .fd = 0, .events = POLLIN, .revents = 0 },
+            { .fd = wpipe[0], .events = POLLIN, .revents = 0 },
+            { .fd = hub_fd, .events = POLLIN, .revents = 0 },
+        };
+        int pr = poll(pfds, 3, 2000);
+        if (g_exit_sig) {
+            log_exit(exit_log, pane, g_exit_sig);
+            _exit(128 + g_exit_sig);
+        }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+
+        if (pfds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
+            for (;;) {
+                ssize_t n = read(hub_fd, buf, sizeof(buf));
+                if (n > 0) {
+                    char *eot = memchr(buf, 4, (size_t)n);
+                    if (eot) {
+                        if (eot > buf) write_all(1, buf, (size_t)(eot - buf));
+                        _exit(0);
+                    }
+                    write_all(1, buf, (size_t)n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                close(hub_fd);
+                hub_fd = -1;
+                break;
+            }
+        }
+        if (pfds[0].revents & (POLLIN | POLLHUP)) {
+            for (;;) {
+                ssize_t n = read(0, buf, 4096);
+                if (n > 0) {
+                    if (hub_fd >= 0) {
+                        char hdr[32];
+                        int hlen = snprintf(hdr, sizeof(hdr), "I %zd\n", n);
+                        if (hlen <= 0 || write_all(hub_fd, hdr, (size_t)hlen) < 0 ||
+                            write_all(hub_fd, buf, (size_t)n) < 0) {
+                            close(hub_fd);
+                            hub_fd = -1;
+                        }
+                    }
+                    continue;
+                }
+                if (n == 0) _exit(0);
+                if (errno == EINTR) continue;
+                break;
+            }
+        }
+        if (pfds[1].revents & POLLIN) {
+            while (read(wpipe[0], buf, sizeof(buf)) > 0) {}
+            if (hub_fd >= 0) {
+                int cols, rows;
+                get_size(&cols, &rows);
+                char msg[64];
+                int mlen = snprintf(msg, sizeof(msg), "R %d %d\n", cols, rows);
+                if (mlen <= 0 || write_all(hub_fd, msg, (size_t)mlen) < 0) {
+                    close(hub_fd);
+                    hub_fd = -1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+"""
+_PANE_SHIM_HASH = hashlib.sha1(PANE_SHIM_C.encode()).hexdigest()[:10]
+
+
+def _ensure_private_dir(path):
+    """Ensure `path` exists as a mode-0700 directory owned by this user; else None."""
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = path.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            return None
+        if st.st_mode & 0o077:
+            os.chmod(path, 0o700)
+            st = path.lstat()
+            if st.st_mode & 0o077:
+                return None
+        return path
+    except OSError:
+        return None
+
+
+def hub_socket_path():
+    """Unix socket path for the per-server vtabs hub (respecting sun_path limit
+    and never placing a socket directly in a world-writable temp dir)."""
+    path = cache_dir() / f"hub-{_server_id()}.sock"
+    if len(os.fsencode(path)) < 100:
+        return path
+    digest = hashlib.sha1(os.fsencode(path)).hexdigest()[:12]
+    uid = os.geteuid()
+    candidates = []
+    if xdg_rt := os.environ.get("XDG_RUNTIME_DIR"):
+        candidates.append(Path(xdg_rt) / "tmux-vtabs")
+    candidates.append(Path(tempfile.gettempdir()) / f"tmux-vtabs-{uid}")
+    candidates.append(Path("/tmp") / f"tmux-vtabs-{uid}")
+    for base in candidates:
+        cand = base / f"h-{digest}.sock"
+        if len(os.fsencode(cand)) < 100 and _ensure_private_dir(base) is not None:
+            return cand
+    return path
+
+
+def pane_shim_path():
+    """Compile and cache the tiny C pane client once per cache_dir; None if no cc."""
+    if os.environ.get("VTABS_NO_SHIM") == "1":
+        return None
+    directory = cache_dir()
+    binary = directory / f"vtabs-pane-{_PANE_SHIM_HASH}"
+    if binary.is_file() and os.access(binary, os.X_OK):
+        return binary
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if not cc:
+        return None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        src = directory / f"vtabs-pane-{_PANE_SHIM_HASH}.{os.getpid()}.c"
+        tmp = directory / f"vtabs-pane-{_PANE_SHIM_HASH}.{os.getpid()}.tmp"
+        src.write_text(PANE_SHIM_C)
+        try:
+            res = subprocess.run(
+                [cc, "-O2", "-o", str(tmp), str(src)],
+                capture_output=True, text=True, timeout=20,
+            )
+            if res.returncode != 0:
+                tmp.unlink(missing_ok=True)
+                return None
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, binary)
+            for old in directory.glob("vtabs-pane-*"):
+                if old != binary and not old.name.endswith((".c", ".tmp")):
+                    old.unlink(missing_ok=True)
+            return binary
+        finally:
+            src.unlink(missing_ok=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _owned_socket(path):
+    """True only if `path` is a Unix socket owned by this user."""
+    try:
+        st = Path(path).lstat()
+        return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.geteuid()
+    except OSError:
+        return False
+
+
+def wake_hub():
+    """Poke the running hub over its Unix socket; True if delivered."""
+    sock_path = hub_socket_path()
+    if not _owned_socket(sock_path):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.2)
+        s.connect(str(sock_path))
+        s.sendall(b"W\n")
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def ensure_hub():
+    """Start the per-server hub in the background if it is not already listening."""
+    if wake_hub():
         return
-    tmux(
-        "set-option", "-p", "-t", pane, "@vtabs", "1", ";",
-        "set-option", "-p", "-t", pane, "window-style", "bg=colour233", ";",
-        "set-option", "-p", "-t", pane, "window-active-style", "bg=colour233",
-    )  # fmt: skip
-    out = sys.stdout
-    # Title marks the pane for resurrect; hide cursor; no autowrap; SGR mouse
-    # and focus reports so clicks and focus changes reach this process.
-    out.write("\x1b]2;vtabs\x1b\\\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[2J")
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), SOCKET, "hub"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+class HubProcs:
+    """In-process background thread running ps + lsof in parallel (no Python startup
+    and no extra `tmux list-panes` call)."""
+
+    def __init__(self, wake_fd):
+        self.wake_fd = wake_fd
+        self.lock = threading.Lock()
+        self.running = False
+        self.started = -1e9
+        self.mtime = 0.0
+        self.data = {}
+
+    def maybe_run(self, panes):
+        now = time.monotonic()
+        with self.lock:
+            if self.running or now - self.started < PROC_EVERY:
+                return
+            self.running = True
+            self.started = now
+        pane_map = {p["pane_pid"]: p["pane_id"] for p in panes if p.get("pane_pid")}
+        t = threading.Thread(target=self._scan, args=(pane_map,), daemon=True)
+        t.start()
+
+    def _scan(self, pane_map):
+        def start(argv):
+            try:
+                return subprocess.Popen(
+                    argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                )
+            except OSError:
+                return None
+
+        def finish(proc):
+            if proc is None:
+                return ""
+            try:
+                out, _ = proc.communicate(timeout=10)
+                return out
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                return ""
+            except OSError:
+                return ""
+
+        try:
+            ps_p = start(["ps", "-ax", "-o", "pid=,ppid=,stat=,args="])
+            lsof_p = start(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"])
+            ps_out = finish(ps_p)
+            lsof_out = finish(lsof_p)
+            found = pane_procs(ps_out, lsof_out, pane_map)
+            path = Procs.path()
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
+                tmp.write_text(json.dumps(found))
+                os.replace(tmp, path)
+            except OSError:
+                pass
+            with self.lock:
+                self.data = found
+                self.mtime = time.time()
+            try:
+                os.write(self.wake_fd, b"p")
+            except OSError:
+                pass
+        except Exception:
+            note_error()
+        finally:
+            with self.lock:
+                self.running = False
+
+    def view(self, now):
+        with self.lock:
+            if self.mtime and now - self.mtime <= PROC_STALE:
+                return self.data, self.mtime
+            return {}, 0.0
+
+
+class HubClient:
+    """One connected sidebar pane client managed by the hub."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.fd = sock.fileno()
+        self.pane_id = None
+        self.cols = 32
+        self.rows = 24
+        self.bar = None
+        self.inbuf = bytearray()
+        self.want_bytes = 0
+        self.outbuf = bytearray()
+        self.next_frame = None
+        self.last_frame = None
+        self.last_me_key = None
+        self.pending_since = 0.0
+        self.styled = False
+
+    def queue(self, payload):
+        """Non-blocking send of a complete frame. Never truncates an in-flight
+        frame mid-sequence: if a previous frame is still draining, replaces the
+        single pending next-frame slot so stale frames coalesce at a boundary."""
+        if not self.outbuf:
+            self.outbuf.extend(payload)
+        else:
+            self.next_frame = payload
+        return self.flush()
+
+    def flush(self):
+        while self.outbuf or self.next_frame is not None:
+            if not self.outbuf:
+                self.outbuf.extend(self.next_frame)
+                self.next_frame = None
+            try:
+                sent = self.sock.send(self.outbuf)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if sent <= 0:
+                return False
+            del self.outbuf[:sent]
+        return True
+
+
+def hub():
+    """Single per-tmux-server daemon that polls tmux once and pushes frames
+    to all thin sidebar pane clients over a Unix domain socket."""
+    global _TMUX_PANE_CTX
+    cache_dir().mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir() / f"hub-{_server_id()}.lock"
+    lock_fh = open(lock_path, "a")
+    try:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_fh.close()
+        return
+
+    sock_path = hub_socket_path()
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        sock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.setblocking(False)
+    try:
+        server.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        server.listen(128)
+    except OSError:
+        server.close()
+        lock_fh.close()
+        return
+
+    stop = False
+
+    def on_stop(_sig, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    # Never let whichever pane spawned the hub bias client resolution for other sessions.
+    os.environ.pop("TMUX_PANE", None)
+
+    wake_r, wake_w = os.pipe()
+    for fd in (wake_r, wake_w):
+        fcntl.fcntl(fd, fcntl.F_SETFL, os.O_NONBLOCK)
+
+    remotes = Remotes()
+    widget = Widget()
+    common = Shared()
+    scan = HubProcs(wake_w)
+    at_shell = {}
+    watching = False
+    clients = {}  # fd -> HubClient
+    panes = []
+    remotes_view = {}
+    procs_data = {}
+    last_shared_sig = None
+    last_sweep = time.monotonic()
+    empty_since = None
+    waiter = None
+    waiter_retry_at = 0.0
+    any_visible = True
+    poll_now = True
+    next_poll = 0.0
+
+    def start_waiter():
+        nonlocal waiter, waiter_retry_at
+        if waiter is not None and waiter.poll() is None:
+            return
+        if time.monotonic() < waiter_retry_at:
+            return
+        try:
+            waiter = subprocess.Popen(
+                [TMUX_BIN, "-S", SOCKET, "wait-for", "vtabs-wake"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            waiter = None
+            waiter_retry_at = time.monotonic() + 2.0
+
+    def drop_client(fd):
+        c = clients.pop(fd, None)
+        if c:
+            try:
+                c.sock.close()
+            except OSError:
+                pass
+
+    def refresh_snapshot():
+        """Fetch panes once; returns True if server alive, False if server gone."""
+        nonlocal panes
+        try:
+            panes = snapshot()
+            return True
+        except subprocess.TimeoutExpired:
+            note_error()
+            return True
+        except SystemExit as e:
+            if server_gone(str(e)):
+                return False
+            note_error()
+            return True
+        except Exception:
+            note_error()
+            return True
+
+    def style_new_clients():
+        unstyled = [c for c in clients.values() if c.pane_id and not c.styled]
+        if not unstyled:
+            return
+        refresh_options(force=True)
+        is_on = cached_option("@vtabs-enabled") == "on" or bool(cached_option("@vtabs-suspended"))
+        if not is_on:
+            kill_args = []
+            for c in list(unstyled):
+                c.queue(b"\x04")
+                kill_args += ["kill-pane", "-t", c.pane_id, ";"]
+                c.styled = True
+            if kill_args:
+                try:
+                    tmux(*kill_args[:-1])
+                except Exception:
+                    pass
+            return
+        cmds = []
+        for c in unstyled:
+            p = c.pane_id
+            cmds.extend([
+                ("set-option", "-p", "-t", p, "@vtabs", "1"),
+                ("set-option", "-p", "-t", p, "window-style", "bg=colour233"),
+                ("set-option", "-p", "-t", p, "window-active-style", "bg=colour233"),
+            ])
+            c.styled = True
+        if cmds:
+            try:
+                _tmux_batch(cmds)
+            except Exception:
+                for c in unstyled:
+                    c.styled = False
+                note_error()
+
+    def handle_input(c, data):
+        global _TMUX_PANE_CTX
+        nonlocal poll_now
+        if c.bar is None:
+            return
+        prev_ctx = _TMUX_PANE_CTX
+        _TMUX_PANE_CTX = c.pane_id
+        try:
+            if not panes or c.bar.me is None:
+                refresh_snapshot()
+                c.bar.panes = panes
+                c.bar.me = own_record(panes, c.pane_id)
+                c.bar.remotes = remotes_view
+                c.bar.procs = procs_data
+                c.bar.widget = widget.lines(max(c.cols - 1, 1))
+            if c.bar.me is None:
+                return
+            c.bar.keys(data)
+            c.pending_since = time.monotonic() if c.bar.pending.endswith(b"\x1b") else 0.0
+            if not c.bar.pending:
+                poll_now = True
+        except Exception:
+            c.bar.pending = b""
+            c.pending_since = 0.0
+            note_error()
+        finally:
+            _TMUX_PANE_CTX = prev_ctx
+
+    def process_client_buf(c):
+        nonlocal poll_now
+        while True:
+            if c.want_bytes > 0:
+                if len(c.inbuf) < c.want_bytes:
+                    return True
+                data = bytes(c.inbuf[: c.want_bytes])
+                del c.inbuf[: c.want_bytes]
+                c.want_bytes = 0
+                handle_input(c, data)
+                continue
+            nl = c.inbuf.find(b"\n")
+            if nl < 0:
+                if len(c.inbuf) > 65536:
+                    return False
+                return True
+            line = bytes(c.inbuf[:nl]).decode("utf-8", errors="replace").strip()
+            del c.inbuf[: nl + 1]
+            if not line:
+                continue
+            if line == "W":
+                poll_now = True
+                return False  # one-shot wake ping
+            parts = line.split()
+            tag = parts[0]
+            if tag == "P" and len(parts) >= 4:
+                c.pane_id = parts[1]
+                c.cols = int(parts[2]) if parts[2].isdigit() else 32
+                c.rows = int(parts[3]) if parts[3].isdigit() else 24
+                c.bar = Sidebar(c.pane_id)
+                c.last_frame = None
+                c.last_me_key = None
+                poll_now = True
+            elif tag == "R" and len(parts) >= 3:
+                if parts[1].isdigit():
+                    c.cols = int(parts[1])
+                if parts[2].isdigit():
+                    c.rows = int(parts[2])
+                c.last_frame = None
+                poll_now = True
+            elif tag == "I" and len(parts) >= 2 and parts[1].isdigit():
+                n = int(parts[1])
+                if 0 < n <= 65536:
+                    c.want_bytes = n
+                else:
+                    return False
+
+    try:
+        start_waiter()
+        while not stop:
+            now_mono = time.monotonic()
+            # Flush any pending lone Escape after 50 ms.
+            for c in list(clients.values()):
+                if c.bar and c.bar.pending and c.pending_since and now_mono - c.pending_since >= 0.05:
+                    prev_ctx = _TMUX_PANE_CTX
+                    _TMUX_PANE_CTX = c.pane_id
+                    try:
+                        c.bar.keys(b"", flush=True)
+                    except Exception:
+                        c.bar.pending = b""
+                        note_error()
+                    finally:
+                        _TMUX_PANE_CTX = prev_ctx
+                    c.pending_since = 0.0
+                    poll_now = True
+
+            if poll_now or now_mono >= next_poll:
+                poll_now = False
+                try:
+                    style_new_clients()
+                    if not refresh_snapshot():
+                        break
+                    now = int(time.time())
+                    registered = [c for c in clients.values() if c.pane_id]
+                    refresh_options(force=not registered)
+                    is_enabled = (
+                        cached_option("@vtabs-enabled") == "on"
+                        or bool(cached_option("@vtabs-suspended"))
+                    )
+                    if not registered:
+                        if not is_enabled or not any(p["sidebar"] for p in panes):
+                            if empty_since is None:
+                                empty_since = now_mono
+                            if not is_enabled or now_mono - empty_since > 10.0:
+                                break
+                        else:
+                            empty_since = None
+                    else:
+                        empty_since = None
+
+                    any_visible = any(
+                        p["sidebar"] and p["window_active"] == "1" and p["session_attached"] != "0"
+                        for p in panes
+                    )
+                    if any_visible:
+                        mark_seen(panes)
+                    try:
+                        if any_visible:
+                            remotes.discover(panes)
+                            remotes.poll()
+                            remotes_view = remotes.view(panes, now)
+                            common.publish_remotes(remotes_view)
+                        else:
+                            remotes.collect()
+                    except Exception:
+                        note_error()
+                    try:
+                        if any_visible:
+                            vis_me = next(
+                                (p for p in panes if p["sidebar"] and p["window_active"] == "1" and p["session_attached"] != "0"),
+                                None,
+                            )
+                            if vis_me is not None:
+                                state = widget_state(panes, vis_me, remotes_view, now)
+                                wsig = json.dumps([state["windows"], state["width"]], sort_keys=True)
+                                widget.maybe_run(state, wsig)
+                        else:
+                            widget.collect()
+                    except Exception:
+                        note_error()
+                    try:
+                        if any_visible:
+                            scan.maybe_run(panes)
+                        procs_data, procs_mtime = scan.view(now)
+                    except Exception:
+                        note_error()
+                        procs_mtime = 0.0
+                    try:
+                        if any_visible:
+                            if not watching:
+                                at_shell.clear()
+                            clear_stale(panes, now, at_shell, procs_data, procs_mtime)
+                        watching = any_visible
+                    except Exception:
+                        note_error()
+                    try:
+                        if is_enabled:
+                            heal(panes, now)
+                        if any_visible and now_mono - last_sweep > 300:
+                            last_sweep = now_mono
+                            sweep_parts()
+                    except Exception:
+                        note_error()
+
+                    # Render only clients whose inputs actually changed.
+                    pane_by_id = {}
+                    for p in panes:
+                        pid = p["pane_id"]
+                        prev = pane_by_id.get(pid)
+                        if prev is None or (p["window_active"] == "1", p["session_attached"] != "0") > (
+                            prev["window_active"] == "1", prev["session_attached"] != "0"
+                        ):
+                            pane_by_id[pid] = p
+
+                    wlines_cache = {}
+
+                    def wlines_for(cols):
+                        key_w = max(cols - 1, 1)
+                        if key_w not in wlines_cache:
+                            wlines_cache[key_w] = widget.lines(key_w)
+                        return wlines_cache[key_w]
+
+                    sample_cols = max((c.cols for c in registered), default=32)
+                    shared_sig = shown_signature(
+                        panes, remotes_view, wlines_for(sample_cols), procs_data, now
+                    )
+                    sig_changed = shared_sig != last_shared_sig
+
+                    for c in list(registered):
+                        me = pane_by_id.get(c.pane_id)
+                        if me is None:
+                            continue
+                        c.bar.panes = panes
+                        c.bar.me = me
+                        c.bar.remotes = remotes_view
+                        c.bar.procs = procs_data
+                        cols, rows_h = c.bar.size()
+                        c.cols, c.rows = cols, rows_h
+                        wlines = wlines_for(cols)
+                        c.bar.widget = wlines
+                        vis = c.bar.visible()
+                        foc = c.bar.focused()
+                        me_key = (me["session_id"], me["window_id"], cols, rows_h, vis, foc)
+                        if c.last_frame is not None and not sig_changed and me_key == c.last_me_key:
+                            continue
+                        rows = build(
+                            panes, me, cols, rows_h, foc, now, remotes_view, wlines, procs_data,
+                            hidden=not vis,
+                        )
+                        c.bar.last_rows = rows
+                        frame = paint(rows, cols, foc)
+                        c.last_me_key = me_key
+                        if frame != c.last_frame:
+                            payload = ("\x1b[?2026h" + frame + "\x1b[?2026l").encode()
+                            c.last_frame = frame
+                            if not c.queue(payload):
+                                drop_client(c.fd)
+                                continue
+                    last_shared_sig = shared_sig
+                except Exception:
+                    note_error()
+                next_poll = time.monotonic() + (1.0 if any_visible else 5.0)
+
+            start_waiter()
+            has_esc = any(c.bar and c.bar.pending.endswith(b"\x1b") for c in clients.values())
+            timeout = 0.05 if has_esc else max(0.02, next_poll - time.monotonic())
+            rlist = [server, wake_r]
+            if waiter is not None and waiter.stdout is not None:
+                rlist.append(waiter.stdout)
+            wlist = []
+            for fd, c in list(clients.items()):
+                rlist.append(fd)
+                if c.outbuf or c.next_frame is not None:
+                    wlist.append(fd)
+            try:
+                rready, wready, _ = select.select(rlist, wlist, [], timeout)
+            except (InterruptedError, ValueError, OSError):
+                continue
+
+            if server in rready:
+                while True:
+                    try:
+                        conn, _ = server.accept()
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                    conn.setblocking(False)
+                    hc = HubClient(conn)
+                    clients[hc.fd] = hc
+
+            if wake_r in rready:
+                try:
+                    os.read(wake_r, 512)
+                except OSError:
+                    pass
+                poll_now = True
+
+            if waiter is not None and waiter.stdout in rready:
+                try:
+                    waiter.stdout.read()
+                    waiter.wait(timeout=1)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                waiter = None
+                poll_now = True
+
+            for fd in wready:
+                c = clients.get(fd)
+                if c and not c.flush():
+                    drop_client(fd)
+
+            for fd in rready:
+                if fd not in clients:
+                    continue
+                c = clients[fd]
+                try:
+                    chunk = c.sock.recv(8192)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    drop_client(fd)
+                    continue
+                if not chunk:
+                    drop_client(fd)
+                    continue
+                c.inbuf.extend(chunk)
+                if not process_client_buf(c):
+                    drop_client(fd)
+    finally:
+        remotes.cleanup()
+        widget.cleanup()
+        if waiter and waiter.poll() is None:
+            try:
+                waiter.kill()
+                waiter.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        for fd in list(clients):
+            drop_client(fd)
+        server.close()
+        try:
+            sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            lock_fh.close()
+        except OSError:
+            pass
+
+
+def _pane_client_py(pane):
+    """Pure-Python fallback thin pane client when no C compiler is available."""
+    out = sys.stdout.buffer
+    out.write(b"\x1b]2;vtabs\x1b\\\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[2J")
     out.flush()
     try:
         attrs = termios.tcgetattr(0)
@@ -2587,149 +3759,177 @@ def render():
     signal.set_wakeup_fd(wake_w)
 
     def killed(sig, _frame):
-        # SIGHUP: tmux closed the pane (kill-pane/kill-window, from a hook,
-        # a script, or a test that reached this server instead of its own).
         note_exit(pane, f"signal {signal.Signals(sig).name}")
         raise SystemExit(128 + sig)
 
     signal.signal(signal.SIGHUP, killed)
     signal.signal(signal.SIGTERM, killed)
 
-    bar = Sidebar(pane)
-    remotes, widget, scan, common = Remotes(), Widget(), Procs(), Shared()
-    at_shell = {}  # clear_stale(): pane id -> first seen back at a shell
-    watching = False  # visible on the previous pass: at_shell is continuous
-    waiter, channel, last = None, None, None
-    # Deterministic per-pane jitter so hidden sidebars do not wake in lockstep.
-    hidden_every = HIDDEN_EVERY + (int(hashlib.sha1(pane.encode()).hexdigest()[:4], 16) % 11 - 5)
-    last_sweep = time.monotonic()
+    def get_size():
+        try:
+            rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\x00" * 8))
+            if cols > 0 and rows > 0:
+                return cols, rows
+        except OSError:
+            pass
+        return 32, 24
+
+    def write_stdout(data):
+        view = memoryview(data)
+        while view:
+            try:
+                n = os.write(1, view)
+                view = view[n:]
+            except BlockingIOError:
+                select.select([], [1], [], 0.2)
+
+    sock_path = str(hub_socket_path())
+    s = None
+    retry = 0.025
+    connect_tries = 0
+    last_spawn = -10.0
     try:
-        while bar.update():
-            try:  # a busy server must never close the sidebar
-                now = int(time.time())
-                refresh_options()
-                if bar.visible():
-                    mark_seen(bar.panes)  # e.g. a turn finishing while watched
-                remotes_ok = False
-                try:  # extras: a failure keeps the last good view (never flash blank)
-                    shared = None if bar.visible() else Shared.read(now)
-                    if shared is None:
-                        remotes.discover(bar.panes)
-                        if bar.visible():
-                            remotes.poll()
-                        else:
-                            remotes.collect()
-                        bar.remotes = remotes.view(bar.panes, now)
-                    else:
-                        remotes.collect()  # still reap any poll started before hiding
-                        bar.remotes = shared
-                    remotes_ok = True
-                except Exception:
-                    note_error()
+        while True:
+            if s is None:
+                if not _owned_socket(sock_path):
+                    cand = None
+                else:
+                    cand = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 try:
-                    if bar.visible():
-                        state = widget_state(bar.panes, bar.me, bar.remotes, now)
-                        sig = json.dumps([state["windows"], state["width"]], sort_keys=True)
-                        widget.maybe_run(state, sig)
-                    else:
-                        widget.collect()
-                    bar.widget = widget.lines(bar.size()[0] - 1)
-                except Exception:
-                    note_error()
+                    if cand is None:
+                        raise OSError("hub socket missing or not owned")
+                    cand.connect(sock_path)
+                    cand.setblocking(False)
+                    cols, rows = get_size()
+                    cand.sendall(f"P {pane} {cols} {rows}\n".encode())
+                    s = cand
+                    retry = 0.025
+                    connect_tries = 0
+                except OSError:
+                    if cand is not None:
+                        cand.close()
+                    connect_tries += 1
+                    now = time.monotonic()
+                    if connect_tries >= 4 and now - last_spawn >= 1.0:
+                        last_spawn = now
+                        ensure_hub()
+                    rready = select.select([0, wake_r], [], [], retry)[0]
+                    retry = min(max(retry * 2, 0.05), 0.25)
+                    if 0 in rready:
+                        try:
+                            if not os.read(0, 4096):
+                                return
+                        except BlockingIOError:
+                            pass
+                    if wake_r in rready:
+                        try:
+                            os.read(wake_r, 512)
+                        except OSError:
+                            pass
+                    continue
+            rready = select.select([0, wake_r, s], [], [], 2.0)[0]
+            if s in rready:
                 try:
-                    if bar.visible():
-                        scan.maybe_run()
-                    else:
-                        scan.collect()
-                    bar.procs = scan.view(now)
-                except Exception:
-                    note_error()
+                    chunk = s.recv(16384)
+                except BlockingIOError:
+                    chunk = None
+                except OSError:
+                    chunk = b""
+                if chunk == b"":
+                    s.close()
+                    s = None
+                    continue
+                if chunk:
+                    eot = chunk.find(b"\x04")
+                    if eot >= 0:
+                        if eot > 0:
+                            write_stdout(chunk[:eot])
+                        return
+                    write_stdout(chunk)
+            if 0 in rready:
                 try:
-                    if bar.visible():  # e.g. agy exited (it has no session-end hook)
-                        if not watching:
-                            at_shell.clear()  # hidden meanwhile: unseen changes, time afresh
-                        # Only a fresh scan counts as evidence (view() returns {} when stale).
-                        fresh = scan.mtime if scan.mtime and now - scan.mtime <= PROC_STALE else 0
-                        clear_stale(bar.panes, now, at_shell, bar.procs, fresh)
-                    watching = bar.visible()
-                except Exception:
-                    note_error()
-                try:  # maintenance: a failure must not blank the extras above
-                    heal(bar.panes, now)
-                    if bar.visible() and time.monotonic() - last_sweep > 300:
-                        last_sweep = time.monotonic()
-                        sweep_parts()
-                except Exception:
-                    note_error()
-                chan = f"vtabs-{bar.me['window_id']}"
-                if waiter is None or waiter.poll() is not None or chan != channel:
-                    if waiter and waiter.poll() is None:
-                        waiter.kill()
-                        waiter.wait()
-                    channel = chan
-                    waiter = subprocess.Popen(
-                        ["tmux", "-S", SOCKET, "wait-for", channel],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                    )
-                if bar.visible() and remotes_ok:  # never publish a view that failed
-                    try:  # hidden sidebars: same remotes, and repaint on any change
-                        common.publish(bar, now)
-                    except Exception:
-                        note_error()
-                focused = bar.focused()
-                rows = build(
-                    bar.panes, bar.me, *bar.size(), focused, now, bar.remotes, bar.widget, bar.procs,
-                    hidden=not bar.visible(),
-                )
-                bar.last_rows = rows
-                frame = paint(rows, bar.size()[0], focused)
-                if frame != last:
-                    # Synchronized output (DEC mode 2026) prevents half-drawn flicker.
-                    out.write("\x1b[?2026h" + frame + "\x1b[?2026l")
-                    out.flush()
-                    last = frame
-                # A hidden sidebar's last frame is what tmux shows the moment its
-                # window is selected, before this process can react: keep it
-                # current (ages, widget) instead of sleeping until woken.
-                timeout = 0.05 if bar.pending.endswith(b"\x1b") else (1 if bar.visible() else hidden_every)
-                ready = select.select([0, waiter.stdout, wake_r], [], [], timeout)[0]
-                if not ready and bar.pending:
-                    bar.keys(b"", flush=True)
-                if 0 in ready:
+                    data = os.read(0, 4096)
+                except BlockingIOError:
+                    data = None
+                if data == b"":
+                    return
+                if data and s is not None:
                     try:
-                        data = os.read(0, 4096)
-                    except BlockingIOError:
-                        data = b""
-                    if data:
-                        bar.keys(data)
-                if waiter.stdout in ready:
-                    waiter.stdout.read()
-                    waiter.wait()
-                if wake_r in ready:
+                        s.sendall(f"I {len(data)}\n".encode() + data)
+                    except OSError:
+                        s.close()
+                        s = None
+            if wake_r in rready:
+                try:
                     os.read(wake_r, 512)
-                    last = None  # resized: repaint
-            except Exception:  # tmux busy (5 s), fork failing...: skip this pass
-                note_error()
-                time.sleep(0.5)
-    except Exception:
-        note_error()
-        note_exit(pane, "crashed: " + traceback.format_exc())
-        raise
+                except OSError:
+                    pass
+                if s is not None:
+                    cols, rows = get_size()
+                    try:
+                        s.sendall(f"R {cols} {rows}\n".encode())
+                    except OSError:
+                        s.close()
+                        s = None
     finally:
-        remotes.cleanup()
-        widget.cleanup()
-        scan.cleanup()
-        if waiter and waiter.poll() is None:
-            waiter.kill()
-            waiter.wait()
+        if s is not None:
+            s.close()
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def render():
+    pane = os.environ["TMUX_PANE"]
+    shim = pane_shim_path()
+    if shim is not None:
+        exit_log = str(cache_dir() / "sidebar-exits.log")
+        os.execv(
+            str(shim),
+            [str(shim), os.path.abspath(__file__), SOCKET, str(hub_socket_path()), exit_log, sys.executable],
+        )
+    _pane_client_py(pane)
 
 
 # ---------------------------------------------------------------- commands
 
 
+def _tmux_batch(cmds, chunk=25, max_bytes=4096):
+    """Run a list of tmux argv tuples batched with `;`, staying well under
+    tmux's MAX_IMSGSIZE (~16 KiB) per client message. If a multi-command batch
+    errors (e.g. one pane exited mid-flight, which aborts the rest of a tmux
+    command sequence), replay that chunk one command at a time so survivors
+    still run."""
+    def flush(batch):
+        if not batch:
+            return
+        args = []
+        for cmd in batch:
+            if args:
+                args.append(";")
+            args.extend(cmd)
+        res = tmux(*args)
+        if res.returncode != 0 and len(batch) > 1:
+            for cmd in batch:
+                tmux(*cmd)
+
+    batch, n_bytes = [], 0
+    for cmd in cmds:
+        cmd_bytes = sum(len(a) + 1 for a in cmd) + 2
+        if batch and (len(batch) >= chunk or n_bytes + cmd_bytes > max_bytes):
+            flush(batch)
+            batch, n_bytes = [], 0
+        batch.append(cmd)
+        n_bytes += cmd_bytes
+    flush(batch)
+
+
 def refresh():
-    """Wake every sidebar, e.g. after windows were added or closed."""
+    """Wake the sidebar hub (or legacy per-window waiters)."""
+    if wake_hub():
+        return
     ids = {p["window_id"] for p in snapshot() if p["sidebar"]}
     args = []
     for wid in sorted(ids):
@@ -2741,18 +3941,31 @@ def refresh():
 def ensure(target=None):
     if not enabled():
         return
-    script = shlex.quote(os.path.abspath(__file__))
-    cmd = f"exec python3 {script} {shlex.quote(SOCKET)} render"
+    need = [
+        wid
+        for wid, wpanes in windows(snapshot()).items()
+        if (not target or wid == target) and not any(p["sidebar"] for p in wpanes)
+    ]
+    if not need:
+        refresh()
+        return
+    script = os.path.abspath(__file__)
+    shim = pane_shim_path()
+    if shim is not None:
+        exit_log = str(cache_dir() / "sidebar-exits.log")
+        cmd = "exec " + " ".join(
+            shlex.quote(a)
+            for a in (str(shim), script, SOCKET, str(hub_socket_path()), exit_log, sys.executable)
+        )
+    else:
+        cmd = f"exec python3 {shlex.quote(script)} {shlex.quote(SOCKET)} render"
     split = f"split-window -fhbd -l {width()} -t "
-    for wid, wpanes in windows(snapshot()).items():
-        if target and wid != target:
-            continue
-        if any(p["sidebar"] for p in wpanes):
-            continue
-        # Check and split in one queued tmux command: hooks and config
-        # reloads can run ensure concurrently. -f full height, -h left/right,
-        # -b on the left, -d keep focus.
-        tmux("if-shell", "-F", "-t", wid, HAS_SIDEBAR, "", split + f"{wid} {tmux_quote(cmd)}")
+    to_split = [
+        ("if-shell", "-F", "-t", wid, HAS_SIDEBAR, "", split + f"{wid} {tmux_quote(cmd)}")
+        for wid in need
+    ]
+    ensure_hub()
+    _tmux_batch(to_split)
     refresh()
 
 
@@ -2766,9 +3979,9 @@ def tmux_quote(text):
 def toggle():
     if option("@vtabs-enabled") == "on":
         tmux("set-option", "-g", "@vtabs-enabled", "off")
-        for pane in snapshot():
-            if pane["sidebar"]:
-                tmux("kill-pane", "-t", pane["pane_id"])
+        pids = dict.fromkeys(p["pane_id"] for p in snapshot() if p["sidebar"])
+        _tmux_batch([("kill-pane", "-t", pid) for pid in pids])
+        wake_hub()
     else:
         tmux("set-option", "-g", "@vtabs-enabled", "on")
         ensure()
@@ -2783,17 +3996,21 @@ def focus():
 
 
 def tidy():
-    for wpanes in windows(snapshot()).values():
-        if not any(not p["sidebar"] for p in wpanes):
-            tmux("kill-window", "-t", wpanes[0]["window_id"])
+    kills = [
+        ("kill-window", "-t", wpanes[0]["window_id"])
+        for wpanes in windows(snapshot()).values()
+        if not any(not p["sidebar"] for p in wpanes)
+    ]
+    _tmux_batch(kills)
     refresh()
 
 
 def fit():
     w = str(width())
-    for pane in snapshot():
-        if pane["sidebar"] and pane["pane_width"] != w:
-            tmux("resize-pane", "-t", pane["pane_id"], "-x", w)
+    pids = dict.fromkeys(
+        pane["pane_id"] for pane in snapshot() if pane["sidebar"] and pane["pane_width"] != w
+    )
+    _tmux_batch([("resize-pane", "-t", pid, "-x", w) for pid in pids])
 
 
 def latest_window(panes):
@@ -2871,6 +4088,11 @@ def mark_seen(panes, windows_shown=None):
     if not todo:
         return
     if windows_shown is None:
+        # Only a window currently active in an attached session can be shown on
+        # a focused client: skip list-clients when all unseen turns are hidden.
+        todo = [p for p in todo if p["window_active"] == "1" and p["session_attached"] != "0"]
+        if not todo:
+            return
         out = tmux("list-clients", "-F", "#{client_flags}" + SEP + "#{window_id}").stdout
         windows_shown = {
             wid for flags, _, wid in (line.partition(SEP) for line in out.splitlines())
@@ -3053,11 +4275,12 @@ def main(argv):
         "adopt": adopt,
         "find": find,
         "render": render,
+        "hub": hub,
         "procs": procs,
     }
     if command not in commands:
         raise SystemExit(__doc__)
-    if command in ("render", "procs", "find"):  # the sidebar program, its scan, and find's output
+    if command in ("render", "procs", "hub", "find"):  # sidebar, hub, scan, and find's output
         commands[command](*args)
         return
     # Everything else runs from hooks and key bindings (run-shell -b): tmux

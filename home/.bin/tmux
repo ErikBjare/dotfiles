@@ -16,7 +16,6 @@
 # Must come before the real tmux in PATH (~/.local/bin/tmux links here on macOS,
 # where some clients such as Moshi put /opt/homebrew/bin ahead of ~/.bin).
 
-self=$(realpath "$0" 2>/dev/null || echo "$0")
 TMUX_STASH=${TMUX_STASH:-"$HOME/.local/share/tmux-versions"}
 
 real=
@@ -24,9 +23,8 @@ IFS_save=$IFS
 IFS=:
 for dir in $PATH; do
     [ -n "$dir" ] && [ -x "$dir/tmux" ] || continue
-    cand=$(realpath "$dir/tmux" 2>/dev/null || echo "$dir/tmux")
-    [ "$cand" = "$self" ] && continue
-    real=$cand
+    [ "$dir/tmux" -ef "$0" ] && continue
+    real="$dir/tmux"
     break
 done
 IFS=$IFS_save
@@ -76,7 +74,8 @@ match=
 if [ -x "$TMUX_STASH/$server_version/tmux" ]; then
     match="$TMUX_STASH/$server_version/tmux"
 else
-    cellar=$(dirname "$(dirname "$(dirname "$real")")")
+    real_resolved=$(realpath "$real" 2>/dev/null || echo "$real")
+    cellar=$(dirname "$(dirname "$(dirname "$real_resolved")")")
     for cand in "$cellar/$server_version/bin/tmux" "$cellar/${server_version}"_*/bin/tmux; do
         [ -x "$cand" ] && match=$cand && break
     done
