@@ -787,6 +787,10 @@ class MoshAndSessionTests(unittest.TestCase):
              ("box", ("-i", "key", "--", "box"))),
             ("mosh-client -# --ssh=ssh -p 2222 --predict=always box | 1.2.3.4 60010",
              ("box", ("-p", "2222", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -i key -p 60000:60010 box | 1.2.3.4 60010",
+             ("box", ("-i", "key", "--", "box"))),
+            ("mosh-client -# --ssh=ssh -i key -p 61001 box | 1.2.3.4 61001",
+             ("box", ("-i", "key", "--", "box"))),
             ("mosh-client -# -- box | 1.2.3.4 60010", ("box", ("--", "box"))),
             ("mosh-client 1.2.3.4 60010", None),  # run by hand: no destination
             ("mosh-client -# --predict=always | 1.2.3.4 60010", None),
@@ -854,6 +858,8 @@ class MoshAndSessionTests(unittest.TestCase):
         ]
         self.assertEqual(pick("~ @ erb-main3", rp, many, "229x81"), "work")
         self.assertEqual(pick("~ @ erb-main3", rp, many[:2], "80x24"), "work")
+        # A bracketed window name is no session there: "[wip] x @ host".
+        self.assertEqual(pick("[wip] x @ erb-main3", rp, clients, "229x81", previous="work"), "work")
         # A wrong hint (no such window) narrows nothing.
         self.assertEqual(pick("gone @ erb-main3", rp, clients, "229x81", previous="work"), "work")
         # No client rows (an older cache): sessions tmux marks attached.
@@ -868,6 +874,10 @@ class MoshAndSessionTests(unittest.TestCase):
         self.assertEqual([p["session_name"] for p in panes], ["work"])
         self.assertEqual(panes[0]["window_name"], "plan")
         self.assertEqual(clients, [{"session": "work", "size": "229x81", "activity": 1700}])
+        # A cache from before window_name (e.g. a kept disconnected tree).
+        old = vtabs.SEP.join(rp[0].get(f, "") for f in vtabs.OLD_FIELDS)
+        panes, _ = vtabs.parse_remote(old + "\n", "box")
+        self.assertEqual((panes[0]["session_name"], panes[0]["window_name"]), ("work", ""))
         cmd = vtabs.poll_command()
         self.assertIn("tmux list-panes -a -F", cmd)
         self.assertIn("tmux list-clients -F", cmd)

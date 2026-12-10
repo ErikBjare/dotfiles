@@ -1278,7 +1278,9 @@ MOSH_VALUE_OPTS = {
 }  # fmt: skip
 
 
-MOSH_PORTS = (60000, 61000)  # mosh-server's UDP range: a -p there is mosh's
+# mosh's -p (a UDP port, or PORT:PORT range; its default range starts at
+# 60000) after a split --ssh value; an ssh -p is rarely that high.
+MOSH_PORT = re.compile(r"\d+:\d+|6\d{4}")
 
 
 def mosh_target(argv):
@@ -1307,11 +1309,11 @@ def mosh_target(argv):
             i += 1
         if name == "--ssh":
             # --ssh="ssh -p 2222" arrives split: its options follow it, up to
-            # mosh's own next option (long, or -p with a port in mosh's UDP range).
+            # mosh's own next option (long, or a -p MOSH_PORT).
             ssh = value.split() or ["ssh"]
             while i < len(args) and args[i].startswith("-") and not args[i].startswith("--"):
                 nxt = args[i + 1] if i + 1 < len(args) else ""
-                if args[i] == "-p" and nxt.isdigit() and MOSH_PORTS[0] <= int(nxt) <= MOSH_PORTS[1]:
+                if args[i] == "-p" and MOSH_PORT.fullmatch(nxt):
                     break
                 ssh.append(args[i])
                 if len(args[i]) == 2 and args[i][1] in SSH_VALUE_OPTS and nxt:
@@ -1347,10 +1349,12 @@ def pick_session(title, panes, clients, size, previous=None):
     size (the remote client is that pane), the one seen before if it still
     fits, else the most recently active one. clients: remote list-clients
     rows (see load_remote), possibly empty for an older cache."""
-    if named := remote_session(title):
-        return named
+    named = remote_session(title)
     if not panes:
-        return previous or None
+        return named or previous or None
+    # "[wip] notes @ host" is a window named "[wip] notes", not session wip.
+    if named and any(p["session_name"] == named for p in panes):
+        return named
     # Per session, all its clients' sizes and the latest activity among them
     # (a session can have several clients, e.g. a phone and this pane).
     sizes, active = {}, {}
@@ -1393,13 +1397,18 @@ def poll_command():
     return POLL_COMMAND.format(panes=shlex.quote(panes), clients=shlex.quote(clients))
 
 
+# Columns of caches written before window_name (e.g. kept disconnected trees).
+OLD_FIELDS = [f for f in FIELDS if f != "window_name"]
+
+
 def parse_remote(text, host):
     """(panes marked remote, clients) of a poll's output."""
     panes, clients = [], []
     for line in text.splitlines():
         values = line.split(SEP)
-        if len(values) == len(FIELDS):
-            pane = dict(zip(FIELDS, values))
+        if len(values) in (len(FIELDS), len(OLD_FIELDS)):
+            pane = dict(zip(FIELDS if len(values) == len(FIELDS) else OLD_FIELDS, values))
+            pane.setdefault("window_name", "")
             pane["sidebar"] = is_sidebar(pane)
             pane["remote"] = host
             panes.append(pane)
@@ -1955,6 +1964,7 @@ def render():
                 now = int(time.time())
                 if bar.visible():
                     mark_seen(bar.panes)  # e.g. a turn finishing while watched
+                remotes_ok = False
                 try:  # extras: a failure here must never take the sidebar down
                     shared = None if bar.visible() else Shared.read(now)
                     if shared is None:
@@ -1964,6 +1974,11 @@ def render():
                         bar.remotes = remotes.view(bar.panes, now)
                     else:
                         bar.remotes = shared
+                    remotes_ok = True
+                except Exception:
+                    bar.remotes = {}
+                    note_error()
+                try:  # the other extras: their failure must not blank the remotes
                     if bar.visible():
                         state = widget_state(bar.panes, bar.me, bar.remotes, now)
                         sig = json.dumps([state["windows"], state["width"]], sort_keys=True)
@@ -1980,7 +1995,7 @@ def render():
                         clear_stale(bar.panes, now, at_shell, bar.procs, fresh)
                     watching = bar.visible()
                 except Exception:
-                    bar.remotes, bar.widget, bar.procs = {}, [], {}
+                    bar.widget, bar.procs = [], {}
                     note_error()  # the guard keeps the sidebar up; keep the error findable
                 try:  # maintenance: a failure must not blank the extras above
                     heal(bar.panes, now)
@@ -1997,7 +2012,7 @@ def render():
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
                     )
-                if bar.visible():
+                if bar.visible() and remotes_ok:  # never publish a view that failed
                     try:  # hidden sidebars: same remotes, and repaint on any change
                         common.publish(bar, now)
                     except Exception:
