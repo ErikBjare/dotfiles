@@ -142,10 +142,11 @@ class E2E(unittest.TestCase):
             set -g set-titles-string "#W @ #h"
             set -g automatic-rename off
             set -g status off
+            set -g default-shell /bin/sh
         """))
         cls.rtmux("-f", str(rconf), "new-session", "-d", "-s", "alpha", "-n", "alpha-win",
-                  "-x", "80", "-y", "24", "sleep 3600")  # fmt: skip
-        cls.rtmux("new-session", "-d", "-s", "beta", "-n", "beta-win", "sleep 3600")
+                  "-x", "80", "-y", "24", "exec sleep 3600")  # fmt: skip
+        cls.rtmux("new-session", "-d", "-s", "beta", "-n", "beta-win", "exec sleep 3600")
         assert cls.rtmux("list-sessions", "-F", "#S").split() == ["alpha", "beta"], "remote tmux"
         for session, title in (("alpha", "✳ Alpha task"), ("beta", "✳ Beta task")):
             cls.rtmux("select-pane", "-t", f"{session}:1", "-T", title)
@@ -167,6 +168,7 @@ class E2E(unittest.TestCase):
             set -g status off
             set -g @vtabs-enabled on
             set -g @vtabs-widget none
+            set -g default-shell /bin/sh
             set -g default-command "/bin/sh"
             source {vconf}
         """))
