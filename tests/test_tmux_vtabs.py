@@ -2542,6 +2542,30 @@ class StabilityAndPerfTests(unittest.TestCase):
             self.assertEqual(st.st_uid, os.geteuid())
             self.assertEqual(st.st_mode & 0o077, 0)
 
+    def test_process_popup_is_non_blocking_and_inherits_pane_context(self):
+        started = []
+        waited = []
+
+        class FakePopen:
+            def __init__(self, argv, **kw):
+                started.append((argv, kw.get("env")))
+
+            def wait(self):
+                waited.append(True)
+                return 0
+
+        with patch.object(vtabs, "SOCKET", "/tmp/test-popup-sock"), \
+                patch.object(vtabs, "_TMUX_PANE_CTX", "%77"), \
+                patch.object(vtabs.subprocess, "Popen", FakePopen):
+            vtabs.process_popup("%5")
+        time.sleep(0.05)
+        self.assertEqual(len(started), 1)
+        argv, env = started[0]
+        self.assertIn("display-popup", argv)
+        self.assertEqual(env["TMUX_PANE"], "%77")
+        self.assertEqual(env["TMUX"], "/tmp/test-popup-sock,0,0")
+        self.assertEqual(waited, [True])
+
     def test_cells_and_clip_ascii_and_unicode_parity(self):
         for s in ("", "hello", "1234567890", "✳ Task", "↳1 αβγ", "日本語test", "e\u0301clair"):
             expected = sum(

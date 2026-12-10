@@ -137,6 +137,18 @@ def _find_tmux():
 
 TMUX_BIN = _find_tmux()
 _SERVER_ID_CACHE = ("", "")
+_TMUX_PANE_CTX = None  # originating pane_id while hub handles a client's input
+
+
+def _tmux_env():
+    """Child env for tmux calls; preserves originating pane context in hub()."""
+    if _TMUX_PANE_CTX is None:
+        return None
+    env = os.environ.copy()
+    env["TMUX_PANE"] = _TMUX_PANE_CTX
+    if SOCKET:
+        env["TMUX"] = f"{SOCKET},0,0"
+    return env
 
 
 def _server_id():
@@ -186,7 +198,8 @@ HOSTNAMES = {socket.gethostname(), socket.gethostname().split(".")[0]}
 
 def tmux(*args, check=False):
     result = subprocess.run(
-        [TMUX_BIN, "-S", SOCKET, *args], capture_output=True, text=True, timeout=5
+        [TMUX_BIN, "-S", SOCKET, *args],
+        capture_output=True, text=True, timeout=5, env=_tmux_env(),
     )
     if check and result.returncode:
         raise SystemExit(result.stderr.strip() or f"tmux {args[0]} failed")
@@ -1013,15 +1026,26 @@ class Procs:
 
 
 def process_popup(pane):
-    """The process tree of `pane` in a popup (process-tree.sh, prefix+P)."""
+    """The process tree of `pane` in a popup (process-tree.sh, prefix+P).
+    Launched asynchronously and reaped in a background thread so an open popup
+    never blocks the shared hub."""
     script = Path(__file__).with_name("process-tree.sh")
     if not script.exists():
         tmux("display-message", "vtabs: process-tree.sh not installed")
         return
-    tmux(
-        "display-popup", "-E", "-w", "90%", "-h", "85%", "-t", pane,
-        "-d", "#{pane_current_path}", f"{shlex.quote(str(script))} {shlex.quote(pane)}",
-    )  # fmt: skip
+    try:
+        proc = subprocess.Popen(
+            [
+                TMUX_BIN, "-S", SOCKET, "display-popup", "-E", "-w", "90%", "-h", "85%",
+                "-t", pane, "-d", "#{pane_current_path}",
+                f"{shlex.quote(str(script))} {shlex.quote(pane)}",
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=_tmux_env(),
+        )
+        threading.Thread(target=proc.wait, daemon=True).start()
+    except OSError:
+        note_error()
 
 
 REMOTE_SGR = {"live": "38;5;116", "lost": "38;5;244"}  # ssh window labels
@@ -3251,6 +3275,7 @@ class HubClient:
 def hub():
     """Single per-tmux-server daemon that polls tmux once and pushes frames
     to all thin sidebar pane clients over a Unix domain socket."""
+    global _TMUX_PANE_CTX
     cache_dir().mkdir(parents=True, exist_ok=True)
     lock_path = cache_dir() / f"hub-{_server_id()}.lock"
     lock_fh = open(lock_path, "a")
@@ -3288,6 +3313,8 @@ def hub():
     signal.signal(signal.SIGINT, on_stop)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    # Never let whichever pane spawned the hub bias client resolution for other sessions.
+    os.environ.pop("TMUX_PANE", None)
 
     wake_r, wake_w = os.pipe()
     for fd in (wake_r, wake_w):
@@ -3389,9 +3416,12 @@ def hub():
                 note_error()
 
     def handle_input(c, data):
+        global _TMUX_PANE_CTX
         nonlocal poll_now
         if c.bar is None:
             return
+        prev_ctx = _TMUX_PANE_CTX
+        _TMUX_PANE_CTX = c.pane_id
         try:
             if not panes or c.bar.me is None:
                 refresh_snapshot()
@@ -3410,6 +3440,8 @@ def hub():
             c.bar.pending = b""
             c.pending_since = 0.0
             note_error()
+        finally:
+            _TMUX_PANE_CTX = prev_ctx
 
     def process_client_buf(c):
         nonlocal poll_now
@@ -3465,11 +3497,15 @@ def hub():
             # Flush any pending lone Escape after 50 ms.
             for c in list(clients.values()):
                 if c.bar and c.bar.pending and c.pending_since and now_mono - c.pending_since >= 0.05:
+                    prev_ctx = _TMUX_PANE_CTX
+                    _TMUX_PANE_CTX = c.pane_id
                     try:
                         c.bar.keys(b"", flush=True)
                     except Exception:
                         c.bar.pending = b""
                         note_error()
+                    finally:
+                        _TMUX_PANE_CTX = prev_ctx
                     c.pending_since = 0.0
                     poll_now = True
 
