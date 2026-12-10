@@ -1,0 +1,122 @@
+"""PR/issue refs from agent transcripts (home/.claude/scripts/agent_refs.py)."""
+
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / "home/.claude/scripts/agent_refs.py"
+spec = importlib.util.spec_from_file_location("agent_refs", SCRIPT)
+agent_refs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent_refs)
+
+
+def refs(command, cwd="", repos=None):
+    return sorted(set(agent_refs.command_refs(command, cwd, {} if repos is None else repos)))
+
+
+class CommandRefsTests(unittest.TestCase):
+    def test_gh_verbs_act_or_view(self):
+        repos = {"/w": "acme/app"}
+        self.assertEqual(refs("gh pr merge 12 --squash", "/w", repos), [("acme/app#12", True)])
+        self.assertEqual(refs("gh pr view 12 --comments", "/w", repos), [("acme/app#12", False)])
+        self.assertEqual(refs("gh pr diff 7 | head", "/w", repos), [("acme/app#7", False)])
+        self.assertEqual(refs("gh pr checks 3 --watch", "/w", repos), [("acme/app#3", True)])
+        self.assertEqual(refs("gh issue comment 5 --body-file - -R o/r", "/w", repos), [("o/r#5", True)])
+        self.assertEqual(refs("gh pr view --repo=o/r 9", "/w", repos), [("o/r#9", False)])
+        # Flag values are not the number; listing commands name nothing.
+        self.assertEqual(refs("gh pr comment --body 4 8", "/w", repos), [("acme/app#8", True)])
+        self.assertEqual(refs("gh pr list --limit 30", "/w", repos), [])
+        # No repo to resolve: nothing rather than a guess.
+        self.assertEqual(refs("gh pr view 12", "/nowhere", {"/nowhere": ""}), [])
+
+    def test_each_segment_is_classified_on_its_own(self):
+        got = refs("gh pr view 1 -R o/r && gh pr merge 2 -R o/r; cd /x && gh pr view 3", "", {"/x": "x/y"})
+        self.assertEqual(got, [("o/r#1", False), ("o/r#2", True), ("x/y#3", False)])
+
+    def test_urls_short_refs_watchers_and_api(self):
+        self.assertEqual(refs("open https://github.com/o/r/pull/4/files"), [("o/r#4", False)])
+        self.assertEqual(refs("gh pr merge https://github.com/o/r/pull/4"), [("o/r#4", True)])
+        self.assertEqual(refs("~/x/scripts/pr-watch.py o/r#5 o/s#6"), [("o/r#5", True), ("o/s#6", True)])
+        self.assertEqual(refs("gh api repos/o/r/pulls/7/comments"), [("o/r#7", False)])
+        self.assertEqual(refs("gh api repos/o/r/pulls/7/comments/1/replies -f body=x"), [("o/r#7", True)])
+        self.assertEqual(refs("gh api -X PUT repos/o/r/pulls/7/merge-async"), [("o/r#7", True)])
+        self.assertEqual(refs("gh api --method GET repos/o/r/issues/8"), [("o/r#8", False)])
+        # Paths are not refs.
+        self.assertEqual(refs("cat a/b#1x ./c/d#2"), [])
+
+    def test_heredoc_bodies_do_not_count(self):
+        cmd = "gh pr comment 3 -R o/r --body-file - <<'EOF'\nsee o/r#9 and gh pr merge 10\nEOF\n"
+        self.assertEqual(refs(cmd), [("o/r#3", True)])
+        self.assertEqual(refs("python3 - <<'PY'\nprint('https://github.com/o/r/pull/1')\nPY"), [])
+
+    def test_repo_from_git_remotes_prefers_the_gh_base(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)  # noqa: E731
+            run("init", "-q")
+            run("remote", "add", "origin", "git@github.com:me/app.git")
+            self.assertEqual(agent_refs.github_repo(d, {}), "me/app")
+            run("remote", "add", "upstream", "https://github.com/acme/app")
+            self.assertEqual(agent_refs.github_repo(d, {}), "acme/app")
+            run("remote", "add", "zz", "https://github.com/other/app.git")
+            run("config", "remote.zz.gh-resolved", "base")
+            self.assertEqual(agent_refs.github_repo(d, {}), "other/app")
+        self.assertEqual(agent_refs.github_repo("/does/not/exist", {}), "")
+
+
+class TranscriptTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patch.object(agent_refs, "CACHE_DIR", os.path.join(self.tmp.name, "cache")).start()
+        self.addCleanup(patch.stopall)
+        self.path = os.path.join(self.tmp.name, "t.jsonl")
+        open(self.path, "w").close()
+
+    def write(self, *entries):
+        with open(self.path, "a") as f:
+            for e in entries:
+                f.write(json.dumps(e) + "\n")
+
+    def bash(self, command, ts, tool_id="t1", name="Bash"):
+        return {"type": "assistant", "timestamp": ts, "cwd": "/w",
+                "message": {"content": [{"type": "tool_use", "id": tool_id, "name": name,
+                                         "input": {"command": command}}]}}
+
+    def test_claude_code_incremental_and_pr_create(self):
+        self.write(self.bash("gh pr view 1 -R o/r", "2026-01-01T00:00:00Z"))
+        self.assertEqual(agent_refs.refs_option("s", self.path), "o/r#1:v:1767225600")
+        self.write(
+            self.bash("gh pr create --fill", "2026-01-01T00:01:00Z", "t2"),
+            {"type": "user", "timestamp": "2026-01-01T00:01:05Z",
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "t2",
+                                      "content": "https://github.com/o/r/pull/2\n"}]}},
+            self.bash("pr-watch.py o/r#1", "2026-01-01T00:02:00Z", "t3", name="Monitor"),
+            # Text the agent read or wrote is not a command.
+            {"type": "user", "message": {"content": "look at o/r#99"}},
+        )
+        self.assertEqual(agent_refs.refs_option("s", self.path), "o/r#1:a:1767225720 o/r#2:a:1767225665")
+        # A sidechain (subagent) entry is not this session's work.
+        self.write(dict(self.bash("gh pr merge 5 -R o/r", "2026-01-01T00:03:00Z"), isSidechain=True))
+        self.assertNotIn("#5", agent_refs.refs_option("s", self.path))
+
+    def test_agy_run_command(self):
+        self.write({"type": "PLANNER_RESPONSE", "created_at": "2026-01-01T00:00:00Z",
+                    "tool_calls": [{"name": "run_command",
+                                    "args": {"CommandLine": json.dumps("gh pr merge 4 -R o/r")}}]})
+        self.assertEqual(agent_refs.refs_option("a", self.path), "o/r#4:a:1767225600")
+
+    def test_encode_caps_viewed_and_acted_separately(self):
+        many = {f"o/r#{i}": [i % 2, 1000 + i] for i in range(30)}
+        tokens = agent_refs.encode(many).split()
+        self.assertEqual(sum(t.split(":")[1] == "a" for t in tokens), agent_refs.MAX_ACTED)
+        self.assertEqual(sum(t.split(":")[1] == "v" for t in tokens), agent_refs.MAX_VIEWED)
+        self.assertEqual(tokens[0], "o/r#29:a:1029")  # newest first
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -51,6 +51,13 @@ whenever anything they show changed (Shared), so the frame a window switch
 shows is already current instead of changing a moment later. Checked end to
 end by tests/e2e_vtabs.py (on demand).
 
+PRs and issues: a window running an agent shows, after its title, the PR or
+issue its session last acted on ("repo#N", @agent-refs from agent_refs.py via
+statusline.py). `vtabs.py SOCKET find REF` (URL, owner/repo#N or repo#N)
+switches to the pane whose session touched it, acted on before only viewed,
+then most recent; remote panes too, in the session their ssh window shows.
+vtabs-find.sh wraps it for Raycast (the front Chrome tab's PR by default).
+
 Bottom widget: the output of @vtabs-widget (a command; default vtabs-widget.py
 next to this file, "none" disables) fills otherwise empty rows. It gets the
 sidebar's state as JSON on stdin and prints lines (SGR colours allowed), like
@@ -71,6 +78,7 @@ signalled by hooks), polls once a second while visible, and sleeps otherwise.
     vtabs.py SOCKET expire %PANE SINCE  waiting -> done if still that turn (timer)
     vtabs.py SOCKET seen              mark finished turns on focused clients seen
     vtabs.py SOCKET adopt [@WINDOW]   take that sidebar's width for all (drag end)
+    vtabs.py SOCKET find REF [--list] go to the agent pane that touched a PR/issue
     vtabs.py SOCKET render            the sidebar program (runs in the pane)
 
 SOCKET is the tmux socket path, or - to take it from $TMUX.
@@ -115,7 +123,7 @@ FIELDS = (
     "pane_width pane_height pane_current_command pane_current_path "
     "pane_title pane_start_command @agent-state @agent-state-since "
     "@agent-seen @vtabs @cc-ctx @cc-cost @cc-cache-exp @cc-model "
-    "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost"
+    "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost @agent-refs"
 ).split()
 # Local panes only: remote polls (and their caches) keep FIELDS' layout.
 LOCAL_FIELDS = FIELDS + ["@agent-harness"]
@@ -435,7 +443,29 @@ def window_info(panes):
         "since": rep.get("@agent-state-since", "") if state_of(rep) else "",
         "extra": len(real) - 1,
         "harness": harness(rep),
+        "ref": shown_ref(rep),
     }
+
+
+def pane_refs(pane):
+    """[(owner/repo#N, acted, epoch)] from @agent-refs (agent_refs.py, via
+    statusline.py), newest first; only while an agent reports a state, as
+    the value outlives agy (no session-end hook) like @cc-* do."""
+    if not pane.get("@agent-state"):
+        return []
+    out = []
+    for token in pane.get("@agent-refs", "").split():
+        ref, _, rest = token.partition(":")
+        kind, _, when = rest.partition(":")
+        if "#" in ref and when.isdigit():
+            out.append((ref, kind == "a", int(when)))
+    return out
+
+
+def shown_ref(pane):
+    """The newest PR/issue the pane's session acted on, as "repo#N"."""
+    acted = [ref for ref, a, _ in pane_refs(pane) if a]
+    return acted[0].split("/", 1)[-1] if acted else ""
 
 
 # ---------------------------------------------------------------- layout
@@ -601,6 +631,7 @@ def badge_right(segments, state, cols):
 
 
 AGE_W = 3  # "now", "59m", "23h", "9d"; longer ages just push the label
+MIN_LABEL = 10  # columns a title keeps before a ref is shortened or dropped
 
 
 def remote_state(info):
@@ -957,7 +988,16 @@ def window_rows(win, selected, idx_w, cols, now=0):
         text_w -= 2
     else:
         mark = None
-    label = clip(win["label"], max(text_w - cells(extra), 1), ellipsis=True)
+    # The PR/issue the session last acted on, after the title; "#N" alone if
+    # "repo#N" would leave the title less than MIN_LABEL columns.
+    ref = win.get("ref", "")
+    for shown in (f" {ref}", " #" + ref.rpartition("#")[2]) if ref else ():
+        if text_w - cells(extra) - cells(shown) >= MIN_LABEL:
+            ref = shown
+            break
+    else:
+        ref = ""
+    label = clip(win["label"], max(text_w - cells(extra) - cells(ref), 1), ellipsis=True)
     glyph, colour = BADGES.get(win["state"], (" ", 0))
     fresh = win["state"] in ATTENTION  # blocked/error/unseen done
     segs = [
@@ -966,7 +1006,8 @@ def window_rows(win, selected, idx_w, cols, now=0):
         *([(" " + mark[0], f"38;5;{mark[1]}")] if mark else []),
         (" " + label, text_sgr),
         (extra, "38;5;242"),
-        (" " * max(text_w - cells(label) - cells(extra), 0) + " ", ""),
+        *([(ref, "38;5;109")] if ref else []),
+        (" " * max(text_w - cells(label) - cells(extra) - cells(ref), 0) + " ", ""),
     ]
     if when:
         segs.append((when.rjust(when_w - 1) + " ", "38;5;250" if fresh else "38;5;242"))
@@ -1832,7 +1873,12 @@ def poll_command():
 
 
 # Columns of caches written before window_name (e.g. kept disconnected trees).
-OLD_FIELDS = [f for f in FIELDS if f != "window_name"]
+# Cache files written by older versions: before @agent-refs, and before window_name.
+OLD_LAYOUTS = (
+    [f for f in FIELDS if f != "@agent-refs"],
+    [f for f in FIELDS if f not in ("@agent-refs", "window_name")],
+)
+LAYOUTS = {len(fields): fields for fields in (FIELDS, *OLD_LAYOUTS)}
 
 
 def parse_remote(text, host):
@@ -1840,9 +1886,10 @@ def parse_remote(text, host):
     panes, clients = [], []
     for line in text.splitlines():
         values = line.split(SEP)
-        if len(values) in (len(FIELDS), len(OLD_FIELDS)):
-            pane = dict(zip(FIELDS if len(values) == len(FIELDS) else OLD_FIELDS, values))
+        if len(values) in LAYOUTS:
+            pane = dict(zip(LAYOUTS[len(values)], values))
             pane.setdefault("window_name", "")
+            pane.setdefault("@agent-refs", "")
             pane["sidebar"] = is_sidebar(pane)
             pane["remote"] = host
             panes.append(pane)
@@ -2477,14 +2524,15 @@ def shown_signature(panes, remotes, widget, procs, now):
             first = wpanes[0]
             wins.append((
                 wid, first["session_name"], first["window_index"], first["window_bell_flag"],
-                info["label"], info["state"], info["extra"], info["harness"],
+                info["label"], info["state"], info["extra"], info["harness"], info["ref"],
                 age(info["since"], now) if info["state"] else "",
             ))  # fmt: skip
     remote = {}
     for wid, info in sorted(remotes.items()):
         rows = [
             (p["session_name"], p["window_id"], p["window_index"], p["window_active"],
-             pane_label(p), state_of(p), age(p.get("@agent-state-since", ""), now), harness(p))
+             pane_label(p), state_of(p), age(p.get("@agent-state-since", ""), now), harness(p),
+             shown_ref(p))
             for p in info.get("panes") or [] if not p["sidebar"]
         ]  # fmt: skip
         remote[wid] = (info["host"], info["session"], info.get("lost"), info.get("failed"), rows)
@@ -2876,6 +2924,81 @@ def latest():
         tmux("display-message", "vtabs: nothing waiting")
 
 
+REF_QUERY = re.compile(
+    r"(?:https?://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)/(?:pull|issues)/(\d+)\S*"
+    r"|(?:([\w.-]+)/)?([\w.-]+)#(\d+)"
+)
+
+
+def parse_ref(text):
+    """(owner or "", repo, number) of a PR/issue URL, owner/repo#N or repo#N."""
+    m = REF_QUERY.fullmatch(text.strip())
+    if not m:
+        return None
+    if m.group(1):
+        return m.group(1).lower(), m.group(2).lower(), m.group(3)
+    return (m.group(4) or "").lower(), m.group(5).lower(), m.group(6)
+
+
+def ref_matches(query, ref):
+    owner, repo, number = query
+    r_owner, _, rest = ref.lower().partition("/")
+    r_repo, _, r_number = rest.partition("#")
+    return r_repo == repo and r_number == number and (not owner or owner == r_owner)
+
+
+def find_matches(query, panes, remotes):
+    """Panes whose session touched `query`, best first: acted on before
+    viewed, then most recently. Each is (acted, epoch, pane, target), target a
+    local "$s:@w" or a remote_target(); remote panes count only in the
+    session their ssh window shows (one we can select)."""
+    found = []
+    for p in panes:
+        if not p["sidebar"]:
+            for ref, acted, when in pane_refs(p):
+                if ref_matches(query, ref):
+                    found.append((acted, when, p, key(p)))
+    for local, info in (remotes or {}).items():
+        if info.get("lost") or not info.get("panes"):
+            continue
+        for p in info["panes"]:
+            if p["sidebar"] or p["session_name"] != info["session"]:
+                continue
+            for ref, acted, when in pane_refs(p):
+                if ref_matches(query, ref):
+                    found.append((acted, when, p, remote_target(info["host"], p, local)))
+    found.sort(key=lambda m: (m[0], m[1]), reverse=True)
+    return found
+
+
+def find(text="", *flags):
+    """Go to the pane whose agent session touched a PR/issue (vtabs-find.sh,
+    Raycast). Prints what it found; exits 1 if nothing matched."""
+    query = parse_ref(text)
+    if not query:
+        print(f"not a PR/issue: {text!r} (want a URL, owner/repo#N or repo#N)")
+        raise SystemExit(2)
+    now = int(time.time())
+    matches = find_matches(query, snapshot(), Shared.read(now) or {})
+    name = f"{query[1]}#{query[2]}"
+    if not matches:
+        print(f"no agent session has touched {name}")
+        raise SystemExit(1)
+    if "--list" not in flags:
+        acted, when, p, target = matches[0]
+        if target.startswith("remote|"):
+            local = parse_remote_target(target)[3]
+            remote_select(target, (Shared.read(now) or {})[local]["conn"])
+            tmux("switch-client", "-t", local)
+        else:
+            tmux("switch-client", "-t", target, ";", "select-pane", "-t", p["pane_id"])
+    for acted, when, p, target in matches:
+        where = f"{p['remote']}:" if p.get("remote") else ""
+        ago = age(str(when), now)
+        print(f"{where}{p['session_name']}:{p['window_index']} {pane_label(p)} "
+              f"({'acted' if acted else 'viewed'} {'just now' if ago == 'now' else ago + ' ago'})")
+
+
 def adopt(target=None, mouse_x=None):
     """After a mouse drag of a sidebar edge: its width becomes every sidebar's.
 
@@ -2912,12 +3035,13 @@ def main(argv):
         "expire": expire,
         "seen": seen,
         "adopt": adopt,
+        "find": find,
         "render": render,
         "procs": procs,
     }
     if command not in commands:
         raise SystemExit(__doc__)
-    if command in ("render", "procs"):  # the sidebar program and its scan
+    if command in ("render", "procs", "find"):  # the sidebar program, its scan, and find's output
         commands[command](*args)
         return
     # Everything else runs from hooks and key bindings (run-shell -b): tmux

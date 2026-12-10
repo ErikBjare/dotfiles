@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""GitHub PRs/issues an agent session touched, read from its transcript.
+
+statusline.py calls refs_option() on every render and publishes the result as
+the pane option @agent-refs. The vtabs sidebar labels a window with the newest
+ref the session acted on, and `vtabs.py SOCKET find REF` jumps to the pane
+whose session touched REF (the Raycast script vtabs-find.sh wraps that).
+
+Only the agent's own shell commands count (Claude Code's Bash/Monitor tool
+calls, agy's run_command), never text it read or wrote, plus the URL that a
+`gh pr create` printed. A ref is "acted" on when the command changed or
+watched it: gh pr create/merge/comment/review/checks/..., gh issue
+comment/edit/close/..., a writing `gh api repos/O/R/pulls|issues/N...`, or
+pr-watch.py. Anything else in a command line that names it (gh pr view, a
+URL) only counts as "viewed"; heredoc bodies (PR text, scripts) not at all.
+
+Option value: space-separated `owner/repo#N:a:EPOCH` (a = acted, v = viewed),
+newest first, at most MAX_ACTED acted and MAX_VIEWED viewed refs.
+
+Incremental like statusline.transcript_stats: the byte offset and per-ref
+state are cached per session, so a render reads only new lines.
+
+    agent_refs.py TRANSCRIPT [CWD]   print the option value for a transcript
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+CACHE_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "claude-statusline")
+CACHE_VERSION = 1
+MAX_ACTED = 8
+MAX_VIEWED = 4
+
+NAME = r"[A-Za-z0-9][\w.-]*"
+URL = re.compile(rf"github\.com/({NAME})/({NAME})/(?:pull|issues)/(\d+)")
+SHORT = re.compile(rf"(?<![\w./-])({NAME})/({NAME})#(\d+)\b")
+API = re.compile(rf"\brepos/({NAME})/({NAME})/(?:pulls|issues)/(\d+)")
+# gh subcommands that take a PR/issue number, and which of them act on it.
+GH_VERBS = {
+    "pr": {"view", "diff", "checks", "merge", "comment", "review", "ready", "edit", "close",
+           "reopen", "checkout", "lock", "unlock", "update-branch"},
+    "issue": {"view", "comment", "edit", "close", "reopen", "lock", "unlock", "pin",
+              "unpin", "transfer", "develop"},
+}
+GH_VIEW = {"view", "diff"}
+VALUE_FLAGS = {"-L", "--limit", "-b", "--body", "-t", "--title", "-m", "--milestone",
+               "-a", "--assignee", "-l", "--label", "-B", "--base", "-H", "--head",
+               "-F", "--body-file", "--json", "-q", "--jq", "--template", "-c"}
+API_WRITE = {"-f", "-F", "--field", "--raw-field", "--input"}
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+SEGMENT = re.compile(r"&&|\|\||[;|\n]")
+CD = re.compile(r"^\s*cd\s+(\S+)\s*$")
+
+
+def split_words(text):
+    try:
+        return shlex.split(text, comments=False)
+    except ValueError:
+        return text.split()
+
+
+def github_repo(cwd, repos):
+    """owner/repo a bare `gh pr view N` in `cwd` refers to, like gh picks the
+    base repo: the remote `gh repo set-default` marked (gh-resolved = base),
+    else "upstream", "github", "origin". Memoized in `repos` (cached state)."""
+    if not cwd:
+        return ""
+    if cwd not in repos:
+        found = ""
+        try:
+            out = subprocess.run(["git", "-C", cwd, "remote", "-v"], capture_output=True,
+                                 text=True, timeout=2).stdout
+            urls = {}
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    urls.setdefault(parts[0], parts[1])
+            marked = subprocess.run(["git", "-C", cwd, "config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
+                                    capture_output=True, text=True, timeout=2).stdout
+            base = [line.split()[0][len("remote."):-len(".gh-resolved")]
+                    for line in marked.splitlines() if line.split()[-1:] == ["base"]]
+            for name in (*base, "upstream", "github", "origin", *urls):
+                m = re.search(rf"github\.com[:/]({NAME})/({NAME}?)(?:\.git)?/?$", urls.get(name, ""))
+                if m:
+                    found = f"{m.group(1)}/{m.group(2).removesuffix('.git')}"
+                    break
+        except Exception:
+            pass
+        repos[cwd] = found
+    return repos[cwd]
+
+
+def gh_number_refs(words, cwd, repos):
+    """Refs from `gh pr|issue VERB ... N [-R owner/repo]` in one command's words."""
+    out = []
+    for i, word in enumerate(words):
+        if word != "gh" or i + 2 >= len(words):
+            continue
+        kind, verb = words[i + 1], words[i + 2]
+        if verb not in GH_VERBS.get(kind, ()):
+            continue
+        rest = words[i + 3:]
+        repo, number = "", ""
+        for j, arg in enumerate(rest):
+            prev = rest[j - 1] if j else ""
+            if arg in ("-R", "--repo") and j + 1 < len(rest):
+                repo = rest[j + 1]
+            elif arg.startswith("--repo="):
+                repo = arg.split("=", 1)[1]
+            elif not number and re.fullmatch(r"#?\d+", arg) and prev not in VALUE_FLAGS:
+                number = arg.lstrip("#")
+        repo = repo.removeprefix("https://github.com/").removeprefix("github.com/").strip("/")
+        if number and not re.fullmatch(rf"{NAME}/{NAME}", repo):
+            repo = github_repo(cwd, repos)
+        if number and repo:
+            out.append((f"{repo}#{number}", verb not in GH_VIEW))
+    return out
+
+
+def command_refs(command, cwd="", repos=None):
+    """[(owner/repo#N, acted)] named by one shell command line."""
+    repos = {} if repos is None else repos
+    found = []
+    # Heredoc bodies (PR/commit text, scripts, test fixtures) name refs in
+    # passing; they are not commands on them.
+    code = HEREDOC.sub("\n", command)
+    here = cwd
+    for segment in SEGMENT.split(code):
+        if m := CD.match(segment):
+            path = os.path.expanduser(m.group(1).strip("'\""))
+            here = path if os.path.isabs(path) else os.path.join(here or "/", path)
+            continue
+        words = split_words(segment)
+        acted = any(os.path.basename(w) in ("pr-watch.py", "pr-watch") for w in words)
+        refs = gh_number_refs(words, here, repos)
+        named = [f"{m[1]}/{m[2]}#{m[3]}" for m in URL.finditer(segment)]
+        named += [f"{m[1]}/{m[2]}#{m[3]}" for m in SHORT.finditer(segment)]
+        if words[:1] == ["gh"] and len(words) > 2 and words[1] in GH_VERBS and words[2] in GH_VERBS[words[1]]:
+            # `gh pr merge https://github.com/o/r/pull/1`: the verb decides
+            acted = acted or words[2] not in GH_VIEW
+        api = [f"{m[1]}/{m[2]}#{m[3]}" for m in API.finditer(segment)] if "api" in words else []
+        api_write = bool(api) and (
+            any(w in API_WRITE or w.startswith(("--field=", "--raw-field=")) for w in words)
+            or any(w in ("-X", "--method") and k + 1 < len(words) and words[k + 1].upper() != "GET"
+                   for k, w in enumerate(words))
+            or any(w.startswith("--method=") and w.split("=", 1)[1].upper() != "GET" for w in words)
+        )
+        found += refs
+        found += [(r, acted) for r in named]
+        found += [(r, api_write or acted) for r in api]
+    return found
+
+
+def entry_time(entry):
+    stamp = entry.get("timestamp") or entry.get("created_at")
+    if isinstance(stamp, str):
+        try:
+            return int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            pass
+    return int(time.time())
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict))
+    return ""
+
+
+def unquote(value):
+    """agy's tool args are JSON-encoded strings ("\\"ls -la\\"")."""
+    if isinstance(value, str) and value.startswith('"'):
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+    return value if isinstance(value, str) else ""
+
+
+def scan_line(entry, state, cwd):
+    """Update state["refs"] from one transcript entry (Claude Code or agy)."""
+    refs, repos, pending = state["refs"], state["repos"], state["pending"]
+    here = entry.get("cwd") or cwd
+    when = entry_time(entry)
+
+    def touch(ref, acted):
+        old = refs.get(ref, [0, 0])
+        refs[ref] = [int(old[0] or acted), max(old[1], when)]
+
+    commands = []
+    if entry.get("type") == "assistant" and not entry.get("isSidechain"):
+        content = (entry.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") in ("Bash", "Monitor"):
+                command = (block.get("input") or {}).get("command")
+                if isinstance(command, str):
+                    commands.append((command, here))
+                    if re.search(r"\bgh\s+pr\s+create\b", command) and block.get("id"):
+                        pending[block["id"]] = 1
+    elif entry.get("type") == "user":
+        content = (entry.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_result" and pending.pop(block.get("tool_use_id"), None):
+                if not block.get("is_error"):
+                    for m in URL.finditer(text_of(block.get("content"))):
+                        if "/pull/" in m[0]:
+                            touch(f"{m[1]}/{m[2]}#{m[3]}", True)
+    elif entry.get("type") == "PLANNER_RESPONSE":  # agy
+        for call in entry.get("tool_calls") or ():
+            if isinstance(call, dict) and call.get("name") == "run_command":
+                args = call.get("args") or {}
+                command = unquote(args.get("CommandLine"))
+                if command:
+                    commands.append((command, unquote(args.get("Cwd")) or here))
+    for command, where in commands:
+        for ref, acted in command_refs(command, where, repos):
+            touch(ref, acted)
+
+
+def scan(session_id, transcript, cwd=""):
+    """{owner/repo#N: [acted, last epoch]} for a transcript, read incrementally."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    safe = re.sub(r"[^\w.-]", "_", session_id or os.path.basename(transcript))
+    cache_path = os.path.join(CACHE_DIR, f"refs-{safe}.json")
+    fresh = {"v": CACHE_VERSION, "path": transcript, "offset": 0, "refs": {}, "repos": {}, "pending": {}}
+    state = fresh
+    try:
+        with open(cache_path) as f:
+            loaded = json.load(f)
+        if loaded.get("v") == CACHE_VERSION and loaded.get("path") == transcript:
+            state = loaded
+    except Exception:
+        pass
+    try:
+        size = os.path.getsize(transcript)
+        if size < state["offset"]:  # rewritten: rescan
+            state = dict(fresh, repos=state["repos"])
+        if size > state["offset"]:
+            with open(transcript, "rb") as f:
+                f.seek(state["offset"])
+                chunk = f.read()
+            end = chunk.rfind(b"\n") + 1
+            for line in chunk[:end].splitlines():
+                # Cheap prefilter: only lines that can hold a command or a PR URL.
+                if b"tool_use" not in line and b"tool_result" not in line and b"run_command" not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict):
+                    scan_line(entry, state, cwd)
+            state["offset"] += end
+            tmp = f"{cache_path}.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(state, f)
+            os.replace(tmp, cache_path)
+    except Exception:
+        pass
+    return state["refs"]
+
+
+def encode(refs):
+    """The @agent-refs value: newest first, acted and viewed capped separately."""
+    order = sorted(refs.items(), key=lambda kv: -kv[1][1])
+    acted = [(r, v) for r, v in order if v[0]][:MAX_ACTED]
+    viewed = [(r, v) for r, v in order if not v[0]][:MAX_VIEWED]
+    keep = sorted(acted + viewed, key=lambda kv: -kv[1][1])
+    return " ".join(f"{r}:{'a' if v[0] else 'v'}:{v[1]}" for r, v in keep)
+
+
+def refs_option(session_id, transcript, cwd=""):
+    if not transcript:
+        return ""
+    return encode(scan(session_id, transcript, cwd))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        raise SystemExit(__doc__)
+    path = sys.argv[1]
+    print(refs_option("cli-" + str(abs(hash(path))), path, sys.argv[2] if len(sys.argv) > 2 else ""))

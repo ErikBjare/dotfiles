@@ -95,7 +95,7 @@ class LayoutTests(unittest.TestCase):
             ]
         )
         self.assertEqual(
-            info, {"label": "agent", "state": "blocked", "since": "", "extra": 1, "harness": None}
+            info, {"label": "agent", "state": "blocked", "since": "", "extra": 1, "harness": None, "ref": ""}
         )
         self.assertIsNone(vtabs.window_info([pane(sidebar=True)]))
 
@@ -985,10 +985,13 @@ class MoshAndSessionTests(unittest.TestCase):
         self.assertEqual([p["session_name"] for p in panes], ["work"])
         self.assertEqual(panes[0]["window_name"], "plan")
         self.assertEqual(clients, [{"session": "work", "size": "229x81", "activity": 1700}])
-        # A cache from before window_name (e.g. a kept disconnected tree).
-        old = vtabs.SEP.join(rp[0].get(f, "") for f in vtabs.OLD_FIELDS)
-        panes, _ = vtabs.parse_remote(old + "\n", "box")
-        self.assertEqual((panes[0]["session_name"], panes[0]["window_name"]), ("work", ""))
+        # Caches from before @agent-refs and before window_name (e.g. a kept
+        # disconnected tree): read by their own layouts, missing fields empty.
+        for fields, name in zip(vtabs.OLD_LAYOUTS, ("plan", "")):
+            old = vtabs.SEP.join(rp[0].get(f, "") for f in fields)
+            panes, _ = vtabs.parse_remote(old + "\n", "box")
+            got = (panes[0]["session_name"], panes[0]["window_name"], panes[0]["@agent-refs"])
+            self.assertEqual(got, ("work", name, ""))
         cmd = vtabs.poll_command()
         self.assertIn("tmux list-panes -a -F", cmd)
         self.assertIn("tmux list-clients -F", cmd)
@@ -1639,6 +1642,67 @@ class InputTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class RefTests(unittest.TestCase):
+    """@agent-refs (agent_refs.py via statusline.py): row labels and find."""
+
+    def row(self, cols=40, **kw):
+        p = pane(pane_title="✳ Task", pane_current_command="claude", state="working", since="990", **kw)
+        return vtabs.build([p], p, cols, 5, now=1000)[1][0]
+
+    def test_row_shows_the_newest_acted_ref(self):
+        refs = {"@agent-refs": "o/r#9:v:999 o/app#12:a:998 o/r#3:a:900"}
+        segs = self.row(**refs)
+        self.assertIn((" app#12", "38;5;109"), segs)
+        self.assertEqual(cells_of(segs), 40 - 1)  # same width as without
+        # Narrow: just the number, then nothing; the title keeps MIN_LABEL columns.
+        self.assertIn((" #12", "38;5;109"), self.row(cols=26, **refs))
+        self.assertFalse(any(t.startswith(" #") for t, _ in self.row(cols=20, **refs)))
+        for cols in range(13, 30):
+            self.assertLessEqual(cells_of(self.row(cols=cols, **refs)), cols, cols)
+        # Viewed only, or no agent any more (agy has no session-end hook): no ref.
+        self.assertEqual(vtabs.shown_ref(pane(state="working", **{"@agent-refs": "o/r#9:v:999"})), "")
+        self.assertEqual(vtabs.pane_refs(pane(**refs)), [])
+        # Hidden sidebars repaint when only the ref changes, also on remote rows.
+        a = pane(pane_title="✳ Task", pane_current_command="claude", state="working", **refs)
+        b = dict(a, **{"@agent-refs": "o/r#4:a:999"})
+        self.assertNotEqual(vtabs.shown_signature([a], {}, [], {}, 1000), vtabs.shown_signature([b], {}, [], {}, 1000))
+        view = lambda rp: {"$0:@1": {"host": "box", "session": "main", "panes": [rp]}}  # noqa: E731
+        ra, rb = remote_pane(**a), remote_pane(**b)
+        self.assertNotEqual(vtabs.shown_signature([], view(ra), [], {}, 1000),
+                            vtabs.shown_signature([], view(rb), [], {}, 1000))
+
+    def test_parse_ref(self):
+        for text, want in [
+            ("https://github.com/Acme/App/pull/12/files#diff-1", ("acme", "app", "12")),
+            ("github.com/o/r/issues/3", ("o", "r", "3")),
+            ("o/r#5", ("o", "r", "5")),
+            ("app#7", ("", "app", "7")),
+            (" o/r#5\n", ("o", "r", "5")),
+            ("#7", None),
+            ("https://github.com/o/r", None),
+        ]:
+            self.assertEqual(vtabs.parse_ref(text), want, text)
+
+    def test_find_prefers_acted_then_newest_and_reaches_remote_sessions(self):
+        viewer = pane(pane_id="%1", window_id="@1", state="done", **{"@agent-refs": "o/app#12:v:999"})
+        actor = pane(pane_id="%2", window_id="@2", state="done", **{"@agent-refs": "o/app#12:a:500"})
+        other = pane(pane_id="%3", window_id="@3", state="done", **{"@agent-refs": "x/app#12:a:999"})
+        gone = pane(pane_id="%4", window_id="@4", **{"@agent-refs": "o/app#12:a:999"})  # agent exited
+        found = vtabs.find_matches(("o", "app", "12"), [viewer, actor, other, gone], {})
+        self.assertEqual([m[2]["pane_id"] for m in found], ["%2", "%1"])
+        self.assertEqual(found[0][3], "$0:@2")
+        # repo#N matches any owner.
+        self.assertEqual(len(vtabs.find_matches(("", "app", "12"), [viewer, actor, other], {})), 3)
+        # Remote: only the session its ssh window shows (one it can select).
+        shown = remote_pane(session_name="work", window_id="@5", state="working", **{"@agent-refs": "o/app#12:a:999"})
+        hidden = remote_pane(session_name="else", window_id="@6", state="working", **{"@agent-refs": "o/app#12:a:999"})
+        remotes = {"$0:@9": {"host": "box", "session": "work", "panes": [shown, hidden]}}
+        found = vtabs.find_matches(("o", "app", "12"), [actor], remotes)
+        self.assertEqual(found[0][3], "remote|box|work|@5|$0:@9")
+        self.assertEqual(len(found), 2)
+        self.assertEqual(vtabs.find_matches(("o", "app", "12"), [], dict(remotes, **{"$0:@9": dict(remotes["$0:@9"], lost=True)})), [])
+
+
 class ServerTests(unittest.TestCase):
     def setUp(self):
         # A stuck test must fail loudly, not stall the suite (and CI) for good.
@@ -1830,6 +1894,25 @@ class ServerTests(unittest.TestCase):
         self.vtabs("latest")  # so the next press moves on
         self.assertEqual(seen("main:1"), str(now - 100))
         self.vtabs("latest")  # nothing left
+
+    def test_find_switches_to_the_pane_that_touched_a_ref(self):
+        self.attach()
+        now = int(time.time())
+        target = self.panes("main:2")[-1][0]
+        self.tmux("split-window", "-d", "-t", "main:2", "-c", self.tmp, "sleep 600")
+        for name, value in (("@agent-state", "done"), ("@agent-refs", f"o/app#12:a:{now} o/r#3:v:{now}")):
+            self.tmux("set-option", "-p", "-t", target, name, value)
+        run = lambda *a: subprocess.run([sys.executable, str(SCRIPT), self.sock, "find", *a],  # noqa: E731
+                                        capture_output=True, text=True, timeout=20)
+        listed = run("app#12", "--list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("main:2", listed.stdout)
+        self.assertEqual(self.tmux("display", "-p", "#{window_index}"), "1")  # --list does not move
+        done = run("https://github.com/o/app/pull/12")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.tmux("display", "-p", "#{window_index} #{pane_id}"), f"2 {target}")
+        self.assertEqual(run("o/app#13").returncode, 1)
+        self.assertEqual(run("not a ref").returncode, 2)
 
     def test_conf_hooks_and_binding_parse(self):
         hooks = self.tmux("show-hooks", "-g").splitlines()

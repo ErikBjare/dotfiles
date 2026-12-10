@@ -348,9 +348,18 @@ def eye_time(session_id: str, session_name: str, duration_ms: float) -> tuple[fl
     return cached.get("secs"), cached.get("days") or [], cached.get("today")
 
 
+def agent_refs(data: dict) -> str:
+    try:
+        from agent_refs import refs_option
+        cwd = (data.get("workspace") or {}).get("current_dir") or data.get("cwd") or ""
+        return refs_option(data.get("session_id") or "", data.get("transcript_path") or "", cwd)
+    except Exception:
+        return ""
+
+
 def export_tmux(data: dict) -> None:
     """Publish this session's numbers as tmux options for the vtabs sidebar
-    widget: per pane @cc-model/@cc-ctx/@cc-cost/@cc-cache-exp, server-wide
+    widget: per pane @cc-model/@cc-ctx/@cc-cost/@cc-cache-exp/@agent-refs, server-wide
     @cc-7d/@cc-7d-reset. Calls tmux only when a value changed."""
     pane = os.environ.get("TMUX_PANE")
     if not pane or not os.environ.get("TMUX"):
@@ -369,6 +378,8 @@ def export_tmux(data: dict) -> None:
         # "" = no cache info yet (as cache_info shows nothing); "0" = cold.
         "@cc-cache-exp": (whole(pc.get("expires_at")) if pc.get("warm") else "0")
         if pc.get("caching_observed") else "",
+        # PRs/issues this session touched, for vtabs labels and `vtabs.py find`.
+        "@agent-refs": agent_refs(data),
     }
     glob = {"@cc-7d": whole(seven.get("used_percentage")), "@cc-7d-reset": whole(seven.get("resets_at"))}
     glob = {k: v for k, v in glob.items() if v}
