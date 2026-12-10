@@ -101,6 +101,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -2818,6 +2819,10 @@ static void spawn_hub(const char *py, const char *vtabs_py, const char *tmux_soc
 }
 
 static int try_connect(const char *hub_sock) {
+    struct stat st;
+    if (lstat(hub_sock, &st) != 0 || !S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) {
+        return -1;
+    }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct sockaddr_un addr;
@@ -3005,16 +3010,41 @@ int main(int argc, char **argv) {
 _PANE_SHIM_HASH = hashlib.sha1(PANE_SHIM_C.encode()).hexdigest()[:10]
 
 
+def _ensure_private_dir(path):
+    """Ensure `path` exists as a mode-0700 directory owned by this user; else None."""
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = path.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            return None
+        if st.st_mode & 0o077:
+            os.chmod(path, 0o700)
+            st = path.lstat()
+            if st.st_mode & 0o077:
+                return None
+        return path
+    except OSError:
+        return None
+
+
 def hub_socket_path():
-    """Unix socket path for the per-server vtabs hub (respecting sun_path limit)."""
+    """Unix socket path for the per-server vtabs hub (respecting sun_path limit
+    and never placing a socket directly in a world-writable temp dir)."""
     path = cache_dir() / f"hub-{_server_id()}.sock"
     if len(os.fsencode(path)) < 100:
         return path
     digest = hashlib.sha1(os.fsencode(path)).hexdigest()[:12]
-    alt = Path(tempfile.gettempdir()) / f"vtabs-hub-{os.getuid()}-{digest}.sock"
-    if len(os.fsencode(alt)) < 100:
-        return alt
-    return Path("/tmp") / f"vtabs-hub-{os.getuid()}-{digest}.sock"
+    uid = os.geteuid()
+    candidates = []
+    if xdg_rt := os.environ.get("XDG_RUNTIME_DIR"):
+        candidates.append(Path(xdg_rt) / "tmux-vtabs")
+    candidates.append(Path(tempfile.gettempdir()) / f"tmux-vtabs-{uid}")
+    candidates.append(Path("/tmp") / f"tmux-vtabs-{uid}")
+    for base in candidates:
+        cand = base / f"h-{digest}.sock"
+        if len(os.fsencode(cand)) < 100 and _ensure_private_dir(base) is not None:
+            return cand
+    return path
 
 
 def pane_shim_path():
@@ -3053,10 +3083,19 @@ def pane_shim_path():
         return None
 
 
+def _owned_socket(path):
+    """True only if `path` is a Unix socket owned by this user."""
+    try:
+        st = Path(path).lstat()
+        return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.geteuid()
+    except OSError:
+        return False
+
+
 def wake_hub():
     """Poke the running hub over its Unix socket; True if delivered."""
     sock_path = hub_socket_path()
-    if not sock_path.exists():
+    if not _owned_socket(sock_path):
         return False
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -3176,20 +3215,27 @@ class HubClient:
         self.inbuf = bytearray()
         self.want_bytes = 0
         self.outbuf = bytearray()
+        self.next_frame = None
         self.last_frame = None
         self.last_me_key = None
         self.pending_since = 0.0
         self.styled = False
 
     def queue(self, payload):
-        """Non-blocking send of a complete frame; drops stale unsent frames."""
-        if len(self.outbuf) > 65536:
-            self.outbuf.clear()
-        self.outbuf.extend(payload)
+        """Non-blocking send of a complete frame. Never truncates an in-flight
+        frame mid-sequence: if a previous frame is still draining, replaces the
+        single pending next-frame slot so stale frames coalesce at a boundary."""
+        if not self.outbuf:
+            self.outbuf.extend(payload)
+        else:
+            self.next_frame = payload
         return self.flush()
 
     def flush(self):
-        while self.outbuf:
+        while self.outbuf or self.next_frame is not None:
+            if not self.outbuf:
+                self.outbuf.extend(self.next_frame)
+                self.next_frame = None
             try:
                 sent = self.sock.send(self.outbuf)
             except BlockingIOError:
@@ -3573,7 +3619,7 @@ def hub():
             wlist = []
             for fd, c in list(clients.items()):
                 rlist.append(fd)
-                if c.outbuf:
+                if c.outbuf or c.next_frame is not None:
                     wlist.append(fd)
             try:
                 rready, wready, _ = select.select(rlist, wlist, [], timeout)
@@ -3709,8 +3755,13 @@ def _pane_client_py(pane):
     try:
         while True:
             if s is None:
-                cand = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                if not _owned_socket(sock_path):
+                    cand = None
+                else:
+                    cand = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 try:
+                    if cand is None:
+                        raise OSError("hub socket missing or not owned")
                     cand.connect(sock_path)
                     cand.setblocking(False)
                     cols, rows = get_size()
@@ -3719,7 +3770,8 @@ def _pane_client_py(pane):
                     retry = 0.025
                     connect_tries = 0
                 except OSError:
-                    cand.close()
+                    if cand is not None:
+                        cand.close()
                     connect_tries += 1
                     now = time.monotonic()
                     if connect_tries >= 4 and now - last_spawn >= 1.0:

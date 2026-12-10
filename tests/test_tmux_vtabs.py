@@ -2502,6 +2502,46 @@ class StabilityAndPerfTests(unittest.TestCase):
         self.assertGreater(mtime, 0)
         self.assertEqual(data, {"%1": {"ports": [], "stopped": ["vim"]}})
 
+    def test_hub_client_coalesces_pending_frames_without_truncating_in_flight(self):
+        sent_chunks = []
+
+        class SlowSock:
+            def __init__(self):
+                self.allow = 0
+
+            def fileno(self):
+                return 99
+
+            def send(self, buf):
+                if self.allow <= 0:
+                    raise BlockingIOError()
+                n = min(len(buf), self.allow)
+                sent_chunks.append(bytes(buf[:n]))
+                self.allow -= n
+                return n
+
+        sock = SlowSock()
+        c = vtabs.HubClient(sock)
+        # Partially send frame 1 (5 of 10 bytes); queue frames 2 and 3 while stalled.
+        sock.allow = 5
+        self.assertTrue(c.queue(b"<FRAME_01>"))
+        self.assertTrue(c.queue(b"<FRAME_02>"))
+        self.assertTrue(c.queue(b"<FRAME_03>"))
+        # Drain everything: frame 1 must finish intact, frame 2 dropped, frame 3 delivered whole.
+        sock.allow = 100
+        self.assertTrue(c.flush())
+        self.assertEqual(b"".join(sent_chunks), b"<FRAME_01><FRAME_03>")
+
+    def test_hub_socket_path_uses_private_0700_dir_for_long_cache_paths(self):
+        long_cache = "/" + "a" * 95
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": long_cache}, clear=False), \
+                patch.object(vtabs, "SOCKET", "/tmp/test-long-sock"):
+            p = vtabs.hub_socket_path()
+            self.assertLess(len(os.fsencode(p)), 100)
+            st = p.parent.lstat()
+            self.assertEqual(st.st_uid, os.geteuid())
+            self.assertEqual(st.st_mode & 0o077, 0)
+
     def test_cells_and_clip_ascii_and_unicode_parity(self):
         for s in ("", "hello", "1234567890", "✳ Task", "↳1 αβγ", "日本語test", "e\u0301clair"):
             expected = sum(
