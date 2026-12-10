@@ -858,12 +858,17 @@ class MoshAndSessionTests(unittest.TestCase):
         ]
         self.assertEqual(pick("~ @ erb-main3", rp, many, "229x81"), "work")
         self.assertEqual(pick("~ @ erb-main3", rp, many[:2], "80x24"), "work")
+        # A plain shell over ssh on that host: no hint points anywhere.
+        self.assertIsNone(pick("user@box: ~", rp, clients, "120x30"))
+        self.assertEqual(pick("user@box: ~", rp, clients[:1], "120x30"), "ops")  # only one attached
         # A bracketed window name is no session there: "[wip] x @ host".
         self.assertEqual(pick("[wip] x @ erb-main3", rp, clients, "229x81", previous="work"), "work")
         # A wrong hint (no such window) narrows nothing.
         self.assertEqual(pick("gone @ erb-main3", rp, clients, "229x81", previous="work"), "work")
         # No client rows (an older cache): sessions tmux marks attached.
-        self.assertIn(pick("~ @ h", rp, [], "1x1"), {"work", "ops"})
+        # (Two attached, nothing matches: no guess; the shown window still works.)
+        self.assertIsNone(pick("~ @ h", rp, [], "1x1"))
+        self.assertEqual(pick("plan @ h", rp, [], "1x1"), "work")
         self.assertIsNone(pick("~ @ h", None, [], "1x1"))
 
     def test_poll_output_round_trips_panes_and_clients(self):

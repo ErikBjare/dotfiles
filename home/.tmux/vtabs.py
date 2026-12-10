@@ -1368,11 +1368,13 @@ def pick_session(title, panes, clients, size, previous=None):
                 active.setdefault(p["session_name"], 0)
     candidates = sorted(sizes, key=lambda s: active[s])  # most recent last
 
+    matched = False  # did any hint point at a session (else: no guessing)
+
     def narrow(keep):
-        nonlocal candidates
+        nonlocal candidates, matched
         kept = [s for s in candidates if keep(s)]
         if kept:  # a hint that rules out everything is a wrong hint
-            candidates = kept
+            candidates, matched = kept, True
 
     if (win := title_window(title)) is not None:
         shown = {
@@ -1383,7 +1385,11 @@ def pick_session(title, panes, clients, size, previous=None):
     narrow(lambda s: size in sizes[s])
     if previous in candidates:
         return previous
-    return candidates[-1] if candidates else None  # clients sort by activity
+    if matched or len(candidates) == 1:
+        return candidates[-1] if candidates else None  # clients sort by activity
+    # Nothing points at a session (e.g. a plain shell on a host where others
+    # have tmux attached): this pane shows none of them.
+    return None
 
 
 CLIENT_FIELDS = ("client_session", "client_width", "client_height", "client_activity")
