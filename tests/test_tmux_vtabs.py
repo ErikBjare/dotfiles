@@ -222,6 +222,17 @@ class HarnessTests(unittest.TestCase):
         # Anything else: no mark, the row as before.
         self.assertEqual(len(row(pane_current_command="vim")), len(row(pane_current_command="claude")) - 1)
         self.assertEqual(cells_of(row(pane_current_command="claude")), 40 - 1)  # same width
+        # A leftover tag: not at a shell, and not over a running agent's own name.
+        self.assertIsNone(vtabs.harness(pane(pane_current_command="fish", **{"@agent-harness": "gptme"})))
+        self.assertEqual(vtabs.harness(pane(pane_current_command="claude", **{"@agent-harness": "gptme"})), "claude")
+        self.assertIn("@agent-harness", vtabs.AGENT_OPTIONS)  # dropped with stale agent state
+
+    def test_narrow_rows_keep_the_state_glyph(self):
+        p = pane(pane_title="✳ Task", pane_current_command="claude", state="blocked", since="900")
+        for cols in range(13, 22):  # (12 overflows on master too: label minimum)
+            segs = vtabs.build([p], p, cols, 5, now=1000)[1][0]
+            self.assertLessEqual(cells_of(segs), cols, cols)
+            self.assertEqual(segs[-1][0], "!", cols)
 
 
 def cells_of(segs):

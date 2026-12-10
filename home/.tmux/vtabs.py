@@ -400,8 +400,13 @@ HARNESSES = {
 def harness(pane):
     """The agent harness in a pane: @agent-harness (set by agent-status.py
     for gptme, which runs as a python process), else its command's name."""
-    name = pane.get("@agent-harness") or pane["pane_current_command"]
-    return name if name in HARNESSES else None
+    command = pane["pane_current_command"]
+    if command in HARNESSES:  # a running agent's own name beats a leftover tag
+        return command
+    if command in SHELLS:  # back at a shell: whatever ran has ended
+        return None
+    tag = pane.get("@agent-harness")
+    return tag if tag in HARNESSES else None
 
 
 def window_info(panes):
@@ -938,9 +943,13 @@ def window_rows(win, selected, idx_w, cols, now=0):
     extra = f" +{win['extra']}" if win["extra"] else ""
     when = age(win.get("since", ""), now) if win["state"] else ""
     when_w = max(AGE_W, cells(when)) + 1 if when else 0
-    mark = HARNESSES.get(win.get("harness"))
     # "▌NN " + [harness " "] + label + extra + " " + [age + " "] + glyph + " "
-    text_w = max(cols - idx_w - 5 - when_w - (2 if mark else 0), 4)
+    text_w = max(cols - idx_w - 5 - when_w, 4)
+    mark = HARNESSES.get(win.get("harness"))
+    if mark and text_w - 2 >= 4:  # too narrow: the state glyph comes first
+        text_w -= 2
+    else:
+        mark = None
     label = clip(win["label"], max(text_w - cells(extra), 1), ellipsis=True)
     glyph, colour = BADGES.get(win["state"], (" ", 0))
     fresh = win["state"] in ATTENTION  # blocked/error/unseen done
@@ -2756,7 +2765,7 @@ STALE_AFTER = 15
 SHELL_FORMAT = "#{m/r:^(" + "|".join(sorted(SHELLS)) + ")$,#{pane_current_command}}"
 # Not @cc-*: the widget already ignores them without @agent-state, and
 # statusline.py's export cache assumes only SessionEnd unsets them.
-AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen")
+AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen", "@agent-harness")
 
 
 def clear_stale(panes, now, at_shell, procs, procs_at):
