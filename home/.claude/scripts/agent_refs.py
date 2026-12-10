@@ -23,6 +23,7 @@ state are cached per session, so a render reads only new lines.
     agent_refs.py TRANSCRIPT [CWD]   print the option value for a transcript
 """
 
+import hashlib
 import json
 import os
 import re
@@ -33,7 +34,7 @@ import time
 from datetime import datetime
 
 CACHE_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "claude-statusline")
-CACHE_VERSION = 1
+CACHE_VERSION = 2  # 2: an acted ref's time is its last action, not its last mention
 MAX_ACTED = 8
 MAX_VIEWED = 4
 
@@ -134,6 +135,8 @@ def github_repo(cwd, repos):
                     break
         except Exception:
             pass
+        if not found:
+            return ""  # not memoized: a remote may be added (or git was slow)
         repos[cwd] = found
     return repos[cwd]
 
@@ -263,8 +266,13 @@ def scan_line(entry, state, cwd):
     when = entry_time(entry)
 
     def touch(ref, acted):
+        # [1, last acted] once acted on (a later view does not make it newer),
+        # else [0, last viewed].
         old = refs.get(ref, [0, 0])
-        refs[ref] = [int(old[0] or acted), max(old[1], when)]
+        if acted:
+            refs[ref] = [1, max(old[1] if old[0] else 0, when)]
+        elif not old[0]:
+            refs[ref] = [0, max(old[1], when)]
 
     commands = []
     if entry.get("type") == "assistant" and not entry.get("isSidechain"):
@@ -358,4 +366,5 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
     path = sys.argv[1]
-    print(refs_option("cli-" + str(abs(hash(path))), path, sys.argv[2] if len(sys.argv) > 2 else ""))
+    key = "cli-" + hashlib.sha1(os.path.abspath(path).encode()).hexdigest()[:16]  # stable across runs
+    print(refs_option(key, path, sys.argv[2] if len(sys.argv) > 2 else ""))

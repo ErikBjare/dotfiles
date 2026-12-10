@@ -136,6 +136,32 @@ class TranscriptTests(unittest.TestCase):
         self.write(dict(self.bash("gh pr merge 5 -R o/r", "2026-01-01T00:03:00Z"), isSidechain=True))
         self.assertNotIn("#5", agent_refs.refs_option("s", self.path))
 
+    def test_acted_time_is_the_last_action_not_the_last_mention(self):
+        self.write(
+            self.bash("gh pr merge 5 -R o/r", "2026-01-01T00:00:00Z", "t1"),
+            self.bash("gh pr comment 7 -R o/r", "2026-01-01T00:01:00Z", "t2"),
+            self.bash("gh pr view 5 -R o/r", "2026-01-01T00:02:00Z", "t3"),
+            self.bash("gh pr view 8 -R o/r", "2026-01-01T00:03:00Z", "t4"),
+        )
+        self.assertEqual(agent_refs.refs_option("s", self.path),
+                         "o/r#8:v:1767225780 o/r#7:a:1767225660 o/r#5:a:1767225600")
+
+    def test_unresolved_repo_is_retried(self):
+        with tempfile.TemporaryDirectory() as d:
+            repos = {}
+            subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+            self.assertEqual(refs("gh pr merge 3", d, repos), [])
+            subprocess.run(["git", "-C", d, "remote", "add", "origin", "https://github.com/o/r"], check=True)
+            self.assertEqual(refs("gh pr merge 3", d, repos), [("o/r#3", True)])
+
+    def test_cli_cache_name_is_stable(self):
+        env = {**os.environ, "TMPDIR": self.tmp.name + "/"}
+        self.write(self.bash("gh pr merge 4 -R o/r", "2026-01-01T00:00:00Z"))
+        for _ in range(2):
+            subprocess.run(["python3", str(SCRIPT), self.path], env=env, check=True, capture_output=True)
+        cache = Path(self.tmp.name, "claude-statusline")
+        self.assertEqual(len([f for f in os.listdir(cache) if f.startswith("refs-cli-")]), 1)
+
     def test_agy_run_command(self):
         self.write({"type": "PLANNER_RESPONSE", "created_at": "2026-01-01T00:00:00Z",
                     "tool_calls": [{"name": "run_command",
