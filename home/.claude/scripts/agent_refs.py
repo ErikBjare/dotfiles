@@ -113,8 +113,15 @@ def gh_number_refs(words, cwd, repos):
                 repo = rest[j + 1]
             elif arg.startswith("--repo="):
                 repo = arg.split("=", 1)[1]
-            elif not number and re.fullmatch(r"#?\d+", arg) and prev not in VALUE_FLAGS:
+            elif prev in VALUE_FLAGS or number:
+                continue
+            elif re.fullmatch(r"#?\d+", arg):
                 number = arg.lstrip("#")
+            elif m := URL.fullmatch(arg.removeprefix("https://").removeprefix("http://").removeprefix("www.")):
+                # `gh pr merge https://github.com/o/r/pull/1`: the target itself
+                if not repo:
+                    repo = f"{m[1]}/{m[2]}"
+                number = m[3]
         repo = repo.removeprefix("https://github.com/").removeprefix("github.com/").strip("/")
         if number and not re.fullmatch(rf"{NAME}/{NAME}", repo):
             repo = github_repo(cwd, repos)
@@ -141,9 +148,6 @@ def command_refs(command, cwd="", repos=None):
         refs = gh_number_refs(words, here, repos)
         named = [f"{m[1]}/{m[2]}#{m[3]}" for m in URL.finditer(segment)]
         named += [f"{m[1]}/{m[2]}#{m[3]}" for m in SHORT.finditer(segment)]
-        if words[:1] == ["gh"] and len(words) > 2 and words[1] in GH_VERBS and words[2] in GH_VERBS[words[1]]:
-            # `gh pr merge https://github.com/o/r/pull/1`: the verb decides
-            acted = acted or words[2] not in GH_VIEW
         api = [f"{m[1]}/{m[2]}#{m[3]}" for m in API.finditer(segment)] if "api" in words else []
         api_write = bool(api) and (
             any(w in API_WRITE or w.startswith(("--field=", "--raw-field=")) for w in words)
@@ -154,7 +158,10 @@ def command_refs(command, cwd="", repos=None):
         found += refs
         found += [(r, acted) for r in named]
         found += [(r, api_write or acted) for r in api]
-    return found
+    merged = {}  # one entry per ref: acted if any mention acted
+    for ref, acted in found:
+        merged[ref] = merged.get(ref, False) or acted
+    return list(merged.items())
 
 
 def entry_time(entry):

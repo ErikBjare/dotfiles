@@ -1702,6 +1702,27 @@ class RefTests(unittest.TestCase):
         self.assertEqual(vtabs.find_matches(("o", "app", "12"), [], dict(remotes, **{"$0:@9": dict(remotes["$0:@9"], lost=True)})), [])
 
 
+    def test_find_remote_selects_the_matched_pane_and_its_ssh_pane(self):
+        ssh = pane(pane_id="%7", window_id="@9", pane_current_command="ssh")
+        agent = remote_pane(session_name="work", window_id="@5", pane_id="%42", pane_active="0",
+                            state="working", **{"@agent-refs": "o/app#12:a:999"})
+        remotes = {"$0:@9": {"host": "box", "session": "work", "panes": [agent],
+                             "conn": ("--", "box"), "pane": "%7"}}
+        calls = []
+        with patch.object(vtabs, "snapshot", return_value=[ssh]), \
+                patch.object(vtabs.Shared, "read", return_value=remotes), \
+                patch.object(vtabs, "remote_select", lambda *a: calls.append(("remote", *a))), \
+                patch.object(vtabs, "tmux", lambda *a, **k: calls.append(("tmux", *a))), \
+                patch("sys.stdout"):
+            vtabs.find("o/app#12")
+        self.assertEqual(calls[0], ("remote", "remote|box|work|@5|$0:@9", ("--", "box"), "%42"))
+        self.assertEqual(calls[1], ("tmux", "switch-client", "-t", "$0:@9", ";", "select-pane", "-t", "%7"))
+        # The ssh command selects the window and then the pane.
+        with patch.object(vtabs.subprocess, "Popen") as popen, patch.object(vtabs, "mark_remote_active"):
+            vtabs.remote_select("remote|box|work|@5|$0:@9", ("--", "box"), "%42")
+        self.assertTrue(popen.call_args[0][0][-1].endswith("select-window -t work:@5 ';' select-pane -t %42"))
+
+
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class ServerTests(unittest.TestCase):
     def setUp(self):

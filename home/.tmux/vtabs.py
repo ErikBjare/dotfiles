@@ -2100,7 +2100,7 @@ class Remotes:
                     claimed.setdefault(ckey, {}).setdefault(session, set()).add(p["pane_id"])
             out[key(p)] = {
                 "host": host, "conn": conn, "session": session, "panes": remote,
-                "failed": ckey in self.failed,
+                "failed": ckey in self.failed, "pane": p["pane_id"],
             }  # fmt: skip
             # host|key|session: no tab (the snapshot separator); host and key hold no "|"
             tag = "|".join((host, ckey, session or ""))
@@ -2225,8 +2225,9 @@ def set_if(pane, name, old, new, when=None):
     return ("set-option", "-pF", "-t", pane, name, value)
 
 
-def remote_select(target, conn):
-    """Select a remote window (from a remote_target) over the pane's connection.
+def remote_select(target, conn, pane=None):
+    """Select a remote window (from a remote_target) over the pane's
+    connection, and in it remote `pane` if given.
 
     The host's cache is updated at once, so the highlight follows the click
     in every sidebar (the next poll confirms it) instead of up to
@@ -2234,7 +2235,8 @@ def remote_select(target, conn):
     host, session, wid, _ = parse_remote_target(target)
     mark_remote_active(conn_key(host, conn), session, wid)
     subprocess.Popen(
-        ssh_command(conn, f"tmux select-window -t {shlex.quote(session + ':' + wid)}"),
+        ssh_command(conn, f"tmux select-window -t {shlex.quote(session + ':' + wid)}"
+                          + (f" ';' select-pane -t {shlex.quote(pane)}" if pane else "")),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )  # fmt: skip
@@ -2979,7 +2981,8 @@ def find(text="", *flags):
         print(f"not a PR/issue: {text!r} (want a URL, owner/repo#N or repo#N)")
         raise SystemExit(2)
     now = int(time.time())
-    matches = find_matches(query, snapshot(), Shared.read(now) or {})
+    remotes = Shared.read(now) or {}
+    matches = find_matches(query, snapshot(), remotes)
     name = f"{query[1]}#{query[2]}"
     if not matches:
         print(f"no agent session has touched {name}")
@@ -2987,9 +2990,11 @@ def find(text="", *flags):
     if "--list" not in flags:
         acted, when, p, target = matches[0]
         if target.startswith("remote|"):
+            # The matched remote pane, and locally the ssh pane showing it.
             local = parse_remote_target(target)[3]
-            remote_select(target, (Shared.read(now) or {})[local]["conn"])
-            tmux("switch-client", "-t", local)
+            remote_select(target, remotes[local]["conn"], p["pane_id"])
+            ssh_pane = remotes[local].get("pane")
+            tmux("switch-client", "-t", local, *([";", "select-pane", "-t", ssh_pane] if ssh_pane else []))
         else:
             tmux("switch-client", "-t", target, ";", "select-pane", "-t", p["pane_id"])
     for acted, when, p, target in matches:

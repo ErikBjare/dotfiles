@@ -41,6 +41,10 @@ class CommandRefsTests(unittest.TestCase):
     def test_urls_short_refs_watchers_and_api(self):
         self.assertEqual(refs("open https://github.com/o/r/pull/4/files"), [("o/r#4", False)])
         self.assertEqual(refs("gh pr merge https://github.com/o/r/pull/4"), [("o/r#4", True)])
+        self.assertEqual(refs("gh pr view https://github.com/o/r/pull/4 --comments"), [("o/r#4", False)])
+        # Only the command's own target is acted on, not refs its text mentions.
+        self.assertEqual(refs('gh pr comment 5 -R o/r --body "superseded by o/r#9, see https://github.com/o/r/pull/8"'),
+                         [("o/r#5", True), ("o/r#8", False), ("o/r#9", False)])
         self.assertEqual(refs("~/x/scripts/pr-watch.py o/r#5 o/s#6"), [("o/r#5", True), ("o/s#6", True)])
         self.assertEqual(refs("gh api repos/o/r/pulls/7/comments"), [("o/r#7", False)])
         self.assertEqual(refs("gh api repos/o/r/pulls/7/comments/1/replies -f body=x"), [("o/r#7", True)])
