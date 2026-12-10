@@ -113,7 +113,14 @@ sketchybar --add item clock right \
              script="$PLUGIN_DIR/battery.sh" \
            --subscribe battery \
              system_woke \
-             power_source_change
+             power_source_change \
+           \
+           --add item load right \
+           --set load \
+             update_freq=5 \
+             icon=󰊚 \
+             script="$PLUGIN_DIR/load.sh" \
+           --subscribe load system_woke
 
 ##### Force all scripts to run the first time #####
 sketchybar --update
