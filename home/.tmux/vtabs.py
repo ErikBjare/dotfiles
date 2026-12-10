@@ -3439,12 +3439,12 @@ def hub():
                     if any_visible:
                         mark_seen(panes)
                     try:
-                        remotes.discover(panes)
                         if any_visible:
+                            remotes.discover(panes)
                             remotes.poll()
+                            remotes_view = remotes.view(panes, now)
                         else:
                             remotes.collect()
-                        remotes_view = remotes.view(panes, now)
                     except Exception:
                         note_error()
                     try:
@@ -3503,7 +3503,7 @@ def hub():
                             wlines_cache[key_w] = widget.lines(key_w)
                         return wlines_cache[key_w]
 
-                    sample_cols = registered[0].cols if registered else 32
+                    sample_cols = max((c.cols for c in registered), default=32)
                     shared_sig = shown_signature(
                         panes, remotes_view, wlines_for(sample_cols), procs_data, now
                     )
@@ -3830,7 +3830,7 @@ def ensure(target=None):
             for a in (str(shim), script, SOCKET, str(hub_socket_path()), exit_log, sys.executable)
         )
     else:
-        cmd = f"exec {shlex.quote(sys.executable)} {shlex.quote(script)} {shlex.quote(SOCKET)} render"
+        cmd = f"exec python3 {shlex.quote(script)} {shlex.quote(SOCKET)} render"
     split = f"split-window -fhbd -l {width()} -t "
     to_split = []
     for wid, wpanes in windows(snapshot()).items():
