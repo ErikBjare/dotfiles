@@ -1941,9 +1941,12 @@ class ServerTests(unittest.TestCase):
         now = int(time.time())
         # A pane running "claude" (the harness that writes @agent-refs).
         claude = Path(self.tmp, "claude")
-        shutil.copy(shutil.which("sleep"), claude)  # a copy: a symlink keeps "sleep" on macOS
+        # A copy of bash (a symlink keeps the old name on macOS; coreutils may
+        # be one multi-call binary that dispatches on its name), waiting in a
+        # builtin so no child takes the foreground.
+        shutil.copy(shutil.which("bash"), claude)
         target = self.tmux("split-window", "-P", "-F", "#{pane_id}", "-t", "main:2", "-c", self.tmp,
-                           f"{claude} 600")
+                           f"exec {claude} -c 'read -t 600'")
         self.wait_for(lambda: self.tmux("display", "-p", "-t", target, "#{pane_current_command}") == "claude")
         self.tmux("select-pane", "-t", self.panes("main:2")[-2][0])
         for name, value in (("@agent-state", "done"), ("@agent-refs", f"o/app#12:a:{now} o/r#3:v:{now}")):
