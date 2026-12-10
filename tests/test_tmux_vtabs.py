@@ -888,6 +888,20 @@ class MoshAndSessionTests(unittest.TestCase):
         self.assertEqual(pick("plan @ h", rp, [], "1x1"), "work")
         self.assertIsNone(pick("~ @ h", None, [], "1x1"))
 
+    def test_status_probe_ignores_screen_content(self):
+        match = vtabs.match_status_line
+        # Status bar off (or at the bottom) and ordinary output on the top line.
+        lines = ["1 file changed, 3 insertions(+)", "", "❯ "]
+        self.assertEqual(match(lines, {"0", "1"}), "1")  # without the window: fooled
+        self.assertIsNone(match(lines, {"0", "1"}, window="zsh"))
+        # A real status bar names the shown window.
+        self.assertEqual(match(["❯ ", "[0] 0:zsh* 1:vim"], {"0", "1"}, window="zsh"), "0")
+        self.assertEqual(
+            match(["❯ ", " bob-operator   1  claude:erbot +   erb-main3"],
+                  {"bob-operator", "fleet-scout"}, window="claude:erbot"),
+            "bob-operator",
+        )  # fmt: skip
+
     def test_poll_output_round_trips_panes_and_clients(self):
         rp, _ = self.remote()
         line = vtabs.SEP.join(rp[0].get(f, "") for f in vtabs.FIELDS)

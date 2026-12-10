@@ -1580,17 +1580,23 @@ def title_window(title):
     return name if at and name else None
 
 
-def match_status_line(lines, candidates):
+def match_status_line(lines, candidates, window=None):
     """Find which candidate tmux session name sits at the left edge of the remote
     status bar (bottom or top non-empty line of a captured pane). Anchored to
     status-left so mid-line window indices like `1:zsh` never match; longest
-    match wins, tie-broken deterministically by name."""
+    match wins, tie-broken deterministically by name.
+
+    `window` (the shown window's name, from the title): a status bar lists
+    window names, so a line without it is screen content, not a status bar
+    ("1 file changed" with the status bar off is not session 1)."""
     nonempty = [line for line in lines if line.strip()]
     if not nonempty or not candidates:
         return None
     edge_lines = [nonempty[-1]] + ([nonempty[0]] if len(nonempty) > 1 else [])
     ordered = sorted(candidates, key=lambda name: (-len(name), name))
     for line in edge_lines:
+        if window and window not in line:
+            continue
         for name in ordered:
             pat = rf"^[\s\[\(\u2500-\u257f\ue0b0-\ue0b3]*{re.escape(name)}(?:$|[\s\]\)\u2500-\u257f\ue0b0-\ue0b3])"
             if re.search(pat, line):
@@ -1869,7 +1875,8 @@ class Remotes:
         if cached and now - cached[0] < REMOTE_EVERY:
             return cached[1]
         res = tmux("capture-pane", "-p", "-t", pane_id)
-        matched = match_status_line(res.stdout.splitlines(), candidates) if res.returncode == 0 else None
+        lines = res.stdout.splitlines()
+        matched = match_status_line(lines, candidates, title_window(title)) if res.returncode == 0 else None
         if len(self.status_cache) > 64:
             self.status_cache.clear()
         self.status_cache[ck] = (now, matched)
