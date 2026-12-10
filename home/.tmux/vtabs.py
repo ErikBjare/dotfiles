@@ -1143,25 +1143,47 @@ class Sidebar:
         return self.visible() and self.me["pane_active"] == "1"
 
     def update(self):
-        """Refresh the snapshot; False when this sidebar should exit."""
+        """Refresh the snapshot; False when this sidebar should exit.
+
+        Only a gone server or pane ends it. Anything else is a moment of
+        trouble (load, a stalled client, fork failing): on 2026-12-10 13
+        sidebars died together of one, across sessions. Wait it out."""
+        misses = 0
         while True:
             try:
                 self.panes = snapshot()
-                break
             except subprocess.TimeoutExpired:
-                # A busy server (load, a stalled client) is not a gone one:
-                # exiting here closed the pane, and the window lost its
-                # sidebar for good. Wait it out (each try waits 5 s).
-                note_error()
+                note_error()  # each try already waited 5 s
+                continue
             except SystemExit as e:
                 if isinstance(e.code, int):  # killed() (SIGHUP/SIGTERM): already recorded
                     raise
-                note_exit(self.pane, f"list-panes failed: {e}")
-                return False  # server gone
-        self.me = own_record(self.panes, self.pane)
-        if self.me is None:
-            note_exit(self.pane, f"own pane not in list-panes ({len(self.panes)} panes)")
-        return self.me is not None
+                if server_gone(str(e)):
+                    note_exit(self.pane, f"list-panes failed: {e}")
+                    return False
+                note_error()
+                time.sleep(1)
+                continue
+            except Exception:  # e.g. OSError: fork or file limits
+                note_error()
+                time.sleep(1)
+                continue
+            self.me = own_record(self.panes, self.pane)
+            if self.me is not None:
+                return True
+            misses += 1  # a partial listing must not close the pane: look twice
+            if misses >= 2:
+                note_exit(self.pane, f"own pane not in list-panes ({len(self.panes)} panes)")
+                return False
+            time.sleep(1)
+
+
+GONE = ("no server running", "error connecting", "server exited")
+
+
+def server_gone(message):
+    """Whether a failed tmux call means the server itself is gone."""
+    return not os.path.exists(SOCKET) or any(text in message.lower() for text in GONE)
 
 
 # ---------------------------------------------------------------- remote
@@ -1572,6 +1594,11 @@ def mosh_command_info(argv):
         return None
     port = argv[-1]
     args = argv[argv.index("-#") + 1 : -3]
+    # mosh joined its argv with spaces: a quoted --ssh value (e.g. a
+    # ProxyCommand) cannot be split back reliably. No tree beats polling
+    # the wrong host (the jump host instead of the destination).
+    if any(a.startswith("--ssh") for a in args) and any(q in a for a in args for q in "\"'"):
+        return None
     ssh_keep, dest, remote_argv, i = [], None, [], 0
     while i < len(args):
         arg = args[i]
@@ -2586,8 +2613,9 @@ def render():
                 if wake_r in ready:
                     os.read(wake_r, 512)
                     last = None  # resized: repaint
-            except subprocess.TimeoutExpired:
-                note_error()  # tmux busy (5 s): skip this pass
+            except Exception:  # tmux busy (5 s), fork failing...: skip this pass
+                note_error()
+                time.sleep(0.5)
     except Exception:
         note_error()
         note_exit(pane, "crashed: " + traceback.format_exc())

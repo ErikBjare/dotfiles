@@ -808,6 +808,9 @@ class MoshAndSessionTests(unittest.TestCase):
             ("mosh-client -# --local box | 127.0.0.1 60001", None),
             ("mosh-client -# -- box | 1.2.3.4 60010", ("box", ("--", "box"))),
             ("mosh-client 1.2.3.4 60010", None),  # run by hand: no destination
+            # A quoted --ssh value cannot be split back: unknown, not the jump host.
+            ("""mosh-client -# --ssh=ssh -o ProxyCommand="ssh -W %h:%p bastion" box | 1.2.3.4 60010""",
+             None),
             ("mosh-client -# --predict=always | 1.2.3.4 60010", None),
         ]:  # fmt: skip
             self.assertEqual(vtabs.conn_target(cmd.split()), want, cmd)
@@ -1139,6 +1142,25 @@ class StallTests(unittest.TestCase):
             )  # fmt: skip
             self.assertEqual(result.returncode, 0, (command, result.stderr))
         self.assertTrue((Path(tmp) / "tmux-vtabs" / "sidebar-error.log").exists())  # logged instead
+
+    def test_update_rides_out_transient_failures(self):
+        sock = tempfile.NamedTemporaryFile(delete=False)
+        self.addCleanup(os.unlink, sock.name)
+        bar = vtabs.Sidebar("%0")
+        me = pane(pane_id="%0")
+        results = iter([SystemExit("server busy"), OSError(35, "fork: Resource temporarily unavailable"),
+                        [pane(pane_id="%1")], [me]])  # fmt: skip
+
+        def snapshot():
+            r = next(results)
+            if isinstance(r, BaseException):
+                raise r
+            return r
+
+        with patch.object(vtabs, "SOCKET", sock.name), patch.object(vtabs, "snapshot", snapshot), \
+                patch.object(vtabs.time, "sleep"):
+            self.assertTrue(bar.update())  # errors, then a listing without it once: still here
+        self.assertFalse(self.log.with_name("sidebar-exits.log").exists())
 
     def test_update_exits_when_server_or_pane_is_gone(self):
         bar = vtabs.Sidebar("%0")
