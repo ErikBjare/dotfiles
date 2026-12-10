@@ -31,6 +31,11 @@ class CommandRefsTests(unittest.TestCase):
         # Flag values are not the number; listing commands name nothing.
         self.assertEqual(refs("gh pr comment --body 4 8", "/w", repos), [("acme/app#8", True)])
         self.assertEqual(refs("gh pr list --limit 30", "/w", repos), [])
+        # ...per verb: boolean short flags before the number do not swallow it.
+        for cmd in ("gh pr review -a 12", "gh pr review -c 12 -b ok", "gh pr merge -m 12",
+                    "gh pr merge -s -d 12", "gh pr close -c bye 12", "gh pr edit -m v1 12"):
+            self.assertEqual(refs(cmd + " -R o/r", "/w", repos), [("o/r#12", True)], cmd)
+        self.assertEqual(refs("gh pr view -c 12 -R o/r", "/w", repos), [("o/r#12", False)])
         # No repo to resolve: nothing rather than a guess.
         self.assertEqual(refs("gh pr view 12", "/nowhere", {"/nowhere": ""}), [])
 

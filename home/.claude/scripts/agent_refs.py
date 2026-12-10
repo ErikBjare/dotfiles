@@ -49,9 +49,21 @@ GH_VERBS = {
               "unpin", "transfer", "develop"},
 }
 GH_VIEW = {"view", "diff"}
-VALUE_FLAGS = {"-L", "--limit", "-b", "--body", "-t", "--title", "-m", "--milestone",
-               "-a", "--assignee", "-l", "--label", "-B", "--base", "-H", "--head",
-               "-F", "--body-file", "--json", "-q", "--jq", "--template", "-c"}
+# Flags that take the next word as their value, so it is not the number.
+# Short flags differ per verb (`pr review -a` approves, `pr merge -m` merges,
+# `pr close -c` takes a comment); long ones are unambiguous.
+LONG_VALUE_FLAGS = {"--body", "--body-file", "--title", "--subject", "--json", "--jq", "--template",
+                    "--limit", "--milestone", "--base", "--head", "--author-email", "--interval",
+                    "--comment", "--reason", "--match-head-commit", "--add-label", "--remove-label",
+                    "--add-assignee", "--remove-assignee", "--add-reviewer", "--remove-reviewer",
+                    "--add-project", "--remove-project", "--branch", "--name", "--duplicate-of"}
+SHORT_VALUE_FLAGS = {
+    "view": {"-q", "-t"}, "diff": set(), "checks": {"-i"}, "comment": {"-b", "-F"},
+    "review": {"-b", "-F"}, "merge": {"-b", "-F", "-t", "-A"}, "close": {"-c", "-r"},
+    "reopen": {"-c"}, "edit": {"-b", "-F", "-t", "-m", "-B"}, "checkout": {"-b"},
+    "develop": {"-b", "-n", "-R"}, "transfer": set(), "ready": set(),
+}
+DEFAULT_SHORT_VALUE_FLAGS = {"-b", "-F", "-t", "-q"}
 API_WRITE = {"-f", "-F", "--field", "--raw-field", "--input"}
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
 # Words that run the rest of the line as the command (timeout takes a duration).
@@ -153,6 +165,7 @@ def gh_number_refs(words, cwd, repos):
         if verb not in GH_VERBS.get(kind, ()):
             continue
         rest = words[i + 3:]
+        value_flags = LONG_VALUE_FLAGS | SHORT_VALUE_FLAGS.get(verb, DEFAULT_SHORT_VALUE_FLAGS)
         repo, number = "", ""
         for j, arg in enumerate(rest):
             prev = rest[j - 1] if j else ""
@@ -160,7 +173,7 @@ def gh_number_refs(words, cwd, repos):
                 repo = rest[j + 1]
             elif arg.startswith("--repo="):
                 repo = arg.split("=", 1)[1]
-            elif prev in VALUE_FLAGS or number:
+            elif prev in value_flags or number:
                 continue
             elif re.fullmatch(r"#?\d+", arg):
                 number = arg.lstrip("#")
