@@ -2602,8 +2602,9 @@ class Shared:
         _SHARED_READ_CACHE = (*ck, found)
         return found
 
-    def publish(self, bar, now):
-        data = json.dumps(bar.remotes, sort_keys=True)
+    def publish_remotes(self, remotes):
+        """Write remotes to the shared cache only when changed; otherwise bump mtime."""
+        data = json.dumps(remotes, sort_keys=True)
         mono = time.monotonic()
         path = self.path()
         if data != self.written:
@@ -2622,6 +2623,9 @@ class Shared:
                 tmp.write_text(data)
                 os.replace(tmp, path)
                 self.written, self.written_at = data, mono
+
+    def publish(self, bar, now):
+        self.publish_remotes(bar.remotes)
         sig = shown_signature(bar.panes, bar.remotes, bar.widget, bar.procs, now)
         if sig != self.sig:
             if self.sig is not None:
@@ -3240,6 +3244,7 @@ def hub():
 
     remotes = Remotes()
     widget = Widget()
+    common = Shared()
     scan = HubProcs(wake_w)
     at_shell = {}
     watching = False
@@ -3443,6 +3448,7 @@ def hub():
                             remotes.discover(panes)
                             remotes.poll()
                             remotes_view = remotes.view(panes, now)
+                            common.publish_remotes(remotes_view)
                         else:
                             remotes.collect()
                     except Exception:
