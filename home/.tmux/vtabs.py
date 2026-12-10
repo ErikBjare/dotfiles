@@ -1153,9 +1153,12 @@ class Sidebar:
                 # exiting here closed the pane, and the window lost its
                 # sidebar for good. Wait it out (each try waits 5 s).
                 note_error()
-            except SystemExit:
+            except SystemExit as e:
+                note_exit(self.pane, f"list-panes failed: {e}")
                 return False  # server gone
         self.me = own_record(self.panes, self.pane)
+        if self.me is None:
+            note_exit(self.pane, f"own pane not in list-panes ({len(self.panes)} panes)")
         return self.me is not None
 
 
@@ -1193,6 +1196,28 @@ def note_error():
         text = time.strftime("%Y-%m-%d %H:%M:%S ") + traceback.format_exc()
         (cache_dir() / "sidebar-error.log").write_text(text)
     except OSError:
+        pass
+
+
+EXIT_LOG_KEEP = 200  # lines of sidebar-exits.log kept
+
+
+def note_exit(pane, reason):
+    """Record why a sidebar went away; heal() puts it back within a minute, so
+    without this a lost sidebar leaves no trace. Appends (unlike note_error):
+    the pattern across exits is the evidence. Never raises: it runs on the
+    way out, from signal handlers too."""
+    try:
+        cache_dir().mkdir(parents=True, exist_ok=True)
+        log = cache_dir() / "sidebar-exits.log"
+        try:
+            lines = log.read_text().splitlines()[-(EXIT_LOG_KEEP - 1):]
+        except OSError:
+            lines = []
+        reason = " | ".join(str(reason).strip().splitlines()[-3:])
+        lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {pane} pid={os.getpid()} {reason}")
+        log.write_text("\n".join(lines) + "\n")
+    except Exception:
         pass
 
 
@@ -2407,6 +2432,15 @@ def render():
     signal.signal(signal.SIGWINCH, lambda *_: None)
     signal.set_wakeup_fd(wake_w)
 
+    def killed(sig, _frame):
+        # SIGHUP: tmux closed the pane (kill-pane/kill-window, from a hook,
+        # a script, or a test that reached this server instead of its own).
+        note_exit(pane, f"signal {signal.Signals(sig).name}")
+        raise SystemExit(128 + sig)
+
+    signal.signal(signal.SIGHUP, killed)
+    signal.signal(signal.SIGTERM, killed)
+
     bar = Sidebar(pane)
     remotes, widget, scan, common = Remotes(), Widget(), Procs(), Shared()
     at_shell = {}  # clear_stale(): pane id -> first seen back at a shell
@@ -2523,6 +2557,10 @@ def render():
                     last = None  # resized: repaint
             except subprocess.TimeoutExpired:
                 note_error()  # tmux busy (5 s): skip this pass
+    except Exception:
+        note_error()
+        note_exit(pane, "crashed: " + traceback.format_exc())
+        raise
     finally:
         remotes.cleanup()
         widget.cleanup()

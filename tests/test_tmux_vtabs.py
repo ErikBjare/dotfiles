@@ -1108,6 +1108,19 @@ class StallTests(unittest.TestCase):
             self.assertFalse(bar.update())
         with patch.object(vtabs, "snapshot", return_value=[pane(pane_id="%1")]):
             self.assertFalse(bar.update())
+        exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
+        self.assertEqual(len(exits), 2)
+        self.assertIn("%0", exits[0])
+        self.assertIn("list-panes failed: no server running", exits[0])
+        self.assertIn("own pane not in list-panes (1 panes)", exits[1])
+
+    def test_exit_log_is_bounded_and_one_line_per_exit(self):
+        with patch.object(vtabs, "EXIT_LOG_KEEP", 3):
+            for i in range(5):
+                vtabs.note_exit("%0", f"crashed: Traceback\n  frame\nValueError: {i}")
+        exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
+        self.assertEqual(len(exits), 3)
+        self.assertTrue(exits[-1].endswith("frame | ValueError: 4"))
 
     def test_missing_sidebars(self):
         panes = [
@@ -1576,6 +1589,15 @@ class ServerTests(unittest.TestCase):
         # Width is restored after the window resizes.
         self.tmux("resize-window", "-t", "main:1", "-x", "160")
         self.wait_for(lambda: self.panes()[0][3] == "32")
+
+    def test_killed_sidebar_records_why(self):
+        self.vtabs("toggle")
+        side = self.sidebar()
+        self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
+        self.tmux("kill-pane", "-t", side)
+        log = Path(self.tmp, "tmux-vtabs", "sidebar-exits.log")
+        self.wait_for(lambda: log.exists() and f"{side} " in log.read_text())
+        self.assertIn("signal SIGHUP", log.read_text())
 
     def test_chooser_empty_agent_title_falls_back_to_window_name(self):
         conf = (SCRIPT.parent / "agent-status.conf").read_text()
