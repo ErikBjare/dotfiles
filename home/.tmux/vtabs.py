@@ -311,7 +311,7 @@ def pane_label(pane):
         return where  # a shell's title is usually stale (last command)
     title = pane["pane_title"].strip()
     if cmd in ("ssh", "mosh-client", "autossh", "et"):
-        title = title.removeprefix(MOSH_PREFIX).strip()
+        title = unmosh(title)
         for pattern in REMOTE_TITLE:
             if m := pattern.match(title):
                 title = m.group(1).strip()
@@ -1154,6 +1154,8 @@ class Sidebar:
                 # sidebar for good. Wait it out (each try waits 5 s).
                 note_error()
             except SystemExit as e:
+                if isinstance(e.code, int):  # killed() (SIGHUP/SIGTERM): already recorded
+                    raise
                 note_exit(self.pane, f"list-panes failed: {e}")
                 return False  # server gone
         self.me = own_record(self.panes, self.pane)
@@ -1189,6 +1191,15 @@ REMOTE_SESSION = (
 MOSH_PREFIX = "[mosh] "
 
 
+def unmosh(title):
+    """A title without mosh-client's prefix; a bare "[mosh] " (no remote title)
+    is no title, never a "[mosh]" session."""
+    title = title.strip()
+    if title == MOSH_PREFIX.strip():
+        return ""
+    return title.removeprefix(MOSH_PREFIX).strip()
+
+
 def note_error():
     """Keep the current exception findable (the last one wins)."""
     try:
@@ -1210,13 +1221,17 @@ def note_exit(pane, reason):
     try:
         cache_dir().mkdir(parents=True, exist_ok=True)
         log = cache_dir() / "sidebar-exits.log"
-        try:
-            lines = log.read_text().splitlines()[-(EXIT_LOG_KEEP - 1):]
-        except OSError:
-            lines = []
         reason = " | ".join(str(reason).strip().splitlines()[-3:])
-        lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {pane} pid={os.getpid()} {reason}")
-        log.write_text("\n".join(lines) + "\n")
+        # One append per exit (O_APPEND: sidebars dying together, e.g. on
+        # toggle, never clobber each other); trimmed now and then, by an
+        # atomic replace, so a concurrent reader never sees it truncated.
+        with open(log, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {pane} pid={os.getpid()} {reason}\n")
+        if log.stat().st_size > EXIT_LOG_KEEP * 400:
+            lines = log.read_text().splitlines()[-EXIT_LOG_KEEP:]
+            tmp = log.with_name(f"{log.name}.{os.getpid()}.part")
+            tmp.write_text("\n".join(lines) + "\n")
+            os.replace(tmp, log)
     except Exception:
         pass
 
@@ -1591,7 +1606,7 @@ def mosh_target(argv):
 
 
 def remote_session(title):
-    title = title.strip().removeprefix(MOSH_PREFIX)
+    title = unmosh(title)
     for pattern in REMOTE_SESSION:
         if m := pattern.match(title):
             return m.group(1)
@@ -1600,7 +1615,7 @@ def remote_session(title):
 
 def title_window(title):
     """The window name in a nested tmux's "win @ host" title, else None."""
-    title = title.strip().removeprefix(MOSH_PREFIX)
+    title = unmosh(title)
     name, at, _ = title.rpartition(" @ ")
     return name if at and name else None
 
@@ -1775,7 +1790,7 @@ def _discover_title_key(title):
     """Normalize a remote pane title for discovery: ignore braille spinner ticks
     (bare or inside wrapped remote titles) so a spinning remote agent never
     triggers `ps -ax` every second."""
-    return re.sub(r"[\u2800-\u28ff]", "", title.strip().removeprefix(MOSH_PREFIX)).strip()
+    return re.sub(r"[\u2800-\u28ff]", "", unmosh(title)).strip()
 
 
 class Remotes:

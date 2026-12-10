@@ -902,6 +902,13 @@ class MoshAndSessionTests(unittest.TestCase):
             "bob-operator",
         )  # fmt: skip
 
+    def test_bare_mosh_title_names_no_session(self):
+        # mosh-client titles "[mosh] " while the remote sets no title.
+        for title in ("[mosh] ", "[mosh]", " [mosh] "):
+            self.assertIsNone(vtabs.remote_session(title), title)
+            self.assertIsNone(vtabs.pick_session(title, None, [], "1x1"), title)
+        self.assertEqual(vtabs.remote_session("[mosh] [work:1] x (~)"), "work")
+
     def test_poll_output_round_trips_panes_and_clients(self):
         rp, _ = self.remote()
         line = vtabs.SEP.join(rp[0].get(f, "") for f in vtabs.FIELDS)
@@ -1130,11 +1137,29 @@ class StallTests(unittest.TestCase):
 
     def test_exit_log_is_bounded_and_one_line_per_exit(self):
         with patch.object(vtabs, "EXIT_LOG_KEEP", 3):
-            for i in range(5):
+            for i in range(60):
                 vtabs.note_exit("%0", f"crashed: Traceback\n  frame\nValueError: {i}")
         exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
-        self.assertEqual(len(exits), 3)
-        self.assertTrue(exits[-1].endswith("frame | ValueError: 4"))
+        self.assertLess(len(exits), 30)  # trimmed now and then, not grown to 60
+        self.assertTrue(exits[-1].endswith("frame | ValueError: 59"))
+
+    def test_sidebars_exiting_together_lose_no_exit_lines(self):
+        # e.g. toggle off: every sidebar's SIGHUP handler writes at once.
+        code = "import sys, vtabs; vtabs.note_exit(f'%{sys.argv[1]}', 'signal SIGHUP')"
+        env = {**os.environ, "XDG_CACHE_HOME": str(self.log.parent.parent),
+               "PYTHONPATH": str(SCRIPT.parent)}  # fmt: skip
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(i)], env=env) for i in range(20)]
+        for proc in procs:
+            proc.wait(timeout=30)
+        exits = self.log.with_name("sidebar-exits.log").read_text().splitlines()
+        self.assertEqual(sorted(line.split()[2] for line in exits), sorted(f"%{i}" for i in range(20)))
+
+    def test_signal_exit_is_not_a_list_panes_failure(self):
+        bar = vtabs.Sidebar("%0")
+        with patch.object(vtabs, "snapshot", side_effect=SystemExit(129)):  # killed() mid-snapshot
+            with self.assertRaises(SystemExit):
+                bar.update()
+        self.assertFalse(self.log.with_name("sidebar-exits.log").exists())
 
     def test_missing_sidebars(self):
         panes = [
