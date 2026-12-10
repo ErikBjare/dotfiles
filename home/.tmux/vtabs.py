@@ -447,11 +447,17 @@ def window_info(panes):
     }
 
 
+# Harnesses whose statusline writes @agent-refs (statusline.py). Any of them
+# starting in a pane overwrites it on its first render; under anything else
+# the value is a leftover (e.g. Claude Code killed before SessionEnd).
+REF_WRITERS = {"claude", "agy"}
+
+
 def pane_refs(pane):
     """[(owner/repo#N, acted, epoch)] from @agent-refs (agent_refs.py, via
-    statusline.py), newest first; only while an agent reports a state, as
-    the value outlives agy (no session-end hook) like @cc-* do."""
-    if not pane.get("@agent-state"):
+    statusline.py), newest first; only while a harness that writes it runs
+    and reports a state: the value outlives the session without SessionEnd."""
+    if not pane.get("@agent-state") or harness(pane) not in REF_WRITERS:
         return []
     out = []
     for token in pane.get("@agent-refs", "").split():
@@ -2245,14 +2251,14 @@ def remote_select(target, conn, pane=None):
 def mark_remote_active(ckey, session, wid):
     """Make `wid` the current window of `session` in a host's cache file."""
     path = cache_dir() / f"remote-{ckey}.tsv"
-    i_s, i_w, i_a = (FIELDS.index(f) for f in ("session_name", "window_id", "window_active"))
     try:
         lines = path.read_text().splitlines()
         out = []
         for line in lines:
             values = line.split(SEP)
-            if len(values) == len(FIELDS) and values[i_s] == session:
-                values[i_a] = "1" if values[i_w] == wid else "0"
+            fields = LAYOUTS.get(len(values))  # also a cache an older sidebar wrote
+            if fields and values[fields.index("session_name")] == session:
+                values[fields.index("window_active")] = "1" if values[fields.index("window_id")] == wid else "0"
             out.append(SEP.join(values))
         tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
         tmp.write_text("".join(line + "\n" for line in out))

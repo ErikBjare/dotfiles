@@ -1661,6 +1661,12 @@ class RefTests(unittest.TestCase):
         # Viewed only, or no agent any more (agy has no session-end hook): no ref.
         self.assertEqual(vtabs.shown_ref(pane(state="working", **{"@agent-refs": "o/r#9:v:999"})), "")
         self.assertEqual(vtabs.pane_refs(pane(**refs)), [])
+        # Left by a Claude Code killed before SessionEnd, under another harness
+        # or program now: not this session's.
+        for command, tag in (("Python", "gptme"), ("codex", ""), ("vim", "")):
+            p = pane(pane_current_command=command, state="working", **refs, **{"@agent-harness": tag})
+            self.assertEqual(vtabs.pane_refs(p), [], command)
+        self.assertEqual(len(vtabs.pane_refs(pane(pane_current_command="agy", state="working", **refs))), 3)
         # Hidden sidebars repaint when only the ref changes, also on remote rows.
         a = pane(pane_title="✳ Task", pane_current_command="claude", state="working", **refs)
         b = dict(a, **{"@agent-refs": "o/r#4:a:999"})
@@ -1683,9 +1689,9 @@ class RefTests(unittest.TestCase):
             self.assertEqual(vtabs.parse_ref(text), want, text)
 
     def test_find_prefers_acted_then_newest_and_reaches_remote_sessions(self):
-        viewer = pane(pane_id="%1", window_id="@1", state="done", **{"@agent-refs": "o/app#12:v:999"})
-        actor = pane(pane_id="%2", window_id="@2", state="done", **{"@agent-refs": "o/app#12:a:500"})
-        other = pane(pane_id="%3", window_id="@3", state="done", **{"@agent-refs": "x/app#12:a:999"})
+        viewer = pane(pane_id="%1", window_id="@1", pane_current_command="claude", state="done", **{"@agent-refs": "o/app#12:v:999"})
+        actor = pane(pane_id="%2", window_id="@2", pane_current_command="claude", state="done", **{"@agent-refs": "o/app#12:a:500"})
+        other = pane(pane_id="%3", window_id="@3", pane_current_command="claude", state="done", **{"@agent-refs": "x/app#12:a:999"})
         gone = pane(pane_id="%4", window_id="@4", **{"@agent-refs": "o/app#12:a:999"})  # agent exited
         found = vtabs.find_matches(("o", "app", "12"), [viewer, actor, other, gone], {})
         self.assertEqual([m[2]["pane_id"] for m in found], ["%2", "%1"])
@@ -1693,8 +1699,8 @@ class RefTests(unittest.TestCase):
         # repo#N matches any owner.
         self.assertEqual(len(vtabs.find_matches(("", "app", "12"), [viewer, actor, other], {})), 3)
         # Remote: only the session its ssh window shows (one it can select).
-        shown = remote_pane(session_name="work", window_id="@5", state="working", **{"@agent-refs": "o/app#12:a:999"})
-        hidden = remote_pane(session_name="else", window_id="@6", state="working", **{"@agent-refs": "o/app#12:a:999"})
+        shown = remote_pane(session_name="work", window_id="@5", pane_current_command="claude", state="working", **{"@agent-refs": "o/app#12:a:999"})
+        hidden = remote_pane(session_name="else", window_id="@6", pane_current_command="claude", state="working", **{"@agent-refs": "o/app#12:a:999"})
         remotes = {"$0:@9": {"host": "box", "session": "work", "panes": [shown, hidden]}}
         found = vtabs.find_matches(("o", "app", "12"), [actor], remotes)
         self.assertEqual(found[0][3], "remote|box|work|@5|$0:@9")
@@ -1705,7 +1711,7 @@ class RefTests(unittest.TestCase):
     def test_find_remote_selects_the_matched_pane_and_its_ssh_pane(self):
         ssh = pane(pane_id="%7", window_id="@9", pane_current_command="ssh")
         agent = remote_pane(session_name="work", window_id="@5", pane_id="%42", pane_active="0",
-                            state="working", **{"@agent-refs": "o/app#12:a:999"})
+                            pane_current_command="claude", state="working", **{"@agent-refs": "o/app#12:a:999"})
         remotes = {"$0:@9": {"host": "box", "session": "work", "panes": [agent],
                              "conn": ("--", "box"), "pane": "%7"}}
         calls = []
@@ -1721,6 +1727,20 @@ class RefTests(unittest.TestCase):
         with patch.object(vtabs.subprocess, "Popen") as popen, patch.object(vtabs, "mark_remote_active"):
             vtabs.remote_select("remote|box|work|@5|$0:@9", ("--", "box"), "%42")
         self.assertTrue(popen.call_args[0][0][-1].endswith("select-window -t work:@5 ';' select-pane -t %42"))
+
+
+    def test_mark_remote_active_reads_older_cache_layouts(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+            cache = vtabs.cache_dir()
+            cache.mkdir(parents=True, exist_ok=True)
+            old = vtabs.OLD_LAYOUTS[0]  # written by a sidebar from before @agent-refs
+            rows = [remote_pane(session_name="work", window_id=w, window_active=a) for w, a in (("@1", "1"), ("@2", "0"))]
+            (cache / "remote-k.tsv").write_text("".join(vtabs.SEP.join(r.get(f, "") for f in old) + "\n" for r in rows))
+            vtabs.mark_remote_active("k", "work", "@2")
+            panes = vtabs.parse_remote((cache / "remote-k.tsv").read_text(), "box")[0]
+        self.assertEqual([(p["window_id"], p["window_active"]) for p in panes], [("@1", "0"), ("@2", "1")])
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
@@ -1919,8 +1939,13 @@ class ServerTests(unittest.TestCase):
     def test_find_switches_to_the_pane_that_touched_a_ref(self):
         self.attach()
         now = int(time.time())
-        target = self.panes("main:2")[-1][0]
-        self.tmux("split-window", "-d", "-t", "main:2", "-c", self.tmp, "sleep 600")
+        # A pane running "claude" (the harness that writes @agent-refs).
+        claude = Path(self.tmp, "claude")
+        shutil.copy(shutil.which("sleep"), claude)  # a copy: a symlink keeps "sleep" on macOS
+        target = self.tmux("split-window", "-P", "-F", "#{pane_id}", "-t", "main:2", "-c", self.tmp,
+                           f"{claude} 600")
+        self.wait_for(lambda: self.tmux("display", "-p", "-t", target, "#{pane_current_command}") == "claude")
+        self.tmux("select-pane", "-t", self.panes("main:2")[-2][0])
         for name, value in (("@agent-state", "done"), ("@agent-refs", f"o/app#12:a:{now} o/r#3:v:{now}")):
             self.tmux("set-option", "-p", "-t", target, name, value)
         run = lambda *a: subprocess.run([sys.executable, str(SCRIPT), self.sock, "find", *a],  # noqa: E731
