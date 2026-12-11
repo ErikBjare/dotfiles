@@ -407,7 +407,9 @@ int main(int argc, char **argv) {
 
     int i = 1;
     while (i < argc) {
-        if (strcmp(argv[i], "--tmux") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--probe") == 0) {
+            return 0;
+        } else if (strcmp(argv[i], "--tmux") == 0 && i + 1 < argc) {
             g_tmux_bin = argv[i + 1];
             i += 2;
         } else if (strcmp(argv[i], "--vtabs") == 0 && i + 1 < argc) {
@@ -492,6 +494,18 @@ def watch_shim_path():
                 pass
             return None
         os.chmod(tmp, 0o755)
+        probe = subprocess.run(
+            [str(tmp), "--probe"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if probe.returncode != 0:
+            try:
+                failed.write_text(f"probe rc={probe.returncode}")
+            except OSError:
+                pass
+            return None
         os.replace(tmp, binary)
         replaced = True
         failed.unlink(missing_ok=True)
@@ -771,19 +785,22 @@ if __name__ == "__main__":
         SOCKET = sys.argv[3]
         shim = watch_shim_path()
         if shim is not None:
-            os.execv(
-                str(shim),
-                [
+            try:
+                os.execv(
                     str(shim),
-                    "--tmux",
-                    TMUX_BIN,
-                    "--vtabs",
-                    VTABS,
-                    "--watch",
-                    sys.argv[2],
-                    SOCKET,
-                ],
-            )
+                    [
+                        str(shim),
+                        "--tmux",
+                        TMUX_BIN,
+                        "--vtabs",
+                        VTABS,
+                        "--watch",
+                        sys.argv[2],
+                        SOCKET,
+                    ],
+                )
+            except OSError:
+                pass
         watch(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "--install":
         SOCKET = sys.argv[2]

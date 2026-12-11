@@ -183,6 +183,30 @@ class WatchShimTests(unittest.TestCase):
         self.assertEqual(list(cache_subdir.glob("*.tmp")), [])
         self.assertEqual(list(cache_subdir.glob("*.c")), [])
 
+    def test_noexec_probe_failure_falls_back_and_caches(self):
+        noexec_cache = Path(self.tmp, "noexec-cache")
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if "--probe" in cmd:
+                raise PermissionError(13, "Permission denied")
+            Path(cmd[cmd.index("-o") + 1]).write_text("#!/bin/sh\nexit 0\n")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(noexec_cache), "AGENT_STATUS_NO_SHIM": "0"}):
+            with patch.object(module.shutil, "which", return_value="/usr/bin/cc"), patch.object(
+                module.subprocess, "run", side_effect=fake_run
+            ):
+                self.assertIsNone(module.watch_shim_path())
+                self.assertIsNone(module.watch_shim_path())
+        self.assertEqual(len(calls), 2, "compile + probe once; second call hits negative cache")
+        cache_subdir = noexec_cache / "tmux-agent-status"
+        self.assertEqual(
+            [p for p in cache_subdir.glob("agent-status-watch-*") if not p.name.endswith(".failed")],
+            [],
+        )
+
     def test_c_shim_parser_and_reporter_parity_with_python(self):
         binary = self._compile()
         log_file = Path(self.tmp, "tmux.log")
