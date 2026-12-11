@@ -1392,6 +1392,15 @@ REMOTE_SESSION = (
     re.compile(r"^\[([^\]:]+)(?::[^\]]*)?\](?:\s|$)"),
     re.compile(r'^([^:\s"]+):\d+:\S+ - "'),
 )
+# Before the first poll there is nothing to check a [name] against, so only
+# whole remote-tmux titles are trusted: '[sess:win] ...', '[sess] ... (/path)'
+# or 'sess:1:win - "..."'. A bare '[word] ...' is as likely vim's
+# '[No Name] - VIM'.
+TRUSTED_REMOTE_TITLE = (
+    re.compile(r"^\[[^\]:]+:[^\]]*\](?:\s|$)"),
+    re.compile(r"^\[[^\]:]+\]\s.*\((?:/|~)[^)]*\)\s*$"),
+    REMOTE_SESSION[1],
+)
 # mosh-client puts this before the remote's title (unless MOSH_TITLE_NOPREFIX).
 MOSH_PREFIX = "[mosh] "
 
@@ -1877,7 +1886,8 @@ def pick_session(
     named = remote_session(title)
     if not panes:  # no poll yet (or failing): nothing to check a name against
         # In a "win @ host" title, "[wip] notes" is likely a window's name.
-        trusted = named if title_window(title) is None else None
+        whole = any(t.match(unmosh(title)) for t in TRUSTED_REMOTE_TITLE)
+        trusted = named if whole and title_window(title) is None else None
         return trusted or argv_session or previous or None
     # "[wip] notes @ host" is a window named "[wip] notes", not session wip:
     # when a window by that full name is shown, the window match decides.

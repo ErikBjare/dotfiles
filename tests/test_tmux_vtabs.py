@@ -971,6 +971,22 @@ class MoshAndSessionTests(unittest.TestCase):
         self.assertIsNone(vtabs.pick_session(title, None, [], "100x40", strict=True))
         self.assertEqual(vtabs.pick_session("[wip] ✳ x (~)", None, [], "100x40"), "wip")
 
+    def test_bracketed_app_title_is_not_trusted_before_a_poll(self):
+        # vim's default title is "[No Name] - VIM": no poll to check it against.
+        for title in ("[No Name] - VIM", "[mosh] [No Name] - VIM", "[+] notes.md - VIM"):
+            self.assertIsNone(vtabs.pick_session(title, None, [], "1x1"), title)
+            self.assertEqual(
+                vtabs.pick_session(title, None, [], "1x1", previous="work"), "work", title
+            )
+        # Whole remote-tmux titles are still trusted before a poll.
+        for title, sess in (
+            ("[work] vim (/srv/app)", "work"),
+            ("[mosh] [work:2] zsh", "work"),
+            ("[ops:1]", "ops"),
+            ('dev:1:claude - "x"', "dev"),
+        ):
+            self.assertEqual(vtabs.pick_session(title, None, [], "1x1"), sess, title)
+
     def test_bare_mosh_title_names_no_session(self):
         # mosh-client titles "[mosh] " while the remote sets no title.
         for title in ("[mosh] ", "[mosh]", " [mosh] "):
