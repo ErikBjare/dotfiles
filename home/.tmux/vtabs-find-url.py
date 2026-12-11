@@ -160,6 +160,8 @@ def find():
         return 1
     # The extension does not notice switching between windows of one browser:
     # its last tab may be another window's. Refuse a tab the window disagrees with.
+    # Without window titles (aw-watcher-window lacking Screen Recording) this
+    # cannot be checked; the tab is then trusted rather than always failing.
     tab_title = data.get("title", "")
     if is_browser and title and tab_title and tab_title not in title:
         print(f"the {app} window in front is not the tab ActivityWatch saw last; pass the PR as an argument")
