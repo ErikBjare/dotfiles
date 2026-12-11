@@ -136,6 +136,23 @@ class FindUrlTests(unittest.TestCase):
         })
         self.assertEqual(got, (0, "https://example.com/docs"))
 
+    def test_unlisted_browsers_are_still_browsers(self):
+        # A Firefox variant uses the firefox watcher, not a fresher Chrome tab.
+        got = self.run_with({
+            "aw-watcher-window_h": window("Firefox Nightly"),
+            "aw-watcher-web-firefox": web("https://github.com/o/r/pull/5", ago=60),
+            "aw-watcher-web-chrome": web("https://github.com/o/r/pull/9", ago=1),
+        })
+        self.assertEqual(got, (0, "https://github.com/o/r/pull/5"))
+        # A browser with no known watcher: its title, else an error, never another tab.
+        code, out = self.run_with({
+            "aw-watcher-window_h": window("SomeBrowser"),
+            "aw-watcher-web-chrome": web("https://github.com/o/r/pull/9", ago=1),
+        })
+        self.assertEqual(code, 1, out)
+        title = "x · Pull Request #6 · o/r · GitHub"
+        self.assertEqual(self.run_with({"aw-watcher-window_h": window("Orion", title=title)}), (0, "o/r#6"))
+
     def test_stale_window_watcher_is_not_trusted(self):
         meta, events = window("Google Chrome", title="Old · Pull Request #12 · old/repo · GitHub")
         meta["last_updated"] = stamp(3 * 86400)  # the window watcher stopped days ago

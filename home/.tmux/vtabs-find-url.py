@@ -36,6 +36,28 @@ BROWSERS = {
     "Microsoft Edge": ("aw-watcher-web-edge", CHROME), "Vivaldi": ("aw-watcher-web-vivaldi", CHROME),
     "Safari": ("aw-watcher-web-safari",),
 }
+# Browsers not listed, by name family: variants (Nightly, Canary, Developer
+# Edition, Technology Preview) and forks use their engine's watcher name; any
+# other browser-looking app has none, but still never gets another one's tab.
+FAMILIES = (
+    (re.compile(r"Firefox|Zen|LibreWolf|Floorp|Waterfox", re.I), ("aw-watcher-web-firefox",)),
+    (re.compile(r"Chrome|Chromium|Opera|Thorium", re.I), (CHROME,)),
+    (re.compile(r"Safari|Orion", re.I), ("aw-watcher-web-safari",)),
+    (re.compile(r"Browser|Web\b|Arc\b|Edge|Vivaldi|Brave|Nightly|Canary", re.I), ()),
+)
+
+
+def browser_prefixes(app):
+    """Web-watcher bucket prefixes for a focused app, () for a browser with no
+    known watcher, None for an app that is not a browser."""
+    if app in BROWSERS:
+        return BROWSERS[app]
+    for pattern, prefixes in FAMILIES:
+        if pattern.search(app):
+            return prefixes
+    return None
+
+
 # GitHub page titles name the PR/issue: "... · Pull Request #12 · owner/repo · GitHub".
 GITHUB_TITLE = re.compile(r"\b(?:Pull Request|Issue) #(\d+) · ([\w.-]+/[\w.-]+)")
 APPLESCRIPT = {
@@ -92,14 +114,16 @@ def find():
                 break
     # The focused window's own title is the surest source: it is that window,
     # in any browser, with no web watcher or scripting.
-    if app in BROWSERS and (m := GITHUB_TITLE.search(title)):
+    prefixes = browser_prefixes(app)
+    is_browser = prefixes is not None
+    if is_browser and (m := GITHUB_TITLE.search(title)):
         print(f"{m[2]}#{m[1]}")
         return 0
     webs = {b: m for b, m in buckets.items() if m.get("type") == "web.tab.current" and local(b, m) and age(m) < FRESH}
     # The browser's own bucket first; the shared "chrome" name only if it has
     # none (a running Chrome heartbeats it too, often more recently).
     chosen = []
-    for prefix in BROWSERS.get(app, ()):
+    for prefix in prefixes or ():
         chosen = [b for b in webs if b == prefix or b.startswith(prefix + "_")]
         if chosen:
             break
@@ -111,7 +135,7 @@ def find():
         if out and out.returncode == 0 and out.stdout.strip():
             print(out.stdout.strip())
             return 0
-    if not chosen and app in BROWSERS:
+    if not chosen and is_browser:
         # Never another browser's tab: that would jump to the wrong PR.
         print(f"no tab for {app}: no recent ActivityWatch web watcher; pass the PR as an argument")
         return 1
@@ -129,7 +153,7 @@ def find():
     # The extension does not notice switching between windows of one browser:
     # its last tab may be another window's. Refuse a tab the window disagrees with.
     tab_title = data.get("title", "")
-    if app in BROWSERS and title and tab_title and tab_title not in title:
+    if is_browser and title and tab_title and tab_title not in title:
         print(f"the {app} window in front is not the tab ActivityWatch saw last; pass the PR as an argument")
         return 1
     print(url)
