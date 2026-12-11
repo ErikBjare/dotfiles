@@ -978,6 +978,12 @@ class MoshAndSessionTests(unittest.TestCase):
             self.assertEqual(
                 vtabs.pick_session(title, None, [], "1x1", previous="work"), "work", title
             )
+        # A tag saved from such a title before this check existed is not kept.
+        self.assertIsNone(vtabs.pick_session("[No Name] - VIM", None, [], "1x1", previous="No Name"))
+        self.assertEqual(
+            vtabs.pick_session("[No Name] - VIM", None, [], "1x1", previous="No Name", argv_session="w"),
+            "w",
+        )
         # Whole remote-tmux titles are still trusted before a poll.
         for title, sess in (
             ("[work] vim (/srv/app)", "work"),

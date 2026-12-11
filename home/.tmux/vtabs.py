@@ -1887,6 +1887,8 @@ def pick_session(
     if not panes:  # no poll yet (or failing): nothing to check a name against
         # In a "win @ host" title, "[wip] notes" is likely a window's name.
         whole = any(t.match(unmosh(title)) for t in TRUSTED_REMOTE_TITLE)
+        if not whole and title_window(title) is None and previous == named:
+            previous = None  # read from this same untrusted title (older tag)
         trusted = named if whole and title_window(title) is None else None
         return trusted or argv_session or previous or None
     # "[wip] notes @ host" is a window named "[wip] notes", not session wip:
