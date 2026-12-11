@@ -66,7 +66,9 @@ class FindUrlTests(unittest.TestCase):
     def run_with(self, buckets):
         aw = FakeAW(buckets)
         self.addCleanup(aw.close)
-        env = {**os.environ, "AW_URL": aw.url, "PATH": "/nonexistent"}  # no osascript reachable
+        # No osascript reachable; a configured proxy must not intercept local AW.
+        env = {**os.environ, "AW_URL": aw.url, "PATH": "/nonexistent",
+               "http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "no_proxy": "", "NO_PROXY": ""}
         r = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True, timeout=20)
         return r.returncode, r.stdout.strip()
 

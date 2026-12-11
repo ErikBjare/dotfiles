@@ -46,8 +46,12 @@ FRESH = 24 * 3600  # a web bucket not updated for this long is not this browser'
 WINDOW_FRESH = 300  # the window watcher polls every second; older means it stopped
 
 
+# A local aw-server: never through an http_proxy from the environment.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def get(path):
-    with urllib.request.urlopen(AW + path, timeout=3) as r:
+    with OPENER.open(AW + path, timeout=3) as r:
         return json.load(r)
 
 
