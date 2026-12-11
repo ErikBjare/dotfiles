@@ -227,6 +227,7 @@ class HarnessTests(unittest.TestCase):
         self.assertIsNone(vtabs.harness(pane(pane_current_command="fish", **{"@agent-harness": "gptme"})))
         self.assertEqual(vtabs.harness(pane(pane_current_command="claude", **{"@agent-harness": "gptme"})), "claude")
         self.assertIn("@agent-harness", vtabs.AGENT_OPTIONS)  # dropped with stale agent state
+        self.assertIn("@agent-ask", vtabs.AGENT_OPTIONS)
         # A tag left behind with no agent state (e.g. vim after gptme): no mark.
         self.assertIsNone(vtabs.harness(pane(pane_current_command="vim", **{"@agent-harness": "gptme"})))
         self.assertEqual(vtabs.harness(pane(pane_current_command="Python", state="working",

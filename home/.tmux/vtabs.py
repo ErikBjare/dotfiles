@@ -4101,7 +4101,7 @@ STALE_AFTER = 15
 SHELL_FORMAT = "#{m/r:^(" + "|".join(sorted(SHELLS)) + ")$,#{pane_current_command}}"
 # Not @cc-*: the widget already ignores them without @agent-state, and
 # statusline.py's export cache assumes only SessionEnd unsets them.
-AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen", "@agent-harness")
+AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen", "@agent-harness", "@agent-ask")
 
 
 def clear_stale(panes, now, at_shell, procs, procs_at):
