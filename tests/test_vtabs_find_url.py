@@ -113,6 +113,13 @@ class FindUrlTests(unittest.TestCase):
             "aw-watcher-web-chrome": web("https://github.com/o/r/pull/3"),
         })
         self.assertEqual(got, (0, "https://github.com/o/r/pull/3"))
+        # Its own bucket wins over a fresher one from a running Chrome.
+        got = self.run_with({
+            "aw-watcher-window_h": window("Brave Browser"),
+            "aw-watcher-web-brave_h": web("https://github.com/o/r/pull/4", ago=60),
+            "aw-watcher-web-chrome_h": web("https://github.com/o/r/pull/5", ago=1),
+        })
+        self.assertEqual(got, (0, "https://github.com/o/r/pull/4"))
 
     def test_tab_from_another_window_is_refused(self):
         code, out = self.run_with({

@@ -90,8 +90,13 @@ def find():
         print(f"{m[2]}#{m[1]}")
         return 0
     webs = {b: m for b, m in buckets.items() if m.get("type") == "web.tab.current" and local(b, m) and age(m) < FRESH}
-    prefixes = BROWSERS.get(app, ())
-    chosen = [b for b in webs if any(b == p or b.startswith(p + "_") for p in prefixes)]
+    # The browser's own bucket first; the shared "chrome" name only if it has
+    # none (a running Chrome heartbeats it too, often more recently).
+    chosen = []
+    for prefix in BROWSERS.get(app, ()):
+        chosen = [b for b in webs if b == prefix or b.startswith(prefix + "_")]
+        if chosen:
+            break
     if not chosen and app in APPLESCRIPT:
         try:
             out = subprocess.run(["osascript", "-e", APPLESCRIPT[app]], capture_output=True, text=True, timeout=5)
