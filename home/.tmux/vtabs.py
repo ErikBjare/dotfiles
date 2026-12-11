@@ -1021,14 +1021,17 @@ def procs():
     )
     ps_text = run("ps", "-ax", "-o", "pid=,ppid=,stat=,args=")
     found = pane_procs(ps_text, run("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"), panes)
-    publish_scan(found, pane_agents(ps_text, panes))
+    publish_scan(found, pane_agents(ps_text, panes) if ps_text.strip() else None)
 
 
 def publish_scan(found, agents):
     """Write a process scan's findings for every sidebar: pane_procs() to
     procs-*.json and pane_agents() to its own agents-*.json (older sidebars
-    read procs-*.json and draw a row per entry)."""
-    for path, data in ((Procs.path(), found), (Procs.agents_path(), agents)):
+    read procs-*.json and draw a row per entry). agents None: ps failed, so
+    keep the previous agents rather than publish "none" (which would drop
+    wrapper-started agents and let clear_stale wipe their state)."""
+    files = [(Procs.path(), found)] + ([(Procs.agents_path(), agents)] if agents is not None else [])
+    for path, data in files:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
@@ -3320,7 +3323,7 @@ class HubProcs:
             ps_out = finish(ps_p)
             lsof_out = finish(lsof_p)
             found = pane_procs(ps_out, lsof_out, pane_map)
-            publish_scan(found, pane_agents(ps_out, pane_map))
+            publish_scan(found, pane_agents(ps_out, pane_map) if ps_out.strip() else None)
             with self.lock:
                 self.data = found
                 self.mtime = time.time()
@@ -4332,8 +4335,11 @@ def find(text="", *flags):
     panes = snapshot()
     # The sidebars' scan is fresh only while one is visible: run our own (one ps)
     # so wrapper-started agents are found with sidebars hidden or off too.
-    ps_text = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,stat=,args="],
-                             capture_output=True, text=True, timeout=10).stdout
+    try:
+        ps_text = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,stat=,args="],
+                                 capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        ps_text = ""  # tmux's own view still finds ordinary agent panes
     apply_agents(panes, pane_agents(ps_text, {p["pane_pid"]: p["pane_id"] for p in panes if p.get("pane_pid")}))
     matches = find_matches(query, panes, remotes)
     name = f"{query[1]}#{query[2]}"

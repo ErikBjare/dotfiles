@@ -1295,6 +1295,20 @@ class WrappedAgentTests(unittest.TestCase):
             scanner = vtabs.HubProcs(-1)  # wake fd -1: the wake write fails quietly
             scanner._scan({"100": "%1", "300": "%3"})
             self.assertEqual(vtabs.foreground_agents(), {"%1": "agy"})
+            # A failed ps (no output) keeps the previous agents, not "none".
+            outputs["ps"] = ""
+            scanner._scan({"100": "%1", "300": "%3"})
+            self.assertEqual(vtabs.foreground_agents(), {"%1": "agy"})
+
+    def test_find_survives_a_failing_ps(self):
+        agent = pane(pane_id="%2", pane_current_command="claude", state="done",
+                     **{"@agent-refs": "o/app#12:a:999"})
+        with patch.object(vtabs, "snapshot", return_value=[agent]), \
+                patch.object(vtabs.Shared, "read", return_value={}), \
+                patch.object(vtabs.subprocess, "run", side_effect=OSError("no ps")), \
+                patch("sys.stdout") as out:
+            vtabs.find("o/app#12", "--list")  # no SystemExit: found from tmux's view
+        self.assertIn("main:1", "".join(c.args[0] for c in out.write.call_args_list))
 
     def test_snapshot_reads_only_a_recent_scan(self):
         tmp = tempfile.mkdtemp()
