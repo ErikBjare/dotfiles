@@ -310,6 +310,21 @@ class AgeAndSeenTests(unittest.TestCase):
         self.assertEqual(vtabs.rollup(["idle", "seen"]), "seen")
         self.assertEqual(vtabs.BADGES["seen"][0], vtabs.BADGES["done"][0])
 
+    def test_session_order_puts_named_sessions_first(self):
+        panes = [
+            pane(session_name=s, window_id=w, pane_id=p)
+            for s, w, p in (("aw", "@1", "%1"), ("fleet", "@2", "%2"), ("goldfish", "@3", "%3"),
+                            ("goldfish", "@4", "%4"), ("main", "@5", "%5"), ("zz", "@6", "%6"))
+        ]
+
+        def order(spec):
+            return [p["pane_id"] for p in vtabs.session_order(panes, spec)]
+
+        self.assertEqual(order(""), ["%1", "%2", "%3", "%4", "%5", "%6"])
+        # Named first, in the given order; the rest by name; windows keep theirs.
+        self.assertEqual(order("goldfish main fleet"), ["%3", "%4", "%5", "%2", "%1", "%6"])
+        self.assertEqual(order(" goldfish,  nosuch main,goldfish "), ["%3", "%4", "%5", "%1", "%2", "%6"])
+
     def test_a_turn_that_asked_shows_until_the_next_turn(self):
         asked = pane(state="done", since="5", **{"@agent-ask": "5"})
         self.assertEqual(vtabs.state_of(asked), "asks")
@@ -2437,7 +2452,7 @@ class StabilityAndPerfTests(unittest.TestCase):
 
     def test_batched_options_use_one_tmux_call(self):
         calls = []
-        values = vtabs.SEP.join(("my-widget", "15", "900", "72", "12345", "on", ""))
+        values = vtabs.SEP.join(("my-widget", "15", "900", "work main", "72", "12345", "on", ""))
 
         def fake(*args, check=False):
             calls.append(args)
@@ -2452,6 +2467,7 @@ class StabilityAndPerfTests(unittest.TestCase):
             self.assertEqual(vtabs.cached_option("@vtabs-widget"), "my-widget")
             self.assertEqual(vtabs.cached_option("@vtabs-widget-interval"), "15")
             self.assertEqual(vtabs.cached_option("@vtabs-waiting-max"), "900")
+            self.assertEqual(vtabs.cached_option("@vtabs-session-order"), "work main")
             self.assertEqual(vtabs.cached_option("@cc-7d"), "72")
             self.assertEqual(vtabs.cached_option("@cc-7d-reset"), "12345")
             self.assertEqual(vtabs.cached_option("@vtabs-enabled"), "on")

@@ -219,6 +219,7 @@ BATCHED_OPTIONS = (
     "@vtabs-widget",
     "@vtabs-widget-interval",
     "@vtabs-waiting-max",
+    "@vtabs-session-order",
     "@cc-7d",
     "@cc-7d-reset",
     "@vtabs-enabled",
@@ -294,7 +295,8 @@ def save_width(cols):
 
 
 def snapshot():
-    """All panes, in tmux order (sessions by name, windows/panes by index)."""
+    """All panes, in tmux order (sessions by name, windows/panes by index),
+    except that sessions named in @vtabs-session-order come first."""
     fmt = SEP.join("#{%s}" % f for f in LOCAL_FIELDS)
     out = tmux("list-panes", "-a", "-F", fmt, check=True).stdout
     panes = []
@@ -304,7 +306,21 @@ def snapshot():
             pane = dict(zip(LOCAL_FIELDS, values))
             pane["sidebar"] = is_sidebar(pane)
             panes.append(pane)
-    return panes
+    return session_order(panes, cached_option("@vtabs-session-order") if SOCKET else "")
+
+
+def session_order(panes, order):
+    """Panes with the sessions named in ORDER (space or comma separated, e.g.
+    "work main fun") first, in that order; the others after them, in the order
+    given (tmux's: by name). The sort is stable, so windows and panes keep
+    their order inside a session."""
+    rank = {}
+    for name in re.split(r"[\s,]+", order.strip()):
+        if name:
+            rank.setdefault(name, len(rank))
+    if not rank:
+        return panes
+    return sorted(panes, key=lambda p: rank.get(p["session_name"], len(rank)))
 
 
 def is_sidebar(pane):
