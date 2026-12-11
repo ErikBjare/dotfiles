@@ -61,7 +61,8 @@ statusline.py). `vtabs.py SOCKET find REF` (URL, owner/repo#N or repo#N)
 switches to the pane whose session touched it (exit 1: none, 3: could not
 switch, e.g. no client), acted on before only viewed,
 then most recent; remote panes too, in the session their ssh window shows.
-vtabs-find.sh wraps it for Raycast (the front Chrome tab's PR by default).
+vtabs-find.sh wraps it for Raycast (by default the active tab of the browser
+you were last in, from ActivityWatch: vtabs-find-url.py).
 
 Bottom widget: the output of @vtabs-widget (a command; default vtabs-widget.py
 next to this file, "none" disables) fills otherwise empty rows. It gets the
@@ -4262,7 +4263,7 @@ def find(text="", *flags):
     Raycast). Prints what it found; exits 1 if nothing matched."""
     query = parse_ref(text)
     if not query:
-        print(f"not a PR/issue: {text!r} (want a URL, owner/repo#N or repo#N)")
+        print(f"not a GitHub PR/issue: {text.strip()[:80]}")
         raise SystemExit(2)
     now = int(time.time())
     remotes = Shared.read(now) or {}
