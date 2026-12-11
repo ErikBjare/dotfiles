@@ -29,6 +29,7 @@ prints "ask" or "done" for a message (stdin when FILE is omitted), for tuning.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -124,6 +125,12 @@ def mark(pane, turn, hook):
         f"set-option -pu -t {pane} @agent-ask")
     still = f"#{{==:#{{@agent-state-since}},{turn}}}"
     tmux("if-shell", "-F", "-t", pane, still, write)
+    # A question asked while you watch counts as seen at once, as the hook
+    # does for a finish; also for a turn still waiting on background work,
+    # which the hook doesn't mark, so prefix+g doesn't keep coming back to it.
+    vtabs = os.environ.get("VTABS") or os.path.expanduser("~/.tmux/vtabs.py")
+    if write.startswith("set-option -p ") and os.path.isfile(vtabs):
+        tmux("run-shell", "-b", f"python3 {shlex.quote(vtabs)} #{{q:socket_path}} seen")
     # The hook's own refresh ran before this finished: wake the vtabs hub.
     tmux("wait-for", "-S", "vtabs-wake")
 

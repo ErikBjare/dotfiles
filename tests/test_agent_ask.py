@@ -150,7 +150,7 @@ class HookTests(unittest.TestCase):
 
     def run_ask(self, turn, message):
         env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
-        env["TMUX"] = f"{self.sock},0,0"
+        env.update(TMUX=f"{self.sock},0,0", VTABS="/nonexistent")
         payload = json.dumps({"last_assistant_message": message})
         subprocess.run([sys.executable, str(PATH), self.pane, turn], input=payload,
                        capture_output=True, text=True, env=env, check=True)
