@@ -152,6 +152,15 @@ class FindUrlTests(unittest.TestCase):
         self.assertEqual(code, 1, out)
         title = "x · Pull Request #6 · o/r · GitHub"
         self.assertEqual(self.run_with({"aw-watcher-window_h": window("Orion", title=title)}), (0, "o/r#6"))
+        # Channels of listed browsers keep their watchers (own, then chrome).
+        for app, bucket in (("Microsoft Edge Beta", "aw-watcher-web-edge"), ("Brave Browser Nightly", "aw-watcher-web-chrome"),
+                            ("Vivaldi Snapshot", "aw-watcher-web-chrome")):
+            got = self.run_with({"aw-watcher-window_h": window(app), bucket: web("https://github.com/o/r/pull/8")})
+            self.assertEqual(got, (0, "https://github.com/o/r/pull/8"), app)
+
+    def test_title_ref_is_githubs_not_one_in_the_pr_title(self):
+        title = "Fix Issue #7 · other/repo · Pull Request #12 · o/app · GitHub — Mozilla Firefox"
+        self.assertEqual(self.run_with({"aw-watcher-window_h": window("Firefox", title=title)}), (0, "o/app#12"))
 
     def test_stale_window_watcher_is_not_trusted(self):
         meta, events = window("Google Chrome", title="Old · Pull Request #12 · old/repo · GitHub")

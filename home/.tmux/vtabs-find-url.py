@@ -43,7 +43,11 @@ FAMILIES = (
     (re.compile(r"Firefox|Zen|LibreWolf|Floorp|Waterfox", re.I), ("aw-watcher-web-firefox",)),
     (re.compile(r"Chrome|Chromium|Opera|Thorium", re.I), (CHROME,)),
     (re.compile(r"Safari|Orion", re.I), ("aw-watcher-web-safari",)),
-    (re.compile(r"Browser|Web\b|Arc\b|Edge|Vivaldi|Brave|Nightly|Canary", re.I), ()),
+    (re.compile(r"Edge", re.I), ("aw-watcher-web-edge", CHROME)),
+    (re.compile(r"Brave", re.I), ("aw-watcher-web-brave", CHROME)),
+    (re.compile(r"Vivaldi", re.I), ("aw-watcher-web-vivaldi", CHROME)),
+    (re.compile(r"\bArc\b", re.I), ("aw-watcher-web-arc", CHROME)),
+    (re.compile(r"Browser|Web\b|Nightly|Canary", re.I), ()),
 )
 
 
@@ -116,8 +120,12 @@ def find():
     # in any browser, with no web watcher or scripting.
     prefixes = browser_prefixes(app)
     is_browser = prefixes is not None
-    if is_browser and (m := GITHUB_TITLE.search(title)):
-        print(f"{m[2]}#{m[1]}")
+    # GitHub's own "· Pull Request #N · owner/repo" comes after the PR's title,
+    # which may itself mention other refs: the last match is the page.
+    matches = GITHUB_TITLE.findall(title) if is_browser else []
+    if matches:
+        number, repo = matches[-1]
+        print(f"{repo}#{number}")
         return 0
     webs = {b: m for b, m in buckets.items() if m.get("type") == "web.tab.current" and local(b, m) and age(m) < FRESH}
     # The browser's own bucket first; the shared "chrome" name only if it has
