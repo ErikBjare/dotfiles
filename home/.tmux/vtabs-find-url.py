@@ -43,6 +43,7 @@ APPLESCRIPT = {
     "Safari": 'tell application "Safari" to get URL of front document',
 }
 FRESH = 24 * 3600  # a web bucket not updated for this long is not this browser's
+WINDOW_FRESH = 300  # the window watcher polls every second; older means it stopped
 
 
 def get(path):
@@ -76,7 +77,8 @@ def find():
         except ValueError:
             return float("inf")
 
-    windows = [b for b, m in buckets.items() if m.get("type") == "currentwindow" and local(b, m)]
+    windows = [b for b, m in buckets.items()
+               if m.get("type") == "currentwindow" and local(b, m) and age(m) < WINDOW_FRESH]
     app = title = ""
     for b in sorted(windows, key=lambda b: age(buckets[b]))[:1]:
         for event in get(f"/api/0/buckets/{b}/events?limit=10"):

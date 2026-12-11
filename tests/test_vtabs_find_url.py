@@ -134,6 +134,15 @@ class FindUrlTests(unittest.TestCase):
         })
         self.assertEqual(got, (0, "https://example.com/docs"))
 
+    def test_stale_window_watcher_is_not_trusted(self):
+        meta, events = window("Google Chrome", title="Old · Pull Request #12 · old/repo · GitHub")
+        meta["last_updated"] = stamp(3 * 86400)  # the window watcher stopped days ago
+        got = self.run_with({
+            "aw-watcher-window_h": (meta, events),
+            "aw-watcher-web-firefox": web("https://github.com/o/r/pull/1", ago=1),
+        })
+        self.assertEqual(got, (0, "https://github.com/o/r/pull/1"))
+
     def test_failed_queries_print_one_line(self):
         meta, _ = window("Firefox")
         code, out = self.run_with({"aw-watcher-window_h": (meta, None)})  # events: 404
