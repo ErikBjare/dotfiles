@@ -10,13 +10,16 @@ reply itself.
 
 Called from tmux-agent-status.sh on the Stop hook with the hook's JSON on stdin:
 
-    agent_ask.py PANE
+    agent_ask.py PANE TURN
 
 reads the last assistant message (the hook's "last_assistant_message" when the
 harness sends it, else the tail of "transcript_path") and sets the pane option
-@agent-ask to the pane's @agent-state-since when it asks, so the mark belongs to
-this turn only: the next turn changes @agent-state-since and the mark lapses
-without anyone clearing it. A turn that doesn't ask unsets it.
+@agent-ask to TURN, the pane's @agent-state-since when the hook ran, if it
+asks, so the mark belongs to this turn only: the next turn changes
+@agent-state-since and the mark lapses without anyone clearing it. A turn that
+doesn't ask unsets it. Either write happens only while the pane is still on
+TURN: the hook runs this in the background, and a newer turn may have begun
+(and been classified) by the time the transcript is read.
 
     agent_ask.py --classify [FILE]
 
@@ -34,7 +37,7 @@ TAIL_BYTES = 512 * 1024  # a turn's closing message is near the end of the trans
 # Phrases that hand the next move to the user, in the closing lines of a reply.
 HANDOFF = re.compile(
     r"(?ix)"
-    r"\b(?:want\ me\ to|shall\ i|should\ i|can\ i|may\ i|do\ you\ want|would\ you\ like"
+    r"\b(?:(?:want\ me\ to|shall\ i|should\ i|can\ i|may\ i|do\ you\ want|would\ you\ like)\b"
     r"|needs?\ your\ (?:yes|go|ok|okay|go-ahead|approval|call|decision|answer|input)"
     r"|wait(?:ing)?\ (?:on|for)\ (?:you\b|your\ )"
     r"|(?:questions?|decisions?)\ for\ you"
@@ -114,14 +117,13 @@ def tmux(*args):
     return subprocess.run(["tmux", *args], capture_output=True, text=True, check=False)
 
 
-def mark(pane, hook):
-    since = ""
-    if asks(hook_text(hook) or ""):
-        since = tmux("display", "-p", "-t", pane, "#{@agent-state-since}").stdout.strip()
-    if since:
-        tmux("set-option", "-p", "-t", pane, "@agent-ask", since)
-    else:
-        tmux("set-option", "-pu", "-t", pane, "@agent-ask")
+def mark(pane, turn, hook):
+    if not re.fullmatch(r"%\d+", pane) or not turn.isdigit():
+        return
+    write = f"set-option -p -t {pane} @agent-ask {turn}" if asks(hook_text(hook) or "") else (
+        f"set-option -pu -t {pane} @agent-ask")
+    still = f"#{{==:#{{@agent-state-since}},{turn}}}"
+    tmux("if-shell", "-F", "-t", pane, still, write)
     # The hook's own refresh ran before this finished: wake the vtabs hub.
     tmux("wait-for", "-S", "vtabs-wake")
 
@@ -131,7 +133,7 @@ def main(argv):
         text = open(argv[1]).read() if len(argv) > 1 else sys.stdin.read()
         print("ask" if asks(text) else "done")
         return 0
-    if len(argv) != 1:
+    if len(argv) != 2:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     try:
@@ -140,7 +142,7 @@ def main(argv):
         hook = {}
     if not isinstance(hook, dict):
         hook = {}
-    mark(argv[0], hook)
+    mark(argv[0], argv[1], hook)
     return 0
 
 

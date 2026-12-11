@@ -341,6 +341,15 @@ class AgeAndSeenTests(unittest.TestCase):
         self.assertEqual(vtabs.BADGES["asks"][0], "?")
         self.assertIn("asks", vtabs.ATTENTION)
         self.assertEqual(vtabs.window_info([asked])["state"], "asks")
+        # prefix+g reaches a question while its turn still waits on background
+        # work; once shown it moves on, and the "?" stays.
+        waiting = pane(window_id="@2", pane_id="%2", state="waiting", since=str(int(time.time())),
+                       **{"@agent-ask": str(int(time.time()))})
+        self.assertTrue(vtabs.unseen(waiting))
+        self.assertEqual(vtabs.latest_window([waiting]), "$0:@2")
+        looked = {**waiting, "@agent-seen": waiting["@agent-state-since"]}
+        self.assertFalse(vtabs.unseen(looked))
+        self.assertEqual(vtabs.state_of(looked), "asks")
 
     def test_jump_latest_skips_the_current_window(self):
         panes = [

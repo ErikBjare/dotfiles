@@ -4080,12 +4080,14 @@ def latest_window(panes):
 
 
 def unseen(pane):
-    """An attention state (done/blocked/error) not yet shown. Only done dims
-    when seen (state_of); a seen blocked/error stays bright but is skipped
+    """An attention state (done/blocked/error, or a question, also from a turn
+    still waiting on its background work) not yet shown. Only done dims when
+    seen (state_of); a seen blocked/error/question stays bright but is skipped
     by `latest`, so repeated prefix+g walks on to older ones."""
     since = pane["@agent-state-since"]
     return (
-        not pane["sidebar"] and effective(pane) in ATTENTION
+        not pane["sidebar"]
+        and (effective(pane) in ATTENTION or state_of(pane) == "asks")
         and since and pane["@agent-seen"] != since
     )  # fmt: skip
 

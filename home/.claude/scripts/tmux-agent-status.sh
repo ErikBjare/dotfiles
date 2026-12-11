@@ -90,11 +90,14 @@ esac 2>/dev/null
 # A turn that ends by asking you something gets vtabs' amber "?": agent_ask.py
 # reads the reply (the hook's last_assistant_message, else its transcript_path)
 # and stamps @agent-ask with this turn's @agent-state-since, so the mark lapses
-# by itself when the next turn starts. In the background: it reads a file.
+# by itself when the next turn starts. In the background: it reads a file, so
+# it gets this turn's stamp now and writes only if the pane is still on it.
 ask=${AGENT_ASK:-$HOME/.claude/scripts/agent_ask.py}
 case "$1" in
 done | waiting)
-    [ -f "$ask" ] && printf '%s' "$input" | python3 "$ask" "$TMUX_PANE" >/dev/null 2>&1 & ;;
+    turn=$(tmux display -p -t "$TMUX_PANE" '#{@agent-state-since}' 2>/dev/null)
+    [ -f "$ask" ] && [ -n "$turn" ] &&
+        printf '%s' "$input" | python3 "$ask" "$TMUX_PANE" "$turn" >/dev/null 2>&1 & ;;
 esac
 # Finished or blocked while you watch: vtabs marks it seen at once (dim +).
 # A waiting turn whose background work never ends (a dev server) must still

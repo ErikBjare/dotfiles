@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -43,6 +44,11 @@ class ClassifyTests(unittest.TestCase):
         "Journal entry: `journal/2026-12-08/x.md`, committed and pushed in erbot.",
         "I'll check the full-day numbers tomorrow and post them on #1971.",
         "Phone sync is working again. Nothing is left open from this session.",
+        # "can i"/"should i"/"may i" only as whole words.
+        "We can implement it later.",
+        "This should improve load time.",
+        "The change may impact X.",
+        "Should it fail, re-run the job.",
         # A question earlier in the reply, answered by the reply itself.
         "Why did CI fail? A runner died.\n\nI re-ran it and it passed.\nMerged.\nBranch deleted.\nJournal pushed.",
         # A "?" inside code or a URL is not a question.
@@ -141,6 +147,27 @@ class HookTests(unittest.TestCase):
         self.wait_ask(self.opt("@agent-state-since"))
         self.hook("clear")
         self.assertEqual(self.opt("@agent-ask"), "")
+
+    def run_ask(self, turn, message):
+        env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        env["TMUX"] = f"{self.sock},0,0"
+        payload = json.dumps({"last_assistant_message": message})
+        subprocess.run([sys.executable, str(PATH), self.pane, turn], input=payload,
+                       capture_output=True, text=True, env=env, check=True)
+
+    def test_a_late_classification_never_touches_a_newer_turn(self):
+        self.tmux("set-option", "-p", "-t", self.pane, "@agent-state-since", "200")
+        # The hook for turn 100 finishes after turn 200 has begun: no stamp.
+        self.run_ask("100", "Merge it?")
+        self.assertEqual(self.opt("@agent-ask"), "")
+        # ...and an old non-question can't clear turn 200's mark.
+        self.run_ask("200", "Ok to push?")
+        self.assertEqual(self.opt("@agent-ask"), "200")
+        self.run_ask("100", "Done.")
+        self.assertEqual(self.opt("@agent-ask"), "200")
+        # Not a pane id or turn: ignored.
+        self.run_ask("200; kill-server", "Done.")
+        self.assertEqual(self.opt("@agent-ask"), "200")
 
 
 if __name__ == "__main__":
