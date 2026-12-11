@@ -295,9 +295,10 @@ def save_width(cols):
         pass
 
 
-def snapshot():
+def snapshot(overlay=True):
     """All panes, in tmux order (sessions by name, windows/panes by index),
-    except that sessions named in @vtabs-session-order come first."""
+    except that sessions named in @vtabs-session-order come first. overlay:
+    apply the sidebars' latest foreground-agent scan (apply_agents)."""
     fmt = SEP.join("#{%s}" % f for f in LOCAL_FIELDS)
     out = tmux("list-panes", "-a", "-F", fmt, check=True).stdout
     panes = []
@@ -307,7 +308,37 @@ def snapshot():
             pane = dict(zip(LOCAL_FIELDS, values))
             pane["sidebar"] = is_sidebar(pane)
             panes.append(pane)
+    if overlay:
+        apply_agents(panes, foreground_agents())
     return session_order(panes, cached_option("@vtabs-session-order") if SOCKET else "")
+
+
+AGENTS_FRESH = 60  # seconds a process scan's agents are trusted (scans run every PROC_EVERY)
+
+
+def foreground_agents():
+    """{pane_id: harness} from the latest process scan, if recent (pane_agents)."""
+    try:
+        path = Procs.agents_path()
+        if time.time() - path.stat().st_mtime > AGENTS_FRESH:
+            return {}
+        found = json.loads(path.read_text())
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def apply_agents(panes, agents):
+    """A pane tmux reports as its shell but whose foreground runs an agent
+    (started as `tmux new-window "zsh script"`: no job control, so the agent
+    stays in the shell's process group and tmux names the group leader) is
+    treated as that agent: title label, harness mark, refs, find, and no
+    stale-state clearing. The real command is kept as pane_shell_command."""
+    for p in panes:
+        agent = agents.get(p["pane_id"])
+        if agent in HARNESSES and p["pane_current_command"] in SHELLS:
+            p["pane_shell_command"] = p["pane_current_command"]
+            p["pane_current_command"] = agent
 
 
 def session_order(panes, order):
@@ -946,9 +977,44 @@ def pane_procs(ps_text, lsof_text, panes):
     return out
 
 
+AGENTS_PS = ["ps", "-ax", "-o", "pid=,ppid=,stat=,tty=,args="]
+
+
+def pane_agents(ps_text, panes):
+    """{pane_id: harness} for panes whose foreground process group (stat "+")
+    on the pane's own terminal runs an agent harness under the pane's shell.
+    ps_text: AGENTS_PS output; panes: {pane_pid: pane_id}. The tty must match
+    the shell's: a backgrounded `script ... claude` is foreground on its own pty."""
+    parent, tty, fg_agents = {}, {}, []
+    for line in ps_text.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) == 5:
+            pid, ppid, st, term, args = parts
+            parent[pid], tty[pid] = ppid, term
+            name = proc_name(args)
+            if "+" in st and name in HARNESSES and pid not in panes:
+                fg_agents.append((pid, name))
+    # The agent closest to the shell: one it started (agy running `claude -p`)
+    # is foreground too, and may have a lower pid after wraparound.
+    best = {}
+    for pid, name in fg_agents:
+        seen, cur, depth = set(), parent.get(pid), 1
+        while cur and cur not in seen:
+            if cur in panes:
+                same_tty = tty.get(pid) == tty.get(cur) and tty.get(pid) not in (None, "??", "-")
+                if same_tty and (panes[cur] not in best or depth < best[panes[cur]][0]):
+                    best[panes[cur]] = (depth, name)
+                break
+            seen.add(cur)
+            cur = parent.get(cur)
+            depth += 1
+    return {pane: name for pane, (_, name) in best.items()}
+
+
 def procs():
-    """Scan processes once and publish pane_procs() for every sidebar (run in
-    the background by the visible sidebar, every PROC_EVERY seconds)."""
+    """Scan processes once and publish pane_procs() and pane_agents() for
+    every sidebar (run in the background by the visible sidebar, every
+    PROC_EVERY seconds)."""
 
     def run(*argv):
         try:
@@ -961,16 +1027,27 @@ def procs():
         for line in tmux("list-panes", "-a", "-F", "#{pane_pid} #{pane_id}").stdout.splitlines()
         if " " in line
     )
-    found = pane_procs(
-        run("ps", "-ax", "-o", "pid=,ppid=,stat=,args="),
-        run("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"),
-        panes,
-    )
-    path = Procs.path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
-    tmp.write_text(json.dumps(found))
-    os.replace(tmp, path)
+    ps_text = run("ps", "-ax", "-o", "pid=,ppid=,stat=,args=")
+    found = pane_procs(ps_text, run("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"), panes)
+    agents_text = run(*AGENTS_PS)
+    publish_scan(found, pane_agents(agents_text, panes) if agents_text.strip() else None)
+
+
+def publish_scan(found, agents):
+    """Write a process scan's findings for every sidebar: pane_procs() to
+    procs-*.json and pane_agents() to its own agents-*.json (older sidebars
+    read procs-*.json and draw a row per entry). agents None: ps failed, so
+    keep the previous agents rather than publish "none" (which would drop
+    wrapper-started agents and let clear_stale wipe their state)."""
+    files = [(Procs.path(), found)] + ([(Procs.agents_path(), agents)] if agents is not None else [])
+    for path, data in files:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
 
 class Procs:
@@ -986,6 +1063,10 @@ class Procs:
     @staticmethod
     def path():
         return cache_dir() / f"procs-{_server_id()}.json"
+
+    @staticmethod
+    def agents_path():
+        return cache_dir() / f"agents-{_server_id()}.json"
 
     def collect(self):
         """Reap a finished or hung background scan (safe while hidden)."""
@@ -3248,17 +3329,12 @@ class HubProcs:
         try:
             ps_p = start(["ps", "-ax", "-o", "pid=,ppid=,stat=,args="])
             lsof_p = start(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"])
+            agents_p = start(AGENTS_PS)
             ps_out = finish(ps_p)
             lsof_out = finish(lsof_p)
+            agents_out = finish(agents_p)
             found = pane_procs(ps_out, lsof_out, pane_map)
-            path = Procs.path()
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
-                tmp.write_text(json.dumps(found))
-                os.replace(tmp, path)
-            except OSError:
-                pass
+            publish_scan(found, pane_agents(agents_out, pane_map) if agents_out.strip() else None)
             with self.lock:
                 self.data = found
                 self.mtime = time.time()
@@ -4267,7 +4343,16 @@ def find(text="", *flags):
         raise SystemExit(2)
     now = int(time.time())
     remotes = Shared.read(now) or {}
-    matches = find_matches(query, snapshot(), remotes)
+    # Our own scan (one ps), not the sidebars' (fresh only while one is visible,
+    # and up to AGENTS_FRESH old): wrapper-started agents are found with sidebars
+    # hidden or off, and one that just exited is not.
+    panes = snapshot(overlay=False)
+    try:
+        ps_text = subprocess.run(AGENTS_PS, capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        ps_text = ""  # tmux's own view still finds ordinary agent panes
+    apply_agents(panes, pane_agents(ps_text, {p["pane_pid"]: p["pane_id"] for p in panes if p.get("pane_pid")}))
+    matches = find_matches(query, panes, remotes)
     name = f"{query[1]}#{query[2]}"
     if not matches:
         print(f"no agent session has touched {name}")

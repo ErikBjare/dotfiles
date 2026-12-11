@@ -205,6 +205,20 @@ class TranscriptTests(unittest.TestCase):
                                     "args": {"CommandLine": json.dumps("gh pr merge 4 -R o/r")}}]})
         self.assertEqual(agent_refs.refs_option("a", self.path), "o/r#4:a:1767225600")
 
+    def test_agy_reported_transcript_path_is_resolved(self):
+        home = Path(self.tmp.name)
+        real = home / ".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl"
+        real.parent.mkdir(parents=True)
+        real.write_text(json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-01-01T00:00:00Z",
+                                    "tool_calls": [{"name": "run_command",
+                                                    "args": {"CommandLine": json.dumps("gh pr merge 4 -R o/r")}}]}) + "\n")
+        reported = str(real).replace("/.gemini/antigravity-cli/", "/.gemini/antigravity/")
+        self.assertEqual(agent_refs.resolve_transcript(reported), str(real))
+        self.assertEqual(agent_refs.refs_option("c1", reported), "o/r#4:a:1767225600")
+        # Anything else is left alone, existing or not.
+        self.assertEqual(agent_refs.resolve_transcript(self.path), self.path)
+        self.assertEqual(agent_refs.resolve_transcript("/nope/t.jsonl"), "/nope/t.jsonl")
+
     def test_encode_caps_viewed_and_acted_separately(self):
         many = {f"o/r#{i}": [i % 2, 1000 + i] for i in range(30)}
         tokens = agent_refs.encode(many).split()

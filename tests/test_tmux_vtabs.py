@@ -1231,6 +1231,122 @@ class SwitchStabilityTests(unittest.TestCase):
         self.assertIsNone(vtabs.Shared.read(time.time() + 60))  # nobody keeps it current
 
 
+class WrappedAgentTests(unittest.TestCase):
+    """An agent started by a wrapper (`tmux new-window "zsh -il script"`) stays in
+    the shell's process group, so tmux reports the shell as the pane's command."""
+
+    PS = "\n".join([
+        "100 1 Ss+ ttys001 fish",                       # %1's shell, the group leader
+        "101 100 S+ ttys001 zsh -il /tmp/queued-agy.sh",
+        "102 101 R+ ttys001 agy --model gemini",         # the agent, foreground
+        "103 102 R+ ttys001 /usr/bin/python3 helper.py",
+        "200 1 Ss ttys002 fish",                         # %2: agent in the background only
+        "201 200 S ttys002 claude",
+        "300 1 Ss+ ttys003 zsh",                         # %3: an ordinary shell...
+        "301 300 S ttys003 script -q /dev/null claude",  # ...whose background `script`
+        "302 301 S+ ttys009 claude -p x",                #    runs claude on its own pty
+        "400 1 Ss+ ttys004 claude",                      # %4: the pane process itself
+    ])
+
+    def test_scan_finds_foreground_agents_under_the_shell(self):
+        panes = {"100": "%1", "200": "%2", "300": "%3", "400": "%4"}
+        self.assertEqual(vtabs.pane_agents(self.PS, panes), {"%1": "agy"})
+
+    def test_the_agent_closest_to_the_shell_wins(self):
+        # agy runs `claude -p` (also foreground); after pid wraparound the child sorts first.
+        ps = "\n".join([
+            "100 1 Ss+ ttys001 fish",
+            "5 102 R+ ttys001 claude -p review",
+            "101 100 S+ ttys001 zsh -il /tmp/queued-agy.sh",
+            "102 101 R+ ttys001 agy",
+        ])
+        self.assertEqual(vtabs.pane_agents(ps, {"100": "%1"}), {"%1": "agy"})
+
+    def test_overlay_makes_the_pane_an_agent_everywhere(self):
+        refs = {"@agent-refs": "o/app#12:a:999"}
+        p = pane(pane_id="%1", pane_current_command="fish", pane_title="✦ Optimize TTFT",
+                 state="working", since="990", **refs)
+        shell = pane(pane_id="%3", pane_current_command="zsh", pane_title="old title")
+        panes = [p, shell]
+        vtabs.apply_agents(panes, {"%1": "agy", "%3": "vim"})  # not a harness: ignored
+        self.assertEqual((p["pane_current_command"], p["pane_shell_command"]), ("agy", "fish"))
+        self.assertEqual(shell["pane_current_command"], "zsh")
+        self.assertEqual(vtabs.pane_label(p), "Optimize TTFT")  # the title, not the directory
+        self.assertEqual(vtabs.harness(p), "agy")
+        self.assertEqual(vtabs.shown_ref(p), "app#12")
+        self.assertEqual([m[3] for m in vtabs.find_matches(("o", "app", "12"), panes, {})], ["$0:@1"])
+        # Not dropped as a stale state left at a shell.
+        with patch.object(vtabs, "tmux") as tmux:
+            vtabs.clear_stale([p], 2000, {"%1": 1000}, {}, 1999)
+        self.assertFalse(tmux.called)
+
+    def test_hub_scanner_publishes_agents(self):
+        # The hub's scanner (what live sidebars run), not only `vtabs.py procs`.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        outputs = {"ps": "", "agents": self.PS, "lsof": ""}
+
+        class FakePopen:
+            def __init__(self, argv, **kw):
+                self.out = outputs["agents" if argv == vtabs.AGENTS_PS else argv[0]]
+
+            def communicate(self, timeout=None):
+                return self.out, ""
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), patch.object(vtabs.subprocess, "Popen", FakePopen):
+            scanner = vtabs.HubProcs(-1)  # wake fd -1: the wake write fails quietly
+            scanner._scan({"100": "%1", "300": "%3"})
+            self.assertEqual(vtabs.foreground_agents(), {"%1": "agy"})
+            # A failed ps (no output) keeps the previous agents, not "none".
+            outputs["agents"] = ""
+            scanner._scan({"100": "%1", "300": "%3"})
+            self.assertEqual(vtabs.foreground_agents(), {"%1": "agy"})
+
+    def test_find_ignores_the_sidebars_cached_overlay(self):
+        # The sidebars' cached scan still says agy, but it has exited: find asks
+        # for a snapshot without that overlay and applies its own scan.
+        left = pane(pane_id="%1", pane_pid="100", pane_current_command="fish", state="done",
+                    **{"@agent-refs": "o/app#12:a:999"})
+
+        def snapshot(overlay=True):
+            panes = [dict(left)]
+            if overlay:
+                vtabs.apply_agents(panes, {"%1": "agy"})
+            return panes
+
+        ps = types.SimpleNamespace(stdout="100 1 Ss+ ttys001 fish\n")
+        with patch.object(vtabs, "snapshot", side_effect=snapshot), \
+                patch.object(vtabs.Shared, "read", return_value={}), \
+                patch.object(vtabs.subprocess, "run", return_value=ps), \
+                patch("sys.stdout"), self.assertRaises(SystemExit) as ctx:
+            vtabs.find("o/app#12", "--list")
+        self.assertEqual(ctx.exception.code, 1)  # no agent there now: not found
+
+    def test_find_survives_a_failing_ps(self):
+        agent = pane(pane_id="%2", pane_current_command="claude", state="done",
+                     **{"@agent-refs": "o/app#12:a:999"})
+        with patch.object(vtabs, "snapshot", return_value=[agent]), \
+                patch.object(vtabs.Shared, "read", return_value={}), \
+                patch.object(vtabs.subprocess, "run", side_effect=OSError("no ps")), \
+                patch("sys.stdout") as out:
+            vtabs.find("o/app#12", "--list")  # no SystemExit: found from tmux's view
+        self.assertIn("main:1", "".join(c.args[0] for c in out.write.call_args_list))
+
+    def test_snapshot_reads_only_a_recent_scan(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+            path = vtabs.Procs.agents_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"%1": "agy"}))
+            self.assertEqual(vtabs.foreground_agents(), {"%1": "agy"})
+            old = time.time() - vtabs.AGENTS_FRESH - 5
+            os.utime(path, (old, old))
+            self.assertEqual(vtabs.foreground_agents(), {})  # no visible sidebar scanning
+            path.write_text("not json")
+            self.assertEqual(vtabs.foreground_agents(), {})
+
+
 class StaleStateTests(unittest.TestCase):
     def test_agent_state_dropped_once_pane_stays_at_a_shell(self):
         gone = pane(pane_id="%1", pane_current_command="fish", state="done", since="100", seen="100")
@@ -2064,6 +2180,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.tmux("display", "-p", "#{window_index} #{pane_id}"), f"2 {target}")
         self.assertEqual(run("o/app#13").returncode, 1)
+        # A wrapper-started agent (tmux reports the shell; no sidebar scan ran):
+        # find scans processes itself.
+        wrapped = self.tmux("split-window", "-P", "-F", "#{pane_id}", "-d", "-t", "main:1", "-c", self.tmp,
+                            f"sh -c '{claude} -c \"read -t 600\"; true'")  # `; true`: sh stays the parent
+        # tmux names the shell (macOS's sh is bash), not the agent under it.
+        self.wait_for(lambda: self.tmux("display", "-p", "-t", wrapped, "#{pane_current_command}") in vtabs.SHELLS)
+        for name, value in (("@agent-state", "working"), ("@agent-refs", f"o/wrap#5:a:{now}")):
+            self.tmux("set-option", "-p", "-t", wrapped, name, value)
+        listed = run("wrap#5", "--list")
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
         # No client to switch: says so and fails, so Raycast does not claim a jump.
         self.tmux("detach-client", "-a")
         for client in self.tmux("list-clients", "-F", "#{client_name}").splitlines():
