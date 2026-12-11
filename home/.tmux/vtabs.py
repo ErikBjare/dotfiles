@@ -1891,7 +1891,7 @@ def pick_session(
         if not previous_verified and not whole and title_window(title) is None and previous == named:
             previous = None  # may have come from this untrusted title (older tag)
         trusted = named if whole and title_window(title) is None else None
-        return trusted or argv_session or previous or None
+        return trusted or (previous if previous_verified else None) or argv_session or previous or None
     # "[wip] notes @ host" is a window named "[wip] notes", not session wip:
     # when a window by that full name is shown, the window match decides.
     full = title_window(title)

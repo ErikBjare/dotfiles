@@ -617,14 +617,15 @@ class RemoteTests(unittest.TestCase):
         os.utime(cache, (1000, 1000))
         patch.object(vtabs, "tmux", self.fake_options(local)).start()
 
-        def view(now):
+        def view(now, argv_session=None):
             # A new sidebar must recover the evidence from the pane options.
             r = vtabs.Remotes()
             r.hosts = {local["pane_pid"]: ("box", conn)}
+            r.argv_sessions = {local["pane_pid"]: argv_session}
             return r.view([local], now)[key(local)]
 
-        self.assertEqual(view(1000)["session"], "work")
-        self.assertEqual(view(1000 + vtabs.REMOTE_STALE + 1)["session"], "work")
+        self.assertEqual(view(1000, "ops")["session"], "work")
+        self.assertEqual(view(1000 + vtabs.REMOTE_STALE + 1, "ops")["session"], "work")
         self.assertEqual(local["@vtabs-ssh"], f"box|{ckey}|work")
         local["pane_current_command"] = "fish"
         lost = vtabs.Remotes().view([local], 1100)[key(local)]
