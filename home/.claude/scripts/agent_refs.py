@@ -426,10 +426,20 @@ def encode(refs):
     return " ".join(f"{r}:{'a' if v[0] else 'v'}:{v[1]}" for r, v in keep)
 
 
+def resolve_transcript(transcript):
+    """The transcript file a statusline means. agy (1.5) reports paths under
+    ~/.gemini/antigravity/ while it writes them under ~/.gemini/antigravity-cli/."""
+    if transcript and not os.path.exists(transcript) and "/.gemini/antigravity/" in transcript:
+        alt = transcript.replace("/.gemini/antigravity/", "/.gemini/antigravity-cli/", 1)
+        if os.path.exists(alt):
+            return alt
+    return transcript
+
+
 def refs_option(session_id, transcript, cwd=""):
     if not transcript:
         return ""
-    return encode(scan(session_id, transcript, cwd))
+    return encode(scan(session_id, resolve_transcript(transcript), cwd))
 
 
 if __name__ == "__main__":

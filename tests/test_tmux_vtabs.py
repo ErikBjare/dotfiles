@@ -1231,6 +1231,58 @@ class SwitchStabilityTests(unittest.TestCase):
         self.assertIsNone(vtabs.Shared.read(time.time() + 60))  # nobody keeps it current
 
 
+class WrappedAgentTests(unittest.TestCase):
+    """An agent started by a wrapper (`tmux new-window "zsh -il script"`) stays in
+    the shell's process group, so tmux reports the shell as the pane's command."""
+
+    PS = "\n".join([
+        "100 1 Ss+ fish",                       # %1's shell, the group leader
+        "101 100 S+ zsh -il /tmp/queued-agy.sh",
+        "102 101 R+ agy --model gemini",         # the agent, foreground
+        "103 102 R+ /usr/bin/python3 helper.py",
+        "200 1 Ss fish",                         # %2: agent in the background only
+        "201 200 S claude",
+        "300 1 Ss+ zsh",                         # %3: an ordinary shell
+        "400 1 Ss+ claude",                      # %4: the pane process itself
+    ])
+
+    def test_scan_finds_foreground_agents_under_the_shell(self):
+        panes = {"100": "%1", "200": "%2", "300": "%3", "400": "%4"}
+        self.assertEqual(vtabs.pane_agents(self.PS, panes), {"%1": "agy"})
+
+    def test_overlay_makes_the_pane_an_agent_everywhere(self):
+        refs = {"@agent-refs": "o/app#12:a:999"}
+        p = pane(pane_id="%1", pane_current_command="fish", pane_title="✦ Optimize TTFT",
+                 state="working", since="990", **refs)
+        shell = pane(pane_id="%3", pane_current_command="zsh", pane_title="old title")
+        panes = [p, shell]
+        vtabs.apply_agents(panes, {"%1": "agy", "%3": "vim"})  # not a harness: ignored
+        self.assertEqual((p["pane_current_command"], p["pane_shell_command"]), ("agy", "fish"))
+        self.assertEqual(shell["pane_current_command"], "zsh")
+        self.assertEqual(vtabs.pane_label(p), "Optimize TTFT")  # the title, not the directory
+        self.assertEqual(vtabs.harness(p), "agy")
+        self.assertEqual(vtabs.shown_ref(p), "app#12")
+        self.assertEqual([m[3] for m in vtabs.find_matches(("o", "app", "12"), panes, {})], ["$0:@1"])
+        # Not dropped as a stale state left at a shell.
+        with patch.object(vtabs, "tmux") as tmux:
+            vtabs.clear_stale([p], 2000, {"%1": 1000}, {}, 1999)
+        self.assertFalse(tmux.called)
+
+    def test_snapshot_reads_only_a_recent_scan(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+            path = vtabs.Procs.agents_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"%1": "agy"}))
+            self.assertEqual(vtabs.foreground_agents(), {"%1": "agy"})
+            old = time.time() - vtabs.AGENTS_FRESH - 5
+            os.utime(path, (old, old))
+            self.assertEqual(vtabs.foreground_agents(), {})  # no visible sidebar scanning
+            path.write_text("not json")
+            self.assertEqual(vtabs.foreground_agents(), {})
+
+
 class StaleStateTests(unittest.TestCase):
     def test_agent_state_dropped_once_pane_stays_at_a_shell(self):
         gone = pane(pane_id="%1", pane_current_command="fish", state="done", since="100", seen="100")

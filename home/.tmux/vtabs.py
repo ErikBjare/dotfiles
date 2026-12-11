@@ -307,7 +307,36 @@ def snapshot():
             pane = dict(zip(LOCAL_FIELDS, values))
             pane["sidebar"] = is_sidebar(pane)
             panes.append(pane)
+    apply_agents(panes, foreground_agents())
     return session_order(panes, cached_option("@vtabs-session-order") if SOCKET else "")
+
+
+AGENTS_FRESH = 60  # seconds a process scan's agents are trusted (scans run every PROC_EVERY)
+
+
+def foreground_agents():
+    """{pane_id: harness} from the latest process scan, if recent (pane_agents)."""
+    try:
+        path = Procs.agents_path()
+        if time.time() - path.stat().st_mtime > AGENTS_FRESH:
+            return {}
+        found = json.loads(path.read_text())
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def apply_agents(panes, agents):
+    """A pane tmux reports as its shell but whose foreground runs an agent
+    (started as `tmux new-window "zsh script"`: no job control, so the agent
+    stays in the shell's process group and tmux names the group leader) is
+    treated as that agent: title label, harness mark, refs, find, and no
+    stale-state clearing. The real command is kept as pane_shell_command."""
+    for p in panes:
+        agent = agents.get(p["pane_id"])
+        if agent in HARNESSES and p["pane_current_command"] in SHELLS:
+            p["pane_shell_command"] = p["pane_current_command"]
+            p["pane_current_command"] = agent
 
 
 def session_order(panes, order):
@@ -946,9 +975,34 @@ def pane_procs(ps_text, lsof_text, panes):
     return out
 
 
+def pane_agents(ps_text, panes):
+    """{pane_id: harness} for panes whose foreground process group (stat "+")
+    runs an agent harness under the pane's shell. panes: {pane_pid: pane_id}."""
+    parent, fg_agents = {}, []
+    for line in ps_text.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4:
+            pid, ppid, st, args = parts
+            parent[pid] = ppid
+            name = proc_name(args)
+            if "+" in st and name in HARNESSES and pid not in panes:
+                fg_agents.append((pid, name))
+    out = {}
+    for pid, name in fg_agents:
+        seen, cur = set(), parent.get(pid)
+        while cur and cur not in seen:
+            if cur in panes:
+                out.setdefault(panes[cur], name)
+                break
+            seen.add(cur)
+            cur = parent.get(cur)
+    return out
+
+
 def procs():
-    """Scan processes once and publish pane_procs() for every sidebar (run in
-    the background by the visible sidebar, every PROC_EVERY seconds)."""
+    """Scan processes once and publish pane_procs() and pane_agents() for
+    every sidebar (run in the background by the visible sidebar, every
+    PROC_EVERY seconds)."""
 
     def run(*argv):
         try:
@@ -961,16 +1015,14 @@ def procs():
         for line in tmux("list-panes", "-a", "-F", "#{pane_pid} #{pane_id}").stdout.splitlines()
         if " " in line
     )
-    found = pane_procs(
-        run("ps", "-ax", "-o", "pid=,ppid=,stat=,args="),
-        run("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"),
-        panes,
-    )
-    path = Procs.path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
-    tmp.write_text(json.dumps(found))
-    os.replace(tmp, path)
+    ps_text = run("ps", "-ax", "-o", "pid=,ppid=,stat=,args=")
+    found = pane_procs(ps_text, run("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"), panes)
+    # A separate file: older sidebars read procs-*.json and draw a row per entry.
+    for path, data in ((Procs.path(), found), (Procs.agents_path(), pane_agents(ps_text, panes))):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, path)
 
 
 class Procs:
@@ -986,6 +1038,10 @@ class Procs:
     @staticmethod
     def path():
         return cache_dir() / f"procs-{_server_id()}.json"
+
+    @staticmethod
+    def agents_path():
+        return cache_dir() / f"agents-{_server_id()}.json"
 
     def collect(self):
         """Reap a finished or hung background scan (safe while hidden)."""
