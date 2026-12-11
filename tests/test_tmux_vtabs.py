@@ -607,6 +607,38 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(local["@vtabs-ssh"].split("|")[0::2], ["box", "work"])
         self.assertNotIn("@vtabs-ssh-lost", local)
 
+    def test_poll_verified_session_survives_stale_poll_and_restart(self):
+        local = self.lost_fixture()
+        local.update(pane_current_command="ssh", pane_title="[work] vim")
+        conn = ("--", "box")
+        ckey = vtabs.conn_key("box", conn)
+        cache = vtabs.cache_dir() / f"remote-{ckey}.tsv"
+        cache.write_text((vtabs.cache_dir() / "remote-box-k.tsv").read_text())
+        os.utime(cache, (1000, 1000))
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+
+        def view(now):
+            # A new sidebar must recover the evidence from the pane options.
+            r = vtabs.Remotes()
+            r.hosts = {local["pane_pid"]: ("box", conn)}
+            return r.view([local], now)[key(local)]
+
+        self.assertEqual(view(1000)["session"], "work")
+        self.assertEqual(view(1000 + vtabs.REMOTE_STALE + 1)["session"], "work")
+        self.assertEqual(local["@vtabs-ssh"], f"box|{ckey}|work")
+        local["pane_current_command"] = "fish"
+        lost = vtabs.Remotes().view([local], 1100)[key(local)]
+        self.assertTrue(lost["lost"])
+        self.assertEqual(lost["session"], "work")
+        # Evidence for work must not bless a legacy name or a different
+        # connection, nor should clearing the old tag leave usable evidence.
+        for tag in (f"box|{ckey}|No Name", "box|other-key|work", ""):
+            with self.subTest(tag=tag):
+                local.update(pane_current_command="ssh", pane_title="[No Name] - VIM",
+                             **{"@vtabs-ssh": tag, "@vtabs-ssh-verified": f"box|{ckey}|work"})
+                self.assertIsNone(view(1100)["session"])
+                self.assertEqual(local["@vtabs-ssh-verified"], "")
+
     def test_sparse_observation_takes_a_baseline_before_counting_use(self):
         # No client attached: hidden sidebars look every HIDDEN_EVERY seconds.
         local = self.lost_fixture()
