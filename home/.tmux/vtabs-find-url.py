@@ -40,14 +40,14 @@ BROWSERS = {
 # Edition, Technology Preview) and forks use their engine's watcher name; any
 # other browser-looking app has none, but still never gets another one's tab.
 FAMILIES = (
-    (re.compile(r"Firefox|Zen|LibreWolf|Floorp|Waterfox", re.I), ("aw-watcher-web-firefox",)),
-    (re.compile(r"Chrome|Chromium|Opera|Thorium", re.I), (CHROME,)),
-    (re.compile(r"Safari|Orion", re.I), ("aw-watcher-web-safari",)),
-    (re.compile(r"Edge", re.I), ("aw-watcher-web-edge", CHROME)),
-    (re.compile(r"Brave", re.I), ("aw-watcher-web-brave", CHROME)),
-    (re.compile(r"Vivaldi", re.I), ("aw-watcher-web-vivaldi", CHROME)),
+    (re.compile(r"\b(?:Firefox|Zen|LibreWolf|Floorp|Waterfox)\b", re.I), ("aw-watcher-web-firefox",)),
+    (re.compile(r"\b(?:Chrome|Chromium|Opera|Thorium)\b", re.I), (CHROME,)),
+    (re.compile(r"\b(?:Safari|Orion)\b", re.I), ("aw-watcher-web-safari",)),
+    (re.compile(r"\bEdge\b", re.I), ("aw-watcher-web-edge", CHROME)),
+    (re.compile(r"\bBrave\b", re.I), ("aw-watcher-web-brave", CHROME)),
+    (re.compile(r"\bVivaldi\b", re.I), ("aw-watcher-web-vivaldi", CHROME)),
     (re.compile(r"\bArc\b", re.I), ("aw-watcher-web-arc", CHROME)),
-    (re.compile(r"Browser|Web\b|Nightly|Canary", re.I), ()),
+    (re.compile(r"\b(?:Browser|Nightly|Canary)\b", re.I), ()),
 )
 
 

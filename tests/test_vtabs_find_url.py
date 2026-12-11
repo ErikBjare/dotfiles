@@ -146,7 +146,7 @@ class FindUrlTests(unittest.TestCase):
         self.assertEqual(got, (0, "https://github.com/o/r/pull/5"))
         # A browser with no known watcher: its title, else an error, never another tab.
         code, out = self.run_with({
-            "aw-watcher-window_h": window("SomeBrowser"),
+            "aw-watcher-window_h": window("Mullvad Browser"),
             "aw-watcher-web-chrome": web("https://github.com/o/r/pull/9", ago=1),
         })
         self.assertEqual(code, 1, out)
@@ -157,6 +157,12 @@ class FindUrlTests(unittest.TestCase):
                             ("Vivaldi Snapshot", "aw-watcher-web-chrome")):
             got = self.run_with({"aw-watcher-window_h": window(app), bucket: web("https://github.com/o/r/pull/8")})
             self.assertEqual(got, (0, "https://github.com/o/r/pull/8"), app)
+
+    def test_names_only_contain_browser_words_are_not_browsers(self):
+        for app in ("Ledger Live", "Knowledge Base", "Citizen", "Operator", "Search"):
+            got = self.run_with({"aw-watcher-window_h": window(app),
+                                 "aw-watcher-web-chrome": web("https://github.com/o/r/pull/9")})
+            self.assertEqual(got, (0, "https://github.com/o/r/pull/9"), app)
 
     def test_title_ref_is_githubs_not_one_in_the_pr_title(self):
         title = "Fix Issue #7 · other/repo · Pull Request #12 · o/app · GitHub — Mozilla Firefox"
