@@ -1,0 +1,101 @@
+"""vtabs-find-url.py: the active browser tab from ActivityWatch (no browser scripting)."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "home/.tmux/vtabs-find-url.py"
+HOST = socket.gethostname()
+
+
+def stamp(ago):
+    return (datetime.now(timezone.utc) - timedelta(seconds=ago)).isoformat()
+
+
+class FakeAW:
+    """buckets: {id: (meta, [events])}"""
+
+    def __init__(self, buckets):
+        data = buckets
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if path == "/api/0/buckets/":
+                    body = {b: m for b, (m, _) in data.items()}
+                else:
+                    body = data[path.split("/")[4]][1]
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        self.server.shutdown()
+
+
+def window(*apps):
+    meta = {"type": "currentwindow", "hostname": HOST, "last_updated": stamp(1)}
+    return meta, [{"data": {"app": a, "title": ""}} for a in apps]
+
+
+def web(url, ago=5, hostname="unknown"):
+    return {"type": "web.tab.current", "hostname": hostname, "last_updated": stamp(ago)}, [{"data": {"url": url}}]
+
+
+class FindUrlTests(unittest.TestCase):
+    def run_with(self, buckets):
+        aw = FakeAW(buckets)
+        self.addCleanup(aw.close)
+        env = {**os.environ, "AW_URL": aw.url, "PATH": "/nonexistent"}  # no osascript reachable
+        r = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True, timeout=20)
+        return r.returncode, r.stdout.strip()
+
+    def test_focused_browser_skipping_the_launcher(self):
+        got = self.run_with({
+            "aw-watcher-window_h": window("Raycast", "Firefox", "Ghostty"),
+            "aw-watcher-web-firefox": web("https://github.com/o/r/pull/1"),
+            "aw-watcher-web-brave": web("https://github.com/o/r/pull/2", ago=1),
+        })
+        self.assertEqual(got, (0, "https://github.com/o/r/pull/1"))
+
+    def test_not_a_browser_uses_the_latest_local_tab(self):
+        got = self.run_with({
+            "aw-watcher-window_h": window("Ghostty"),
+            "aw-watcher-web-firefox": web("https://github.com/o/r/pull/1", ago=60),
+            "aw-watcher-web-brave": web("https://github.com/o/r/pull/2", ago=5),
+            # Synced from another machine: never this one's tab, however fresh.
+            "aw-watcher-web-chrome-synced-from-x": web("https://github.com/o/r/pull/3", ago=0),
+        })
+        self.assertEqual(got, (0, "https://github.com/o/r/pull/2"))
+
+    def test_chrome_without_watcher_and_no_osascript_falls_back(self):
+        got = self.run_with({
+            "aw-watcher-window_h": window("Google Chrome"),
+            "aw-watcher-web-firefox": web("https://github.com/o/r/pull/1"),
+        })
+        self.assertEqual(got, (0, "https://github.com/o/r/pull/1"))
+
+    def test_nothing_found_says_why(self):
+        code, out = self.run_with({"aw-watcher-window_h": window("Ghostty")})
+        self.assertEqual(code, 1)
+        self.assertIn("no browser tab found", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
