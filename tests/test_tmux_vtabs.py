@@ -1268,6 +1268,24 @@ class WrappedAgentTests(unittest.TestCase):
             vtabs.clear_stale([p], 2000, {"%1": 1000}, {}, 1999)
         self.assertFalse(tmux.called)
 
+    def test_hub_scanner_publishes_agents(self):
+        # The hub's scanner (what live sidebars run), not only `vtabs.py procs`.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        outputs = {"ps": self.PS, "lsof": ""}
+
+        class FakePopen:
+            def __init__(self, argv, **kw):
+                self.out = outputs[argv[0]]
+
+            def communicate(self, timeout=None):
+                return self.out, ""
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}), patch.object(vtabs.subprocess, "Popen", FakePopen):
+            scanner = vtabs.HubProcs(-1)  # wake fd -1: the wake write fails quietly
+            scanner._scan({"100": "%1", "300": "%3"})
+            self.assertEqual(vtabs.foreground_agents(), {"%1": "agy"})
+
     def test_snapshot_reads_only_a_recent_scan(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)

@@ -1017,12 +1017,21 @@ def procs():
     )
     ps_text = run("ps", "-ax", "-o", "pid=,ppid=,stat=,args=")
     found = pane_procs(ps_text, run("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"), panes)
-    # A separate file: older sidebars read procs-*.json and draw a row per entry.
-    for path, data in ((Procs.path(), found), (Procs.agents_path(), pane_agents(ps_text, panes))):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
-        tmp.write_text(json.dumps(data))
-        os.replace(tmp, path)
+    publish_scan(found, pane_agents(ps_text, panes))
+
+
+def publish_scan(found, agents):
+    """Write a process scan's findings for every sidebar: pane_procs() to
+    procs-*.json and pane_agents() to its own agents-*.json (older sidebars
+    read procs-*.json and draw a row per entry)."""
+    for path, data in ((Procs.path(), found), (Procs.agents_path(), agents)):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
 
 class Procs:
@@ -3307,14 +3316,7 @@ class HubProcs:
             ps_out = finish(ps_p)
             lsof_out = finish(lsof_p)
             found = pane_procs(ps_out, lsof_out, pane_map)
-            path = Procs.path()
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
-                tmp.write_text(json.dumps(found))
-                os.replace(tmp, path)
-            except OSError:
-                pass
+            publish_scan(found, pane_agents(ps_out, pane_map))
             with self.lock:
                 self.data = found
                 self.mtime = time.time()
