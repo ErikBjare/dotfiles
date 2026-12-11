@@ -1236,14 +1236,16 @@ class WrappedAgentTests(unittest.TestCase):
     the shell's process group, so tmux reports the shell as the pane's command."""
 
     PS = "\n".join([
-        "100 1 Ss+ fish",                       # %1's shell, the group leader
-        "101 100 S+ zsh -il /tmp/queued-agy.sh",
-        "102 101 R+ agy --model gemini",         # the agent, foreground
-        "103 102 R+ /usr/bin/python3 helper.py",
-        "200 1 Ss fish",                         # %2: agent in the background only
-        "201 200 S claude",
-        "300 1 Ss+ zsh",                         # %3: an ordinary shell
-        "400 1 Ss+ claude",                      # %4: the pane process itself
+        "100 1 Ss+ ttys001 fish",                       # %1's shell, the group leader
+        "101 100 S+ ttys001 zsh -il /tmp/queued-agy.sh",
+        "102 101 R+ ttys001 agy --model gemini",         # the agent, foreground
+        "103 102 R+ ttys001 /usr/bin/python3 helper.py",
+        "200 1 Ss ttys002 fish",                         # %2: agent in the background only
+        "201 200 S ttys002 claude",
+        "300 1 Ss+ ttys003 zsh",                         # %3: an ordinary shell...
+        "301 300 S ttys003 script -q /dev/null claude",  # ...whose background `script`
+        "302 301 S+ ttys009 claude -p x",                #    runs claude on its own pty
+        "400 1 Ss+ ttys004 claude",                      # %4: the pane process itself
     ])
 
     def test_scan_finds_foreground_agents_under_the_shell(self):
@@ -1253,10 +1255,10 @@ class WrappedAgentTests(unittest.TestCase):
     def test_the_agent_closest_to_the_shell_wins(self):
         # agy runs `claude -p` (also foreground); after pid wraparound the child sorts first.
         ps = "\n".join([
-            "100 1 Ss+ fish",
-            "5 102 R+ claude -p review",
-            "101 100 S+ zsh -il /tmp/queued-agy.sh",
-            "102 101 R+ agy",
+            "100 1 Ss+ ttys001 fish",
+            "5 102 R+ ttys001 claude -p review",
+            "101 100 S+ ttys001 zsh -il /tmp/queued-agy.sh",
+            "102 101 R+ ttys001 agy",
         ])
         self.assertEqual(vtabs.pane_agents(ps, {"100": "%1"}), {"%1": "agy"})
 
@@ -1282,11 +1284,11 @@ class WrappedAgentTests(unittest.TestCase):
         # The hub's scanner (what live sidebars run), not only `vtabs.py procs`.
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        outputs = {"ps": self.PS, "lsof": ""}
+        outputs = {"ps": "", "agents": self.PS, "lsof": ""}
 
         class FakePopen:
             def __init__(self, argv, **kw):
-                self.out = outputs[argv[0]]
+                self.out = outputs["agents" if argv == vtabs.AGENTS_PS else argv[0]]
 
             def communicate(self, timeout=None):
                 return self.out, ""
@@ -1296,9 +1298,29 @@ class WrappedAgentTests(unittest.TestCase):
             scanner._scan({"100": "%1", "300": "%3"})
             self.assertEqual(vtabs.foreground_agents(), {"%1": "agy"})
             # A failed ps (no output) keeps the previous agents, not "none".
-            outputs["ps"] = ""
+            outputs["agents"] = ""
             scanner._scan({"100": "%1", "300": "%3"})
             self.assertEqual(vtabs.foreground_agents(), {"%1": "agy"})
+
+    def test_find_ignores_the_sidebars_cached_overlay(self):
+        # The sidebars' cached scan still says agy, but it has exited: find asks
+        # for a snapshot without that overlay and applies its own scan.
+        left = pane(pane_id="%1", pane_pid="100", pane_current_command="fish", state="done",
+                    **{"@agent-refs": "o/app#12:a:999"})
+
+        def snapshot(overlay=True):
+            panes = [dict(left)]
+            if overlay:
+                vtabs.apply_agents(panes, {"%1": "agy"})
+            return panes
+
+        ps = types.SimpleNamespace(stdout="100 1 Ss+ ttys001 fish\n")
+        with patch.object(vtabs, "snapshot", side_effect=snapshot), \
+                patch.object(vtabs.Shared, "read", return_value={}), \
+                patch.object(vtabs.subprocess, "run", return_value=ps), \
+                patch("sys.stdout"), self.assertRaises(SystemExit) as ctx:
+            vtabs.find("o/app#12", "--list")
+        self.assertEqual(ctx.exception.code, 1)  # no agent there now: not found
 
     def test_find_survives_a_failing_ps(self):
         agent = pane(pane_id="%2", pane_current_command="claude", state="done",

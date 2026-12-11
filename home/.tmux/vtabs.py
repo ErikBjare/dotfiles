@@ -295,9 +295,10 @@ def save_width(cols):
         pass
 
 
-def snapshot():
+def snapshot(overlay=True):
     """All panes, in tmux order (sessions by name, windows/panes by index),
-    except that sessions named in @vtabs-session-order come first."""
+    except that sessions named in @vtabs-session-order come first. overlay:
+    apply the sidebars' latest foreground-agent scan (apply_agents)."""
     fmt = SEP.join("#{%s}" % f for f in LOCAL_FIELDS)
     out = tmux("list-panes", "-a", "-F", fmt, check=True).stdout
     panes = []
@@ -307,7 +308,8 @@ def snapshot():
             pane = dict(zip(LOCAL_FIELDS, values))
             pane["sidebar"] = is_sidebar(pane)
             panes.append(pane)
-    apply_agents(panes, foreground_agents())
+    if overlay:
+        apply_agents(panes, foreground_agents())
     return session_order(panes, cached_option("@vtabs-session-order") if SOCKET else "")
 
 
@@ -975,15 +977,20 @@ def pane_procs(ps_text, lsof_text, panes):
     return out
 
 
+AGENTS_PS = ["ps", "-ax", "-o", "pid=,ppid=,stat=,tty=,args="]
+
+
 def pane_agents(ps_text, panes):
     """{pane_id: harness} for panes whose foreground process group (stat "+")
-    runs an agent harness under the pane's shell. panes: {pane_pid: pane_id}."""
-    parent, fg_agents = {}, []
+    on the pane's own terminal runs an agent harness under the pane's shell.
+    ps_text: AGENTS_PS output; panes: {pane_pid: pane_id}. The tty must match
+    the shell's: a backgrounded `script ... claude` is foreground on its own pty."""
+    parent, tty, fg_agents = {}, {}, []
     for line in ps_text.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) == 4:
-            pid, ppid, st, args = parts
-            parent[pid] = ppid
+        parts = line.split(None, 4)
+        if len(parts) == 5:
+            pid, ppid, st, term, args = parts
+            parent[pid], tty[pid] = ppid, term
             name = proc_name(args)
             if "+" in st and name in HARNESSES and pid not in panes:
                 fg_agents.append((pid, name))
@@ -994,7 +1001,8 @@ def pane_agents(ps_text, panes):
         seen, cur, depth = set(), parent.get(pid), 1
         while cur and cur not in seen:
             if cur in panes:
-                if panes[cur] not in best or depth < best[panes[cur]][0]:
+                same_tty = tty.get(pid) == tty.get(cur) and tty.get(pid) not in (None, "??", "-")
+                if same_tty and (panes[cur] not in best or depth < best[panes[cur]][0]):
                     best[panes[cur]] = (depth, name)
                 break
             seen.add(cur)
@@ -1021,7 +1029,8 @@ def procs():
     )
     ps_text = run("ps", "-ax", "-o", "pid=,ppid=,stat=,args=")
     found = pane_procs(ps_text, run("lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"), panes)
-    publish_scan(found, pane_agents(ps_text, panes) if ps_text.strip() else None)
+    agents_text = run(*AGENTS_PS)
+    publish_scan(found, pane_agents(agents_text, panes) if agents_text.strip() else None)
 
 
 def publish_scan(found, agents):
@@ -3320,10 +3329,12 @@ class HubProcs:
         try:
             ps_p = start(["ps", "-ax", "-o", "pid=,ppid=,stat=,args="])
             lsof_p = start(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"])
+            agents_p = start(AGENTS_PS)
             ps_out = finish(ps_p)
             lsof_out = finish(lsof_p)
+            agents_out = finish(agents_p)
             found = pane_procs(ps_out, lsof_out, pane_map)
-            publish_scan(found, pane_agents(ps_out, pane_map) if ps_out.strip() else None)
+            publish_scan(found, pane_agents(agents_out, pane_map) if agents_out.strip() else None)
             with self.lock:
                 self.data = found
                 self.mtime = time.time()
@@ -4332,12 +4343,12 @@ def find(text="", *flags):
         raise SystemExit(2)
     now = int(time.time())
     remotes = Shared.read(now) or {}
-    panes = snapshot()
-    # The sidebars' scan is fresh only while one is visible: run our own (one ps)
-    # so wrapper-started agents are found with sidebars hidden or off too.
+    # Our own scan (one ps), not the sidebars' (fresh only while one is visible,
+    # and up to AGENTS_FRESH old): wrapper-started agents are found with sidebars
+    # hidden or off, and one that just exited is not.
+    panes = snapshot(overlay=False)
     try:
-        ps_text = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,stat=,args="],
-                                 capture_output=True, text=True, timeout=10).stdout
+        ps_text = subprocess.run(AGENTS_PS, capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         ps_text = ""  # tmux's own view still finds ordinary agent panes
     apply_agents(panes, pane_agents(ps_text, {p["pane_pid"]: p["pane_id"] for p in panes if p.get("pane_pid")}))
