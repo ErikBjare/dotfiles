@@ -52,13 +52,14 @@ class FakeAW:
         self.server.shutdown()
 
 
-def window(*apps):
+def window(*apps, title=""):
     meta = {"type": "currentwindow", "hostname": HOST, "last_updated": stamp(1)}
-    return meta, [{"data": {"app": a, "title": ""}} for a in apps]
+    return meta, [{"data": {"app": a, "title": title}} for a in apps]
 
 
-def web(url, ago=5, hostname="unknown"):
-    return {"type": "web.tab.current", "hostname": hostname, "last_updated": stamp(ago)}, [{"data": {"url": url}}]
+def web(url, ago=5, hostname="unknown", title=""):
+    meta = {"type": "web.tab.current", "hostname": hostname, "last_updated": stamp(ago)}
+    return meta, [{"data": {"url": url, "title": title}}]
 
 
 class FindUrlTests(unittest.TestCase):
@@ -95,6 +96,36 @@ class FindUrlTests(unittest.TestCase):
             })
             self.assertEqual(code, 1, app)
             self.assertIn(f"no tab for {app}", out)
+
+    def test_github_title_of_the_focused_window_wins(self):
+        title = "Fix it by me · Pull Request #12 · o/app - github.com/ — Main"
+        got = self.run_with({
+            "aw-watcher-window_h": window("Raycast", "Safari", title=title),  # Safari: no watcher, no osascript
+            "aw-watcher-web-firefox": web("https://github.com/o/r/pull/1"),
+        })
+        self.assertEqual(got, (0, "o/app#12"))
+        issue = "Crash on start · Issue #7 · o/app · GitHub — Mozilla Firefox"
+        self.assertEqual(self.run_with({"aw-watcher-window_h": window("Firefox", title=issue)}), (0, "o/app#7"))
+
+    def test_chromium_browsers_use_the_chrome_named_watcher(self):
+        got = self.run_with({
+            "aw-watcher-window_h": window("Vivaldi"),
+            "aw-watcher-web-chrome": web("https://github.com/o/r/pull/3"),
+        })
+        self.assertEqual(got, (0, "https://github.com/o/r/pull/3"))
+
+    def test_tab_from_another_window_is_refused(self):
+        code, out = self.run_with({
+            "aw-watcher-window_h": window("Firefox", title="Dashboard — Mozilla Firefox"),
+            "aw-watcher-web-firefox": web("https://github.com/o/r/pull/1", title="Other PR · o/r"),
+        })
+        self.assertEqual(code, 1)
+        self.assertIn("not the tab ActivityWatch saw last", out)
+        got = self.run_with({
+            "aw-watcher-window_h": window("Firefox", title="Docs page — Mozilla Firefox"),
+            "aw-watcher-web-firefox": web("https://example.com/docs", title="Docs page"),
+        })
+        self.assertEqual(got, (0, "https://example.com/docs"))
 
     def test_failed_queries_print_one_line(self):
         meta, _ = window("Firefox")

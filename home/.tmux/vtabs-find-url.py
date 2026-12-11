@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The URL of the active tab in the browser you were last in (for vtabs-find.sh).
 
-The browser is the newest app in ActivityWatch's window watcher that is not a
+A GitHub PR/issue in the focused browser window's title (from ActivityWatch's
+window watcher) is used directly. Otherwise the browser is the newest app in ActivityWatch's window watcher that is not a
 launcher (Raycast run from a hotkey is frontmost while this runs). Its tab
 comes from that browser's web-watcher bucket on this host, which records the
 active tab, so no browser scripting or permission prompt is needed. Chrome
@@ -16,6 +17,7 @@ Prints the URL, or a message and exits 1.
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 import socket
 import subprocess
@@ -24,14 +26,18 @@ import urllib.request
 
 AW = os.environ.get("AW_URL", "http://localhost:5600").rstrip("/")
 LAUNCHERS = {"Raycast", "Alfred", "Spotlight", "loginwindow", "ScreenSaverEngine"}
-# App name in the window watcher -> web-watcher bucket prefix.
+# App name in the window watcher -> web-watcher bucket prefixes. The extension
+# names most Chromium browsers "chrome" (its UA fallback), so they accept both.
+CHROME = "aw-watcher-web-chrome"
 BROWSERS = {
-    "Firefox": "aw-watcher-web-firefox", "Firefox Developer Edition": "aw-watcher-web-firefox",
-    "Google Chrome": "aw-watcher-web-chrome", "Chromium": "aw-watcher-web-chrome",
-    "Brave Browser": "aw-watcher-web-brave", "Arc": "aw-watcher-web-arc",
-    "Microsoft Edge": "aw-watcher-web-edge", "Vivaldi": "aw-watcher-web-vivaldi",
-    "Safari": "aw-watcher-web-safari",
+    "Firefox": ("aw-watcher-web-firefox",), "Firefox Developer Edition": ("aw-watcher-web-firefox",),
+    "Google Chrome": (CHROME,), "Chromium": (CHROME,),
+    "Brave Browser": ("aw-watcher-web-brave", CHROME), "Arc": ("aw-watcher-web-arc", CHROME),
+    "Microsoft Edge": ("aw-watcher-web-edge", CHROME), "Vivaldi": ("aw-watcher-web-vivaldi", CHROME),
+    "Safari": ("aw-watcher-web-safari",),
 }
+# GitHub page titles name the PR/issue: "... · Pull Request #12 · owner/repo · GitHub".
+GITHUB_TITLE = re.compile(r"\b(?:Pull Request|Issue) #(\d+) · ([\w.-]+/[\w.-]+)")
 APPLESCRIPT = {
     "Google Chrome": 'tell application "Google Chrome" to get URL of active tab of front window',
     "Safari": 'tell application "Safari" to get URL of front document',
@@ -71,16 +77,21 @@ def find():
             return float("inf")
 
     windows = [b for b, m in buckets.items() if m.get("type") == "currentwindow" and local(b, m)]
-    app = ""
+    app = title = ""
     for b in sorted(windows, key=lambda b: age(buckets[b]))[:1]:
         for event in get(f"/api/0/buckets/{b}/events?limit=10"):
             name = event.get("data", {}).get("app", "")
             if name and name not in LAUNCHERS:
-                app = name
+                app, title = name, event["data"].get("title", "")
                 break
+    # The focused window's own title is the surest source: it is that window,
+    # in any browser, with no web watcher or scripting.
+    if app in BROWSERS and (m := GITHUB_TITLE.search(title)):
+        print(f"{m[2]}#{m[1]}")
+        return 0
     webs = {b: m for b, m in buckets.items() if m.get("type") == "web.tab.current" and local(b, m) and age(m) < FRESH}
-    prefix = BROWSERS.get(app)
-    chosen = [b for b in webs if prefix and (b == prefix or b.startswith(prefix + "_"))]
+    prefixes = BROWSERS.get(app, ())
+    chosen = [b for b in webs if any(b == p or b.startswith(p + "_") for p in prefixes)]
     if not chosen and app in APPLESCRIPT:
         try:
             out = subprocess.run(["osascript", "-e", APPLESCRIPT[app]], capture_output=True, text=True, timeout=5)
@@ -99,9 +110,16 @@ def find():
         print(f"no browser tab found (focused app: {app or 'unknown'}, no recent ActivityWatch web watcher)")
         return 1
     events = get(f"/api/0/buckets/{min(chosen, key=lambda b: age(webs[b]))}/events?limit=1")
-    url = events[0]["data"].get("url", "") if events else ""
+    data = events[0]["data"] if events else {}
+    url = data.get("url", "")
     if not url:
         print("no browser tab found")
+        return 1
+    # The extension does not notice switching between windows of one browser:
+    # its last tab may be another window's. Refuse a tab the window disagrees with.
+    tab_title = data.get("title", "")
+    if app in BROWSERS and title and tab_title and tab_title not in title:
+        print(f"the {app} window in front is not the tab ActivityWatch saw last; pass the PR as an argument")
         return 1
     print(url)
     return 0
