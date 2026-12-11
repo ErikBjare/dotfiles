@@ -7,8 +7,9 @@ comes from that browser's web-watcher bucket on this host, which records the
 active tab, so no browser scripting or permission prompt is needed. Chrome
 and Safari without a web watcher fall back to AppleScript, only when that
 browser was the one focused (so it is running: AppleScript would launch it).
-If the focused app is not a browser, the most recently updated local web
-bucket is used.
+A focused browser with no tab found is an error, never another browser's
+tab. If the focused app is not a browser, the most recently updated local
+web bucket is used.
 
 Prints the URL, or a message and exits 1.
 """
@@ -50,11 +51,16 @@ def local(bucket_id, meta):
 
 
 def main():
+    """Every failure prints one line (Raycast shows stdout, not a traceback)."""
     try:
-        buckets = get("/api/0/buckets/")
-    except OSError as e:
-        print(f"ActivityWatch not reachable at {AW}: {e}")
+        return find()
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as e:
+        print(f"ActivityWatch query failed at {AW}: {e}")
         return 1
+
+
+def find():
+    buckets = get("/api/0/buckets/")
     now = datetime.now(timezone.utc)
 
     def age(meta):
@@ -83,6 +89,10 @@ def main():
         if out and out.returncode == 0 and out.stdout.strip():
             print(out.stdout.strip())
             return 0
+    if not chosen and app in BROWSERS:
+        # Never another browser's tab: that would jump to the wrong PR.
+        print(f"no tab for {app}: no recent ActivityWatch web watcher; pass the PR as an argument")
+        return 1
     if not chosen:
         chosen = sorted(webs, key=lambda b: age(webs[b]))[:1]  # not a browser: the latest tab anywhere
     if not chosen:

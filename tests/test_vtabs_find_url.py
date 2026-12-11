@@ -32,6 +32,9 @@ class FakeAW:
                     body = {b: m for b, (m, _) in data.items()}
                 else:
                     body = data[path.split("/")[4]][1]
+                    if body is None:  # e.g. the bucket was deleted between the two requests
+                        self.send_error(404)
+                        return
                 raw = json.dumps(body).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -84,12 +87,21 @@ class FindUrlTests(unittest.TestCase):
         })
         self.assertEqual(got, (0, "https://github.com/o/r/pull/2"))
 
-    def test_chrome_without_watcher_and_no_osascript_falls_back(self):
-        got = self.run_with({
-            "aw-watcher-window_h": window("Google Chrome"),
-            "aw-watcher-web-firefox": web("https://github.com/o/r/pull/1"),
-        })
-        self.assertEqual(got, (0, "https://github.com/o/r/pull/1"))
+    def test_focused_browser_without_a_tab_never_uses_another_browsers(self):
+        for app in ("Google Chrome", "Brave Browser"):  # no osascript reachable / no AppleScript
+            code, out = self.run_with({
+                "aw-watcher-window_h": window(app),
+                "aw-watcher-web-firefox": web("https://github.com/o/r/pull/1"),
+            })
+            self.assertEqual(code, 1, app)
+            self.assertIn(f"no tab for {app}", out)
+
+    def test_failed_queries_print_one_line(self):
+        meta, _ = window("Firefox")
+        code, out = self.run_with({"aw-watcher-window_h": (meta, None)})  # events: 404
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith("ActivityWatch query failed"), out)
+        self.assertEqual(len(out.splitlines()), 1)
 
     def test_nothing_found_says_why(self):
         code, out = self.run_with({"aw-watcher-window_h": window("Ghostty")})
