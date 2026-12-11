@@ -48,6 +48,9 @@ HANDOFF = re.compile(
     r"|let\ me\ know\ (?:if|whether|which|when)"
     r"|say\ (?:go|yes|the\ word)\b)"
 )
+# A handoff phrase after one of these in the same sentence says the opposite:
+# "nothing is waiting on you", "no open questions for you".
+NEGATION = re.compile(r"(?i)\b(?:no|not|nothing|none|never|without)\b|n't\b")
 # Text that can't end a question: inline code, URLs, link targets.
 NOISE = re.compile(r"`[^`]*`|https?://\S+|\]\([^)]*\)")
 CLOSING_LINES = 6  # closing lines that may carry a handoff phrase
@@ -67,7 +70,16 @@ def asks(text):
     for line in tail[-QUESTION_LINES:]:
         if line.rstrip(" *_\"'”’)]").endswith("?"):
             return True
-    return any(HANDOFF.search(line) for line in tail)
+    return any(handoff(line) for line in tail)
+
+
+def handoff(line):
+    """A handoff phrase in LINE whose sentence doesn't negate it first."""
+    for match in HANDOFF.finditer(line):
+        sentence = re.split(r"[.;!?:]\s", line[: match.start()])[-1]
+        if not NEGATION.search(sentence):
+            return True
+    return False
 
 
 def message_text(entry):

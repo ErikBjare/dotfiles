@@ -49,6 +49,11 @@ class ClassifyTests(unittest.TestCase):
         "This should improve load time.",
         "The change may impact X.",
         "Should it fail, re-run the job.",
+        # Reassurances, not handoffs.
+        "All merged; nothing is waiting on you.",
+        "No open questions for you.",
+        "Nothing here is waiting for your input.",
+        "There isn't anything that needs your yes.",
         # A question earlier in the reply, answered by the reply itself.
         "Why did CI fail? A runner died.\n\nI re-ran it and it passed.\nMerged.\nBranch deleted.\nJournal pushed.",
         # A "?" inside code or a URL is not a question.
