@@ -227,6 +227,7 @@ class HarnessTests(unittest.TestCase):
         self.assertIsNone(vtabs.harness(pane(pane_current_command="fish", **{"@agent-harness": "gptme"})))
         self.assertEqual(vtabs.harness(pane(pane_current_command="claude", **{"@agent-harness": "gptme"})), "claude")
         self.assertIn("@agent-harness", vtabs.AGENT_OPTIONS)  # dropped with stale agent state
+        self.assertIn("@agent-ask", vtabs.AGENT_OPTIONS)
         # A tag left behind with no agent state (e.g. vim after gptme): no mark.
         self.assertIsNone(vtabs.harness(pane(pane_current_command="vim", **{"@agent-harness": "gptme"})))
         self.assertEqual(vtabs.harness(pane(pane_current_command="Python", state="working",
@@ -309,6 +310,47 @@ class AgeAndSeenTests(unittest.TestCase):
         # Seen beats nothing but idle; the glyph stays "+", only dimmer.
         self.assertEqual(vtabs.rollup(["idle", "seen"]), "seen")
         self.assertEqual(vtabs.BADGES["seen"][0], vtabs.BADGES["done"][0])
+
+    def test_session_order_puts_named_sessions_first(self):
+        panes = [
+            pane(session_name=s, window_id=w, pane_id=p)
+            for s, w, p in (("aw", "@1", "%1"), ("fleet", "@2", "%2"), ("goldfish", "@3", "%3"),
+                            ("goldfish", "@4", "%4"), ("main", "@5", "%5"), ("zz", "@6", "%6"))
+        ]
+
+        def order(spec):
+            return [p["pane_id"] for p in vtabs.session_order(panes, spec)]
+
+        self.assertEqual(order(""), ["%1", "%2", "%3", "%4", "%5", "%6"])
+        # Named first, in the given order; the rest by name; windows keep theirs.
+        self.assertEqual(order("goldfish main fleet"), ["%3", "%4", "%5", "%2", "%1", "%6"])
+        self.assertEqual(order(" goldfish,  nosuch main,goldfish "), ["%3", "%4", "%5", "%1", "%2", "%6"])
+
+    def test_a_turn_that_asked_shows_until_the_next_turn(self):
+        asked = pane(state="done", since="5", **{"@agent-ask": "5"})
+        self.assertEqual(vtabs.state_of(asked), "asks")
+        # Looked at but not answered: still waiting on you.
+        self.assertEqual(vtabs.state_of({**asked, "@agent-seen": "5"}), "asks")
+        # Its own background work still running: the question still stands.
+        self.assertEqual(vtabs.state_of({**asked, "@agent-state": "waiting"}), "asks")
+        # A mark from an earlier turn lapses by itself.
+        self.assertEqual(vtabs.state_of({**asked, "@agent-state-since": "9"}), "done")
+        self.assertEqual(vtabs.state_of({**asked, "@agent-state": "working", "@agent-state-since": "9"}), "working")
+        # It outranks working/done in a window, and is drawn bright.
+        self.assertEqual(vtabs.rollup(["done", "working", "asks"]), "asks")
+        self.assertEqual(vtabs.rollup(["asks", "blocked"]), "blocked")
+        self.assertEqual(vtabs.BADGES["asks"][0], "?")
+        self.assertIn("asks", vtabs.ATTENTION)
+        self.assertEqual(vtabs.window_info([asked])["state"], "asks")
+        # prefix+g reaches a question while its turn still waits on background
+        # work; once shown it moves on, and the "?" stays.
+        waiting = pane(window_id="@2", pane_id="%2", state="waiting", since=str(int(time.time())),
+                       **{"@agent-ask": str(int(time.time()))})
+        self.assertTrue(vtabs.unseen(waiting))
+        self.assertEqual(vtabs.latest_window([waiting]), "$0:@2")
+        looked = {**waiting, "@agent-seen": waiting["@agent-state-since"]}
+        self.assertFalse(vtabs.unseen(looked))
+        self.assertEqual(vtabs.state_of(looked), "asks")
 
     def test_jump_latest_skips_the_current_window(self):
         panes = [
@@ -1041,9 +1083,13 @@ class MoshAndSessionTests(unittest.TestCase):
         self.assertEqual([p["session_name"] for p in panes], ["work"])
         self.assertEqual(panes[0]["window_name"], "plan")
         self.assertEqual(clients, [{"session": "work", "size": "229x81", "activity": 1700}])
-        # Caches from before @agent-refs and before window_name (e.g. a kept
-        # disconnected tree): read by their own layouts, missing fields empty.
-        for fields, name in zip(vtabs.OLD_LAYOUTS, ("plan", "")):
+        # Caches from before @agent-ask, before @agent-refs and before
+        # window_name (e.g. a kept disconnected tree): read by their own
+        # layouts, missing fields empty.
+        old = vtabs.SEP.join(rp[0].get(f, "") for f in vtabs.OLD_LAYOUTS[0])
+        panes, _ = vtabs.parse_remote(old + "\n", "box")
+        self.assertEqual((panes[0]["window_name"], panes[0]["@agent-ask"]), ("plan", ""))
+        for fields, name in zip(vtabs.OLD_LAYOUTS[1:], ("plan", "")):
             old = vtabs.SEP.join(rp[0].get(f, "") for f in fields)
             panes, _ = vtabs.parse_remote(old + "\n", "box")
             got = (panes[0]["session_name"], panes[0]["window_name"], panes[0]["@agent-refs"])
@@ -1792,7 +1838,7 @@ class RefTests(unittest.TestCase):
         with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
             cache = vtabs.cache_dir()
             cache.mkdir(parents=True, exist_ok=True)
-            old = vtabs.OLD_LAYOUTS[0]  # written by a sidebar from before @agent-refs
+            old = vtabs.OLD_LAYOUTS[1]  # written by a sidebar from before @agent-refs
             rows = [remote_pane(session_name="work", window_id=w, window_active=a) for w, a in (("@1", "1"), ("@2", "0"))]
             (cache / "remote-k.tsv").write_text("".join(vtabs.SEP.join(r.get(f, "") for f in old) + "\n" for r in rows))
             vtabs.mark_remote_active("k", "work", "@2")
@@ -2416,7 +2462,7 @@ class StabilityAndPerfTests(unittest.TestCase):
 
     def test_batched_options_use_one_tmux_call(self):
         calls = []
-        values = vtabs.SEP.join(("my-widget", "15", "900", "72", "12345", "on", ""))
+        values = vtabs.SEP.join(("my-widget", "15", "900", "work main", "72", "12345", "on", ""))
 
         def fake(*args, check=False):
             calls.append(args)
@@ -2431,6 +2477,7 @@ class StabilityAndPerfTests(unittest.TestCase):
             self.assertEqual(vtabs.cached_option("@vtabs-widget"), "my-widget")
             self.assertEqual(vtabs.cached_option("@vtabs-widget-interval"), "15")
             self.assertEqual(vtabs.cached_option("@vtabs-waiting-max"), "900")
+            self.assertEqual(vtabs.cached_option("@vtabs-session-order"), "work main")
             self.assertEqual(vtabs.cached_option("@cc-7d"), "72")
             self.assertEqual(vtabs.cached_option("@cc-7d-reset"), "12345")
             self.assertEqual(vtabs.cached_option("@vtabs-enabled"), "on")

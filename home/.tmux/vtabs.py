@@ -27,7 +27,11 @@ turn ("+") stays bright until a focused client has shown its window, then
 dims, so a bright + is output you have not seen yet (vtabs.py seen, run by
 hooks whether or not sidebars are shown). "…" (waiting) is a
 turn that ended while its own background shells/Monitors still run: it will
-resume by itself, so it does not count as wanting you. prefix+g (vtabs.py
+resume by itself, so it does not count as wanting you. An amber "?" is a
+turn that ended by asking you something ("Merge #12?", "needs your yes"; read
+from the reply by agent_ask.py on the Stop hook): it stays until the next
+turn, seen or not, so the sessions waiting on an answer stand apart from the
+ones that are just done. prefix+g (vtabs.py
 latest) jumps to the most recent thing that wants you: blocked, error, or an
 unseen finish. Answers "which session just dinged?".
 
@@ -161,6 +165,7 @@ SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "nu", "xonsh"}
 BADGES = {
     "blocked": ("!", 221),
     "error": ("x", 196),
+    "asks": ("?", 214),  # finished by asking you something (@agent-ask, agent_ask.py)
     "working": ("~", 229),
     "waiting": ("…", 110),  # turn over, own background work still running
     "done": ("+", 123),
@@ -168,7 +173,7 @@ BADGES = {
     "idle": (".", 245),
 }
 # States that want the user, for `latest` (seen is a finish already looked at).
-ATTENTION = {"blocked", "error", "done"}
+ATTENTION = {"blocked", "error", "asks", "done"}
 PRIORITY = {state: i for i, state in enumerate(BADGES)}
 FIELDS = (
     "session_id session_name session_attached window_id window_index window_name "
@@ -176,7 +181,7 @@ FIELDS = (
     "pane_width pane_height pane_current_command pane_current_path "
     "pane_title pane_start_command @agent-state @agent-state-since "
     "@agent-seen @vtabs @cc-ctx @cc-cost @cc-cache-exp @cc-model "
-    "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost @agent-refs"
+    "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost @agent-refs @agent-ask"
 ).split()
 # Local panes only: remote polls (and their caches) keep FIELDS' layout.
 LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified"]
@@ -214,6 +219,7 @@ BATCHED_OPTIONS = (
     "@vtabs-widget",
     "@vtabs-widget-interval",
     "@vtabs-waiting-max",
+    "@vtabs-session-order",
     "@cc-7d",
     "@cc-7d-reset",
     "@vtabs-enabled",
@@ -289,7 +295,8 @@ def save_width(cols):
 
 
 def snapshot():
-    """All panes, in tmux order (sessions by name, windows/panes by index)."""
+    """All panes, in tmux order (sessions by name, windows/panes by index),
+    except that sessions named in @vtabs-session-order come first."""
     fmt = SEP.join("#{%s}" % f for f in LOCAL_FIELDS)
     out = tmux("list-panes", "-a", "-F", fmt, check=True).stdout
     panes = []
@@ -299,7 +306,21 @@ def snapshot():
             pane = dict(zip(LOCAL_FIELDS, values))
             pane["sidebar"] = is_sidebar(pane)
             panes.append(pane)
-    return panes
+    return session_order(panes, cached_option("@vtabs-session-order") if SOCKET else "")
+
+
+def session_order(panes, order):
+    """Panes with the sessions named in ORDER (space or comma separated, e.g.
+    "work main fun") first, in that order; the others after them, in the order
+    given (tmux's: by name). The sort is stable, so windows and panes keep
+    their order inside a session."""
+    rank = {}
+    for name in re.split(r"[\s,]+", order.strip()):
+        if name:
+            rank.setdefault(name, len(rank))
+    if not rank:
+        return panes
+    return sorted(panes, key=lambda p: rank.get(p["session_name"], len(rank)))
 
 
 def is_sidebar(pane):
@@ -440,12 +461,18 @@ def effective(pane, now=None):
 def state_of(pane):
     """@agent-state, with a done pane already looked at reported as "seen".
 
+    A turn that ended by asking you something (agent_ask.py stamps @agent-ask
+    with that turn's @agent-state-since) is "asks" until the next turn, seen
+    or not: a question you looked at is still waiting on your answer.
+
     A Claude Code pane that reports nothing (e.g. on a host without these
     hooks) counts as working while its title shows the braille spinner."""
     state = effective(pane)
     if not state and pane.get("remote") and SPINNER.match(pane["pane_title"]):
         return "working"
     since = pane.get("@agent-state-since", "")
+    if state in ("done", "waiting") and since and pane.get("@agent-ask") == since:
+        return "asks"
     if state == "done" and since and pane.get("@agent-seen") == since:
         return "seen"
     return state
@@ -1989,10 +2016,12 @@ def poll_command():
 
 
 # Columns of caches written before window_name (e.g. kept disconnected trees).
-# Cache files written by older versions: before @agent-refs, and before window_name.
+# Cache files written by older versions: before @agent-ask, before @agent-refs,
+# and before window_name.
 OLD_LAYOUTS = (
-    [f for f in FIELDS if f != "@agent-refs"],
-    [f for f in FIELDS if f not in ("@agent-refs", "window_name")],
+    [f for f in FIELDS if f != "@agent-ask"],
+    [f for f in FIELDS if f not in ("@agent-ask", "@agent-refs")],
+    [f for f in FIELDS if f not in ("@agent-ask", "@agent-refs", "window_name")],
 )
 LAYOUTS = {len(fields): fields for fields in (FIELDS, *OLD_LAYOUTS)}
 
@@ -2006,6 +2035,7 @@ def parse_remote(text, host):
             pane = dict(zip(LAYOUTS[len(values)], values))
             pane.setdefault("window_name", "")
             pane.setdefault("@agent-refs", "")
+            pane.setdefault("@agent-ask", "")
             pane["sidebar"] = is_sidebar(pane)
             pane["remote"] = host
             panes.append(pane)
@@ -4050,12 +4080,14 @@ def latest_window(panes):
 
 
 def unseen(pane):
-    """An attention state (done/blocked/error) not yet shown. Only done dims
-    when seen (state_of); a seen blocked/error stays bright but is skipped
+    """An attention state (done/blocked/error, or a question, also from a turn
+    still waiting on its background work) not yet shown. Only done dims when
+    seen (state_of); a seen blocked/error/question stays bright but is skipped
     by `latest`, so repeated prefix+g walks on to older ones."""
     since = pane["@agent-state-since"]
     return (
-        not pane["sidebar"] and effective(pane) in ATTENTION
+        not pane["sidebar"]
+        and (effective(pane) in ATTENTION or state_of(pane) == "asks")
         and since and pane["@agent-seen"] != since
     )  # fmt: skip
 
@@ -4069,7 +4101,7 @@ STALE_AFTER = 15
 SHELL_FORMAT = "#{m/r:^(" + "|".join(sorted(SHELLS)) + ")$,#{pane_current_command}}"
 # Not @cc-*: the widget already ignores them without @agent-state, and
 # statusline.py's export cache assumes only SessionEnd unsets them.
-AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen", "@agent-harness")
+AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen", "@agent-harness", "@agent-ask")
 
 
 def clear_stale(panes, now, at_shell, procs, procs_at):

@@ -40,7 +40,7 @@ class HookTests(TmuxServerTest):
     def run_hook(self, *args, tmux_env=True, payload="{}", extra_env=None):
         env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
         # Never the live agy-title.py or ~/.tmux/vtabs.py: this checkout's or none.
-        env.update({"AGY_TITLE": "/nonexistent", "VTABS": "/nonexistent", **(extra_env or {})})
+        env.update({"AGY_TITLE": "/nonexistent", "VTABS": "/nonexistent", "AGENT_ASK": "/nonexistent", **(extra_env or {})})
         if tmux_env:
             # The TMUX env var's first field is the socket path.
             env.update(TMUX=f"{self.sock},0,0", TMUX_PANE=self.pane)
