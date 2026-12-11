@@ -58,7 +58,9 @@ class InstallTests(unittest.TestCase):
             calls.append(args)
             return SimpleNamespace(returncode=0, stdout="%1:1\n%2:0\n", stderr="")
 
-        with patch.object(module, "tmux", run):
+        with patch.object(module, "tmux", run), patch.object(
+            module, "watch_shim_path", return_value=None
+        ):
             module.install()
         self.assertEqual(len(calls), 2)
         self.assertEqual(
@@ -85,10 +87,14 @@ class InstallTests(unittest.TestCase):
                 stderr="",
             )
 
-        with patch.object(module, "tmux", run):
+        with patch.object(module, "tmux", run), patch.object(
+            module, "watch_shim_path", return_value=Path("/cache/agent-status-watch-abc")
+        ):
             module.install()
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1][3], "%4")
+        self.assertIn("/cache/agent-status-watch-abc", calls[1][-1])
+        self.assertIn("--watch %%4 #{q:socket_path}'", calls[1][-1])
 
     def test_conf_hooks_shell_escape_socket(self):
         conf = (PATH.parent / "agent-status.conf").read_text()
@@ -155,6 +161,27 @@ class WatchShimTests(unittest.TestCase):
         with patch.dict(os.environ, {"XDG_CACHE_HOME": self.tmp, "AGENT_STATUS_NO_SHIM": "0"}):
             with patch.object(module.shutil, "which", return_value=None):
                 self.assertIsNone(module.watch_shim_path())
+
+    def test_failed_compile_is_negatively_cached_and_cleans_tmp(self):
+        fail_cache = Path(self.tmp, "fail-cache")
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            # Simulate cc failing after creating a partial output file
+            Path(cmd[cmd.index("-o") + 1]).write_text("partial")
+            return SimpleNamespace(returncode=1, stdout="", stderr="broken cc")
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(fail_cache), "AGENT_STATUS_NO_SHIM": "0"}):
+            with patch.object(module.shutil, "which", return_value="/usr/bin/cc"), patch.object(
+                module.subprocess, "run", side_effect=fake_run
+            ):
+                self.assertIsNone(module.watch_shim_path())
+                self.assertIsNone(module.watch_shim_path())
+        self.assertEqual(len(calls), 1, "failed build must be negatively cached")
+        cache_subdir = fail_cache / "tmux-agent-status"
+        self.assertEqual(list(cache_subdir.glob("*.tmp")), [])
+        self.assertEqual(list(cache_subdir.glob("*.c")), [])
 
     def test_c_shim_parser_and_reporter_parity_with_python(self):
         binary = self._compile()
@@ -271,10 +298,17 @@ class WatchShimTests(unittest.TestCase):
         since1 = tmux("display", "-p", "-t", pane, "#{@agent-state-since}")
         self.assertTrue(since1.isdigit())
 
-        # Repeat working must preserve @agent-state-since
+        # Repeat working (ST-terminated) must be applied (restoring @agent-harness)
+        # while preserving @agent-state-since.
         tmux("set-option", "-p", "-t", pane, "@agent-state-since", "12345")
+        tmux("set-option", "-pu", "-t", pane, "@agent-harness")
         tmux("send-keys", "-t", pane, r"printf '\033]7501;state=working\033\\'", "Enter")
-        time.sleep(0.3)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if tmux("display", "-p", "-t", pane, "#{@agent-harness}") == "gptme":
+                break
+            time.sleep(0.05)
+        self.assertEqual(tmux("display", "-p", "-t", pane, "#{@agent-harness}"), "gptme")
         self.assertEqual(tmux("display", "-p", "-t", pane, "#{@agent-state-since}"), "12345")
 
         # Shell prompt 133;A clears state

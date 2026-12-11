@@ -453,6 +453,9 @@ def cache_dir():
     return Path(base) / "tmux-agent-status"
 
 
+_SHIM_FAIL_TTL = 86400  # seconds before retrying a failed cc build for the same hash
+
+
 def watch_shim_path():
     """Compile and cache the tiny C watcher once per cache_dir; None if no cc."""
     if os.environ.get("AGENT_STATUS_NO_SHIM") == "1":
@@ -461,34 +464,51 @@ def watch_shim_path():
     binary = directory / f"agent-status-watch-{_WATCH_SHIM_HASH}"
     if binary.is_file() and os.access(binary, os.X_OK):
         return binary
+    failed = directory / f"agent-status-watch-{_WATCH_SHIM_HASH}.failed"
+    try:
+        if failed.is_file() and (time.time() - failed.stat().st_mtime) < _SHIM_FAIL_TTL:
+            return None
+    except OSError:
+        pass
     cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
     if not cc:
         return None
+    src = directory / f"agent-status-watch-{_WATCH_SHIM_HASH}.{os.getpid()}.c"
+    tmp = directory / f"agent-status-watch-{_WATCH_SHIM_HASH}.{os.getpid()}.tmp"
+    replaced = False
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        src = directory / f"agent-status-watch-{_WATCH_SHIM_HASH}.{os.getpid()}.c"
-        tmp = directory / f"agent-status-watch-{_WATCH_SHIM_HASH}.{os.getpid()}.tmp"
         src.write_text(WATCH_SHIM_C)
+        res = subprocess.run(
+            [cc, "-O2", "-o", str(tmp), str(src)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if res.returncode != 0:
+            try:
+                failed.write_text(res.stderr[:512])
+            except OSError:
+                pass
+            return None
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, binary)
+        replaced = True
+        failed.unlink(missing_ok=True)
+        for old in directory.glob("agent-status-watch-*"):
+            if old != binary and not old.name.endswith((".c", ".tmp")):
+                old.unlink(missing_ok=True)
+        return binary
+    except (OSError, subprocess.TimeoutExpired) as exc:
         try:
-            res = subprocess.run(
-                [cc, "-O2", "-o", str(tmp), str(src)],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            if res.returncode != 0:
-                tmp.unlink(missing_ok=True)
-                return None
-            os.chmod(tmp, 0o755)
-            os.replace(tmp, binary)
-            for old in directory.glob("agent-status-watch-*"):
-                if old != binary and not old.name.endswith((".c", ".tmp")):
-                    old.unlink(missing_ok=True)
-            return binary
-        finally:
-            src.unlink(missing_ok=True)
-    except (OSError, subprocess.TimeoutExpired):
+            failed.write_text(str(exc)[:512])
+        except OSError:
+            pass
         return None
+    finally:
+        src.unlink(missing_ok=True)
+        if not replaced:
+            tmp.unlink(missing_ok=True)
 
 
 def _sh_double_quoted(text):
