@@ -310,6 +310,23 @@ class AgeAndSeenTests(unittest.TestCase):
         self.assertEqual(vtabs.rollup(["idle", "seen"]), "seen")
         self.assertEqual(vtabs.BADGES["seen"][0], vtabs.BADGES["done"][0])
 
+    def test_a_turn_that_asked_shows_until_the_next_turn(self):
+        asked = pane(state="done", since="5", **{"@agent-ask": "5"})
+        self.assertEqual(vtabs.state_of(asked), "asks")
+        # Looked at but not answered: still waiting on you.
+        self.assertEqual(vtabs.state_of({**asked, "@agent-seen": "5"}), "asks")
+        # Its own background work still running: the question still stands.
+        self.assertEqual(vtabs.state_of({**asked, "@agent-state": "waiting"}), "asks")
+        # A mark from an earlier turn lapses by itself.
+        self.assertEqual(vtabs.state_of({**asked, "@agent-state-since": "9"}), "done")
+        self.assertEqual(vtabs.state_of({**asked, "@agent-state": "working", "@agent-state-since": "9"}), "working")
+        # It outranks working/done in a window, and is drawn bright.
+        self.assertEqual(vtabs.rollup(["done", "working", "asks"]), "asks")
+        self.assertEqual(vtabs.rollup(["asks", "blocked"]), "blocked")
+        self.assertEqual(vtabs.BADGES["asks"][0], "?")
+        self.assertIn("asks", vtabs.ATTENTION)
+        self.assertEqual(vtabs.window_info([asked])["state"], "asks")
+
     def test_jump_latest_skips_the_current_window(self):
         panes = [
             pane(window_id="@1", pane_id="%1", state="blocked", since="90"),
@@ -1041,9 +1058,13 @@ class MoshAndSessionTests(unittest.TestCase):
         self.assertEqual([p["session_name"] for p in panes], ["work"])
         self.assertEqual(panes[0]["window_name"], "plan")
         self.assertEqual(clients, [{"session": "work", "size": "229x81", "activity": 1700}])
-        # Caches from before @agent-refs and before window_name (e.g. a kept
-        # disconnected tree): read by their own layouts, missing fields empty.
-        for fields, name in zip(vtabs.OLD_LAYOUTS, ("plan", "")):
+        # Caches from before @agent-ask, before @agent-refs and before
+        # window_name (e.g. a kept disconnected tree): read by their own
+        # layouts, missing fields empty.
+        old = vtabs.SEP.join(rp[0].get(f, "") for f in vtabs.OLD_LAYOUTS[0])
+        panes, _ = vtabs.parse_remote(old + "\n", "box")
+        self.assertEqual((panes[0]["window_name"], panes[0]["@agent-ask"]), ("plan", ""))
+        for fields, name in zip(vtabs.OLD_LAYOUTS[1:], ("plan", "")):
             old = vtabs.SEP.join(rp[0].get(f, "") for f in fields)
             panes, _ = vtabs.parse_remote(old + "\n", "box")
             got = (panes[0]["session_name"], panes[0]["window_name"], panes[0]["@agent-refs"])
@@ -1792,7 +1813,7 @@ class RefTests(unittest.TestCase):
         with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
             cache = vtabs.cache_dir()
             cache.mkdir(parents=True, exist_ok=True)
-            old = vtabs.OLD_LAYOUTS[0]  # written by a sidebar from before @agent-refs
+            old = vtabs.OLD_LAYOUTS[1]  # written by a sidebar from before @agent-refs
             rows = [remote_pane(session_name="work", window_id=w, window_active=a) for w, a in (("@1", "1"), ("@2", "0"))]
             (cache / "remote-k.tsv").write_text("".join(vtabs.SEP.join(r.get(f, "") for f in old) + "\n" for r in rows))
             vtabs.mark_remote_active("k", "work", "@2")

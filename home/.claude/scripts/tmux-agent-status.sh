@@ -66,7 +66,8 @@ case "$1" in
             set-option -pu -t "$TMUX_PANE" @cc-ctx \; \
             set-option -pu -t "$TMUX_PANE" @cc-cost \; \
             set-option -pu -t "$TMUX_PANE" @cc-cache-exp \; \
-            set-option -pu -t "$TMUX_PANE" @agent-refs
+            set-option -pu -t "$TMUX_PANE" @agent-refs \; \
+            set-option -pu -t "$TMUX_PANE" @agent-ask
         # ...and statusline.py's "already exported" cache for this pane, so
         # the next session in it exports even if its values are the same.
         rm -f "${TMPDIR:-/tmp}"/claude-statusline/tmux-*-"${TMUX_PANE#%}".json ;;
@@ -77,7 +78,8 @@ case "$1" in
         tmux set-option -pF -t "$TMUX_PANE" @agent-state-since \
             "#{?#{&&:#{==:#{@agent-state},$1},#{@agent-state-since}},#{@agent-state-since},$(date +%s)}" \; \
             set-option -p -t "$TMUX_PANE" @agent-state "$1" \; \
-            set-option -pu -t "$TMUX_PANE" @agent-refs
+            set-option -pu -t "$TMUX_PANE" @agent-refs \; \
+            set-option -pu -t "$TMUX_PANE" @agent-ask
         rm -f "${TMPDIR:-/tmp}"/claude-statusline/tmux-*-"${TMUX_PANE#%}".json ;;
     working | waiting | done | blocked | error)
         tmux set-option -pF -t "$TMUX_PANE" @agent-state-since \
@@ -85,7 +87,15 @@ case "$1" in
             set-option -p -t "$TMUX_PANE" @agent-state "$1" ;;
     *) exit 0 ;;
 esac 2>/dev/null
-# Finished while you watch: vtabs marks it seen at once (dim +).
+# A turn that ends by asking you something gets vtabs' amber "?": agent_ask.py
+# reads the reply (the hook's last_assistant_message, else its transcript_path)
+# and stamps @agent-ask with this turn's @agent-state-since, so the mark lapses
+# by itself when the next turn starts. In the background: it reads a file.
+ask=${AGENT_ASK:-$HOME/.claude/scripts/agent_ask.py}
+case "$1" in
+done | waiting)
+    [ -f "$ask" ] && printf '%s' "$input" | python3 "$ask" "$TMUX_PANE" >/dev/null 2>&1 & ;;
+esac
 # Finished or blocked while you watch: vtabs marks it seen at once (dim +).
 # A waiting turn whose background work never ends (a dev server) must still
 # surface: vtabs.py expire turns it into done after @vtabs-waiting-max seconds
