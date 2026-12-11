@@ -607,6 +607,39 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(local["@vtabs-ssh"].split("|")[0::2], ["box", "work"])
         self.assertNotIn("@vtabs-ssh-lost", local)
 
+    def test_poll_verified_session_survives_stale_poll_and_restart(self):
+        local = self.lost_fixture()
+        local.update(pane_current_command="ssh", pane_title="[work] vim")
+        conn = ("--", "box")
+        ckey = vtabs.conn_key("box", conn)
+        cache = vtabs.cache_dir() / f"remote-{ckey}.tsv"
+        cache.write_text((vtabs.cache_dir() / "remote-box-k.tsv").read_text())
+        os.utime(cache, (1000, 1000))
+        patch.object(vtabs, "tmux", self.fake_options(local)).start()
+
+        def view(now, argv_session=None):
+            # A new sidebar must recover the evidence from the pane options.
+            r = vtabs.Remotes()
+            r.hosts = {local["pane_pid"]: ("box", conn)}
+            r.argv_sessions = {local["pane_pid"]: argv_session}
+            return r.view([local], now)[key(local)]
+
+        self.assertEqual(view(1000, "ops")["session"], "work")
+        self.assertEqual(view(1000 + vtabs.REMOTE_STALE + 1, "ops")["session"], "work")
+        self.assertEqual(local["@vtabs-ssh"], f"box|{ckey}|work")
+        local["pane_current_command"] = "fish"
+        lost = vtabs.Remotes().view([local], 1100)[key(local)]
+        self.assertTrue(lost["lost"])
+        self.assertEqual(lost["session"], "work")
+        # Evidence for work must not bless a legacy name or a different
+        # connection, nor should clearing the old tag leave usable evidence.
+        for tag in (f"box|{ckey}|No Name", "box|other-key|work", ""):
+            with self.subTest(tag=tag):
+                local.update(pane_current_command="ssh", pane_title="[No Name] - VIM",
+                             **{"@vtabs-ssh": tag, "@vtabs-ssh-verified": f"box|{ckey}|work"})
+                self.assertIsNone(view(1100)["session"])
+                self.assertEqual(local["@vtabs-ssh-verified"], "")
+
     def test_sparse_observation_takes_a_baseline_before_counting_use(self):
         # No client attached: hidden sidebars look every HIDDEN_EVERY seconds.
         local = self.lost_fixture()
@@ -970,6 +1003,28 @@ class MoshAndSessionTests(unittest.TestCase):
         self.assertIsNone(vtabs.pick_session(title, None, [], "100x40"))
         self.assertIsNone(vtabs.pick_session(title, None, [], "100x40", strict=True))
         self.assertEqual(vtabs.pick_session("[wip] ✳ x (~)", None, [], "100x40"), "wip")
+
+    def test_bracketed_app_title_is_not_trusted_before_a_poll(self):
+        # vim's default title is "[No Name] - VIM": no poll to check it against.
+        for title in ("[No Name] - VIM", "[mosh] [No Name] - VIM", "[+] notes.md - VIM"):
+            self.assertIsNone(vtabs.pick_session(title, None, [], "1x1"), title)
+            self.assertEqual(
+                vtabs.pick_session(title, None, [], "1x1", previous="work"), "work", title
+            )
+        # A tag saved from such a title before this check existed is not kept.
+        self.assertIsNone(vtabs.pick_session("[No Name] - VIM", None, [], "1x1", previous="No Name"))
+        self.assertEqual(
+            vtabs.pick_session("[No Name] - VIM", None, [], "1x1", previous="No Name", argv_session="w"),
+            "w",
+        )
+        # Whole remote-tmux titles are still trusted before a poll.
+        for title, sess in (
+            ("[work] vim (/srv/app)", "work"),
+            ("[mosh] [work:2] zsh", "work"),
+            ("[ops:1]", "ops"),
+            ('dev:1:claude - "x"', "dev"),
+        ):
+            self.assertEqual(vtabs.pick_session(title, None, [], "1x1"), sess, title)
 
     def test_bare_mosh_title_names_no_session(self):
         # mosh-client titles "[mosh] " while the remote sets no title.

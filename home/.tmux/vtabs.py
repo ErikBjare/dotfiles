@@ -179,7 +179,7 @@ FIELDS = (
     "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost @agent-refs"
 ).split()
 # Local panes only: remote polls (and their caches) keep FIELDS' layout.
-LOCAL_FIELDS = FIELDS + ["@agent-harness"]
+LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified"]
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
 # double-quoted. Anything looser would match e.g. "nvim vtabs.py", and
@@ -1392,6 +1392,15 @@ REMOTE_SESSION = (
     re.compile(r"^\[([^\]:]+)(?::[^\]]*)?\](?:\s|$)"),
     re.compile(r'^([^:\s"]+):\d+:\S+ - "'),
 )
+# Before the first poll there is nothing to check a [name] against, so only
+# whole remote-tmux titles are trusted: '[sess:win] ...', '[sess] ... (/path)'
+# or 'sess:1:win - "..."'. A bare '[word] ...' is as likely vim's
+# '[No Name] - VIM'.
+TRUSTED_REMOTE_TITLE = (
+    re.compile(r"^\[[^\]:]+:[^\]]*\](?:\s|$)"),
+    re.compile(r"^\[[^\]:]+\]\s.*\((?:/|~)[^)]*\)\s*$"),
+    REMOTE_SESSION[1],
+)
 # mosh-client puts this before the remote's title (unless MOSH_TITLE_NOPREFIX).
 MOSH_PREFIX = "[mosh] "
 
@@ -1865,6 +1874,7 @@ def match_status_line(lines, candidates, window=None):
 def pick_session(
     title, panes, clients, size, previous=None,
     argv_session=None, claimed=None, status_probe=None, pane_id=None, strict=False,
+    previous_verified=False,
 ):
     """The remote session a local ssh/mosh pane shows.
 
@@ -1877,8 +1887,11 @@ def pick_session(
     named = remote_session(title)
     if not panes:  # no poll yet (or failing): nothing to check a name against
         # In a "win @ host" title, "[wip] notes" is likely a window's name.
-        trusted = named if title_window(title) is None else None
-        return trusted or argv_session or previous or None
+        whole = any(t.match(unmosh(title)) for t in TRUSTED_REMOTE_TITLE)
+        if not previous_verified and not whole and title_window(title) is None and previous == named:
+            previous = None  # may have come from this untrusted title (older tag)
+        trusted = named if whole and title_window(title) is None else None
+        return trusted or (previous if previous_verified else None) or argv_session or previous or None
     # "[wip] notes @ host" is a window named "[wip] notes", not session wip:
     # when a window by that full name is shown, the window match decides.
     full = title_window(title)
@@ -2204,6 +2217,7 @@ class Remotes:
                     p["pane_title"], remote, clients,
                     f"{p['pane_width']}x{p['pane_height']}",
                     previous=old[2] if old[1] == ckey and old[2] else None,
+                    previous_verified=p.get("@vtabs-ssh-verified") == p.get("@vtabs-ssh"),
                     argv_session=self.argv_sessions.get(p["pane_pid"]),
                     claimed=counts,
                     status_probe=self._probe_status,
@@ -2218,9 +2232,17 @@ class Remotes:
             }  # fmt: skip
             # host|key|session: no tab (the snapshot separator); host and key hold no "|"
             tag = "|".join((host, ckey, session or ""))
-            if p.get("@vtabs-ssh") != tag or p.get("@vtabs-ssh-lost"):
+            # Persist poll evidence across sidebar restarts, bound to this exact
+            # connection/session tag. Legacy title-only tags have no evidence.
+            verified = tag if session and (
+                any(rp["session_name"] == session for rp in (remote or []))
+                or p.get("@vtabs-ssh-verified") == tag == p.get("@vtabs-ssh")
+            ) else ""
+            if (p.get("@vtabs-ssh") != tag or p.get("@vtabs-ssh-lost")
+                    or p.get("@vtabs-ssh-verified", "") != verified):
                 tmux(
                     "set-option", "-p", "-t", p["pane_id"], "@vtabs-ssh", tag, ";",
+                    "set-option", "-p", "-t", p["pane_id"], "@vtabs-ssh-verified", verified, ";",
                     "set-option", "-pu", "-t", p["pane_id"], "@vtabs-ssh-lost",
                 )  # fmt: skip
         return out
