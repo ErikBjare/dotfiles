@@ -42,6 +42,7 @@ WATCH_SHIM_C = r"""
 #include <unistd.h>
 
 static const char *g_tmux_bin = "tmux";
+static char g_default_vtabs[1024] = {0};
 static const char *g_vtabs_path = NULL;
 static const char *g_pane = NULL;
 static const char *g_socket = NULL;
@@ -398,11 +399,10 @@ static void parser_feed(Parser *st, const unsigned char *data, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    char default_vtabs[1024] = {0};
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        snprintf(default_vtabs, sizeof(default_vtabs), "%s/.tmux/vtabs.py", home);
-        g_vtabs_path = default_vtabs;
+        snprintf(g_default_vtabs, sizeof(g_default_vtabs), "%s/.tmux/vtabs.py", home);
+        g_vtabs_path = g_default_vtabs;
     }
 
     int i = 1;
