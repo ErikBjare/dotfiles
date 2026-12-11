@@ -987,16 +987,20 @@ def pane_agents(ps_text, panes):
             name = proc_name(args)
             if "+" in st and name in HARNESSES and pid not in panes:
                 fg_agents.append((pid, name))
-    out = {}
+    # The agent closest to the shell: one it started (agy running `claude -p`)
+    # is foreground too, and may have a lower pid after wraparound.
+    best = {}
     for pid, name in fg_agents:
-        seen, cur = set(), parent.get(pid)
+        seen, cur, depth = set(), parent.get(pid), 1
         while cur and cur not in seen:
             if cur in panes:
-                out.setdefault(panes[cur], name)
+                if panes[cur] not in best or depth < best[panes[cur]][0]:
+                    best[panes[cur]] = (depth, name)
                 break
             seen.add(cur)
             cur = parent.get(cur)
-    return out
+            depth += 1
+    return {pane: name for pane, (_, name) in best.items()}
 
 
 def procs():
@@ -4325,7 +4329,13 @@ def find(text="", *flags):
         raise SystemExit(2)
     now = int(time.time())
     remotes = Shared.read(now) or {}
-    matches = find_matches(query, snapshot(), remotes)
+    panes = snapshot()
+    # The sidebars' scan is fresh only while one is visible: run our own (one ps)
+    # so wrapper-started agents are found with sidebars hidden or off too.
+    ps_text = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,stat=,args="],
+                             capture_output=True, text=True, timeout=10).stdout
+    apply_agents(panes, pane_agents(ps_text, {p["pane_pid"]: p["pane_id"] for p in panes if p.get("pane_pid")}))
+    matches = find_matches(query, panes, remotes)
     name = f"{query[1]}#{query[2]}"
     if not matches:
         print(f"no agent session has touched {name}")

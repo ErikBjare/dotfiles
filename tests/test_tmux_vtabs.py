@@ -1250,6 +1250,16 @@ class WrappedAgentTests(unittest.TestCase):
         panes = {"100": "%1", "200": "%2", "300": "%3", "400": "%4"}
         self.assertEqual(vtabs.pane_agents(self.PS, panes), {"%1": "agy"})
 
+    def test_the_agent_closest_to_the_shell_wins(self):
+        # agy runs `claude -p` (also foreground); after pid wraparound the child sorts first.
+        ps = "\n".join([
+            "100 1 Ss+ fish",
+            "5 102 R+ claude -p review",
+            "101 100 S+ zsh -il /tmp/queued-agy.sh",
+            "102 101 R+ agy",
+        ])
+        self.assertEqual(vtabs.pane_agents(ps, {"100": "%1"}), {"%1": "agy"})
+
     def test_overlay_makes_the_pane_an_agent_everywhere(self):
         refs = {"@agent-refs": "o/app#12:a:999"}
         p = pane(pane_id="%1", pane_current_command="fish", pane_title="✦ Optimize TTFT",
@@ -2134,6 +2144,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.tmux("display", "-p", "#{window_index} #{pane_id}"), f"2 {target}")
         self.assertEqual(run("o/app#13").returncode, 1)
+        # A wrapper-started agent (tmux reports the shell; no sidebar scan ran):
+        # find scans processes itself.
+        wrapped = self.tmux("split-window", "-P", "-F", "#{pane_id}", "-d", "-t", "main:1", "-c", self.tmp,
+                            f"sh -c '{claude} -c \"read -t 600\"; true'")  # `; true`: sh stays the parent
+        # tmux names the shell (macOS's sh is bash), not the agent under it.
+        self.wait_for(lambda: self.tmux("display", "-p", "-t", wrapped, "#{pane_current_command}") in vtabs.SHELLS)
+        for name, value in (("@agent-state", "working"), ("@agent-refs", f"o/wrap#5:a:{now}")):
+            self.tmux("set-option", "-p", "-t", wrapped, name, value)
+        listed = run("wrap#5", "--list")
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
         # No client to switch: says so and fails, so Raycast does not claim a jump.
         self.tmux("detach-client", "-a")
         for client in self.tmux("list-clients", "-F", "#{client_name}").splitlines():
