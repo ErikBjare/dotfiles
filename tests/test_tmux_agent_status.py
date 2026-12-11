@@ -58,7 +58,9 @@ class InstallTests(unittest.TestCase):
             calls.append(args)
             return SimpleNamespace(returncode=0, stdout="%1:1\n%2:0\n", stderr="")
 
-        with patch.object(module, "tmux", run):
+        with patch.object(module, "tmux", run), patch.object(
+            module, "watch_shim_path", return_value=None
+        ):
             module.install()
         self.assertEqual(len(calls), 2)
         self.assertEqual(
@@ -85,10 +87,14 @@ class InstallTests(unittest.TestCase):
                 stderr="",
             )
 
-        with patch.object(module, "tmux", run):
+        with patch.object(module, "tmux", run), patch.object(
+            module, "watch_shim_path", return_value=Path("/cache/agent-status-watch-abc")
+        ):
             module.install()
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1][3], "%4")
+        self.assertIn("/cache/agent-status-watch-abc", calls[1][-1])
+        self.assertIn("--watch %%4 #{q:socket_path}'", calls[1][-1])
 
     def test_conf_hooks_shell_escape_socket(self):
         conf = (PATH.parent / "agent-status.conf").read_text()
@@ -96,6 +102,247 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(len(installs), 4)
         for line in installs:
             self.assertIn("--install #{q:socket_path}", line)
+
+    def test_install_skips_shim_compile_when_nothing_to_pipe(self):
+        def run(*args):
+            return SimpleNamespace(returncode=0, stdout="%1:1:0:fish\n%2:0:1:vtabs\n", stderr="")
+
+        with patch.object(module, "tmux", run), patch.object(
+            module, "watch_shim_path", side_effect=AssertionError("should not compile")
+        ):
+            module.install()
+
+    def test_install_python_fallback_when_no_shim(self):
+        calls = []
+
+        def run(*args):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout="%2:0::fish\n", stderr="")
+
+        with patch.object(module, "tmux", run), patch.dict(
+            os.environ, {"AGENT_STATUS_NO_SHIM": "1"}
+        ):
+            module.install()
+        self.assertEqual(len(calls), 2)
+        self.assertIn('python3 "$HOME/.tmux/agent-status.py" --watch %%2 #{q:socket_path}', calls[1][-1])
+
+
+@unittest.skipUnless(
+    shutil.which("cc") or shutil.which("clang") or shutil.which("gcc"),
+    "no C compiler installed",
+)
+class WatchShimTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _compile(self):
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": self.tmp, "AGENT_STATUS_NO_SHIM": "0"}):
+            binary = module.watch_shim_path()
+        self.assertIsNotNone(binary)
+        self.assertTrue(binary.is_file() and os.access(binary, os.X_OK))
+        return binary
+
+    def test_strict_compile_zero_warnings_and_fallback_gates(self):
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        src = Path(self.tmp, "watch.c")
+        out = Path(self.tmp, "watch")
+        src.write_text(module.WATCH_SHIM_C)
+        res = subprocess.run(
+            [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(out), str(src)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": self.tmp, "AGENT_STATUS_NO_SHIM": "1"}):
+            self.assertIsNone(module.watch_shim_path())
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": self.tmp, "AGENT_STATUS_NO_SHIM": "0"}):
+            with patch.object(module.shutil, "which", return_value=None):
+                self.assertIsNone(module.watch_shim_path())
+
+    def test_failed_compile_is_negatively_cached_and_cleans_tmp(self):
+        fail_cache = Path(self.tmp, "fail-cache")
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            # Simulate cc failing after creating a partial output file
+            Path(cmd[cmd.index("-o") + 1]).write_text("partial")
+            return SimpleNamespace(returncode=1, stdout="", stderr="broken cc")
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(fail_cache), "AGENT_STATUS_NO_SHIM": "0"}):
+            with patch.object(module.shutil, "which", return_value="/usr/bin/cc"), patch.object(
+                module.subprocess, "run", side_effect=fake_run
+            ):
+                self.assertIsNone(module.watch_shim_path())
+                self.assertIsNone(module.watch_shim_path())
+        self.assertEqual(len(calls), 1, "failed build must be negatively cached")
+        cache_subdir = fail_cache / "tmux-agent-status"
+        self.assertEqual(list(cache_subdir.glob("*.tmp")), [])
+        self.assertEqual(list(cache_subdir.glob("*.c")), [])
+
+    def test_noexec_probe_failure_falls_back_and_caches(self):
+        noexec_cache = Path(self.tmp, "noexec-cache")
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if "--probe" in cmd:
+                raise PermissionError(13, "Permission denied")
+            Path(cmd[cmd.index("-o") + 1]).write_text("#!/bin/sh\nexit 0\n")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(noexec_cache), "AGENT_STATUS_NO_SHIM": "0"}):
+            with patch.object(module.shutil, "which", return_value="/usr/bin/cc"), patch.object(
+                module.subprocess, "run", side_effect=fake_run
+            ):
+                self.assertIsNone(module.watch_shim_path())
+                self.assertIsNone(module.watch_shim_path())
+        self.assertEqual(len(calls), 2, "compile + probe once; second call hits negative cache")
+        cache_subdir = noexec_cache / "tmux-agent-status"
+        self.assertEqual(
+            [p for p in cache_subdir.glob("agent-status-watch-*") if not p.name.endswith(".failed")],
+            [],
+        )
+
+    def test_c_shim_parser_and_reporter_parity_with_python(self):
+        binary = self._compile()
+        log_file = Path(self.tmp, "tmux.log")
+        fake_tmux = Path(self.tmp, "fake-tmux.sh")
+        fake_tmux.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{log_file}"\n'
+            'if [ "$3" = "display" ]; then echo "1700000000"; fi\n'
+            'if [ "$3" = "show-options" ]; then echo "42"; fi\n'
+        )
+        fake_tmux.chmod(0o755)
+        fake_vtabs = Path(self.tmp, "vtabs.py")
+        fake_vtabs.write_text("# stub\n")
+
+        # Exercise split reads, BEL + ST, ignored children, invalid states,
+        # trailing malformed fields, non-ASCII, duplicate keys, CAN/SUB abort,
+        # >4096 overflow recovery, 133;A clear, and EOF clear collapsing.
+        stream = (
+            b"noise\x1b]7501;state=working:app=gptme\x1b\\"
+            b"\x1b]7501;?\x07"
+            b"\x1b]7501;state=wat\x07"
+            b"\x1b]7501;state=blocked:id=child\x07"
+            b"\x1b]7501;state=working:malformed\x07"
+            b"\x1b]7501;state=working:\xff=1\x07"
+            b"\x1b]7501;id=child:id=:state=idle:state=blocked\x07"
+            b"\x1b]7501;state=error\x18\x1b]7501;state=done\x07"
+            b"\x1b]" + b"x" * 10000 + b"\x1b]7501;state=waiting\x07"
+            b"\x1b]133;A;extra\x1b\\"
+            b"\x1b]133;A\x07"  # duplicate clear: must be collapsed
+        )
+        proc = subprocess.Popen(
+            [str(binary), "--tmux", str(fake_tmux), "--vtabs", str(fake_vtabs), "--watch", "%7", "/tmp/sock"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # Feed split 1-byte chunks for the first 120 bytes, then bulk chunks
+        for i in range(0, min(120, len(stream))):
+            proc.stdin.write(stream[i : i + 1])
+            proc.stdin.flush()
+        proc.stdin.write(stream[120:])
+        proc.stdin.close()
+        self.assertEqual(proc.wait(timeout=10), 0)
+
+        lines = log_file.read_text().splitlines()
+        states_set = []
+        seen_calls = 0
+        expire_calls = 0
+        unsets = 0
+        for ln in lines:
+            if "set-option -pu -t %7 @agent-state ;" in ln:
+                unsets += 1
+            elif "set-option -pF -t %7 @agent-state-since " in ln:
+                # Extract state right after "@agent-state "
+                after = ln.split("@agent-state ", 1)[1].split(" ", 1)[0]
+                states_set.append(after)
+            elif "run-shell -b python3" in ln and " seen" in ln:
+                seen_calls += 1
+            elif "run-shell -b sleep 42 && python3" in ln and " expire %7 1700000000" in ln:
+                expire_calls += 1
+
+        self.assertEqual(states_set, ["working", "blocked", "done", "waiting"])
+        self.assertEqual(seen_calls, 2)  # blocked + done
+        self.assertEqual(expire_calls, 1)  # waiting
+        self.assertEqual(unsets, 1)  # 133;A once; duplicate 133;A and EOF clear collapsed
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+    def test_c_shim_live_tmux_install_and_transitions(self):
+        sock = os.path.join(self.tmp, "bench.sock")
+        env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+        env["XDG_CACHE_HOME"] = self.tmp
+        env["AGENT_STATUS_NO_SHIM"] = "0"
+
+        def tmux(*args):
+            return subprocess.run(
+                [module.TMUX_BIN, "-S", sock, *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            ).stdout.strip()
+
+        tmux("-f", "/dev/null", "new-session", "-d", "sh")
+        self.addCleanup(tmux, "kill-server")
+        pane = tmux("display", "-p", "#{pane_id}")
+
+        res = subprocess.run(
+            ["python3", str(PATH), "--install", sock],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        deadline = time.time() + 5
+        while tmux("display", "-p", "-t", pane, "#{pane_pipe}") != "1" and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(tmux("display", "-p", "-t", pane, "#{pane_pipe}"), "1")
+
+        # Emit OSC 7501 working -> done -> 133;A clear inside the pane
+        tmux("send-keys", "-t", pane, r"printf '\033]7501;state=working\007'", "Enter")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            val = tmux("display", "-p", "-t", pane, "#{@agent-state} #{@agent-harness}")
+            if val == "working gptme":
+                break
+            time.sleep(0.05)
+        self.assertEqual(
+            tmux("display", "-p", "-t", pane, "#{@agent-state} #{@agent-harness}"),
+            "working gptme",
+        )
+        since1 = tmux("display", "-p", "-t", pane, "#{@agent-state-since}")
+        self.assertTrue(since1.isdigit())
+
+        # Repeat working (ST-terminated) must be applied (restoring @agent-harness)
+        # while preserving @agent-state-since.
+        tmux("set-option", "-p", "-t", pane, "@agent-state-since", "12345")
+        tmux("set-option", "-pu", "-t", pane, "@agent-harness")
+        tmux("send-keys", "-t", pane, r"printf '\033]7501;state=working\033\\'", "Enter")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if tmux("display", "-p", "-t", pane, "#{@agent-harness}") == "gptme":
+                break
+            time.sleep(0.05)
+        self.assertEqual(tmux("display", "-p", "-t", pane, "#{@agent-harness}"), "gptme")
+        self.assertEqual(tmux("display", "-p", "-t", pane, "#{@agent-state-since}"), "12345")
+
+        # Shell prompt 133;A clears state
+        tmux("send-keys", "-t", pane, r"printf '\033]133;A\007'", "Enter")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if tmux("display", "-p", "-t", pane, "#{@agent-state}") == "":
+                break
+            time.sleep(0.05)
+        self.assertEqual(tmux("display", "-p", "-t", pane, "#{@agent-state}"), "")
 
 
 class ReporterTests(unittest.TestCase):
