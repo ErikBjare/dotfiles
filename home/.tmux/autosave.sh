@@ -34,6 +34,16 @@ if [ -n "$owner" ] && [ "$owner" != $$ ] && is_loop "$owner"; then
     exit 0
 fi
 t set -g @autosave-pid $$ || exit 0
+# Taking the claim retires every other loop on this socket, including ones
+# still running the pidfile version of this script, which never read it.
+# (Not this loop, nor its own subshells: the `while` below is one, with the
+# same command line.)
+ps -axo pid=,ppid=,command= | while read -r pid ppid cmd; do
+    [ "$pid" != $$ ] && [ "$ppid" != $$ ] || continue
+    case "$cmd" in
+    *autosave.sh\ "$socket"\ * | *autosave.sh\ "$socket") kill "$pid" 2>/dev/null ;;
+    esac
+done
 
 while sleep "$interval" && t has-session 2>/dev/null; do
     [ "$(t show -gqv @autosave-pid)" = $$ ] || exit 0

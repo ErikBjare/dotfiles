@@ -19,11 +19,21 @@ session_id, agy root conversationId), @agent-title-conv (agy, agy-title.py),
 and the agent's own argv (`codex resume <id>`, `agy --resume <id>`).
 gptme panes are not covered: its OSC 7501 report carries no conversation id.
 
+A pane whose agent died without exiting (OOM, kill -9) keeps @agent-session,
+since only a clean exit's SessionEnd hook clears it, so later saves still list
+that session, marked "died", for a day. That needs SessionEnd: Claude Code and
+Codex have it; agy does not, so a dead agy pane can't be told from a closed one
+and is not carried.
+
 Which save to resume from: by default, within a day of tmux starting, the
 newest map saved before this tmux server started (after a crash, reboot or
-kill-server, the state the restore came from); otherwise the newest map. --latest always takes the newest, for when the agents died but tmux did
-not (OOM); since saves go on after the agents die, it walks back to the
-newest map from the last day with something left to resume. --file names one.
+kill-server, the state the restore came from); otherwise the newest map.
+--latest always takes the newest, for when the agents died but tmux did not.
+--file names one.
+
+Panes are found by pane id when the map comes from this tmux server, and by
+session:window.pane after a restore (ids don't survive one; indexes do), and
+then only if the pane's directory still matches the save.
 """
 
 import argparse
@@ -41,6 +51,8 @@ HARNESSES = ("claude", "agy", "codex")
 INTERPRETER = re.compile(r"node(\d+)?|bun|deno|tsx|python3?(\.\d+)?")
 SHELLS = {"zsh", "fish", "bash", "sh", "-zsh", "-fish", "-bash", "-sh"}
 RESTORE_WINDOW = 24 * 3600  # seconds after tmux starts that a restore is resumable
+# Harnesses whose SessionEnd hook clears @agent-session on a clean exit.
+CLEAN_EXIT_CLEARS = ("claude", "codex")
 TRUST_PROMPT = "Is this a project you created or one you trust?"
 
 
@@ -206,8 +218,42 @@ def argv_session(harness, words):
     return None
 
 
-def collect(procs=None):
+def harness_of(sid):
+    return next((h for h in HARNESSES if transcript_exists(h, sid)), None)
+
+
+def died_entry(p, previous, now):
+    """Entry for a pane whose agent is gone but never ran SessionEnd, carried
+    from the previous map when it had one (it knows the flags), for a day."""
+    sid = p["@agent-session"]
+    prior = previous.get(sid) or {}
+    harness = prior.get("harness") or harness_of(sid)
+    if harness not in CLEAN_EXIT_CLEARS:
+        return None
+    died_at = prior.get("died_at") or now
+    if now - died_at > RESTORE_WINDOW:
+        return None
+    return {
+        "target": p["target"],
+        "pane_id": p["pane_id"],
+        "pane_cwd": p["pane_current_path"],
+        "harness": harness,
+        "session_id": sid,
+        "source": "died",
+        "state": "died",
+        "died_at": died_at,
+        "title": prior.get("title") or p["pane_title"],
+        "cwd": prior.get("cwd") or p["pane_current_path"],
+        "resume": prior.get("resume") or resume_argv(harness, sid, []),
+    }
+
+
+def collect(procs=None, previous=None):
+    """Agent panes now. `previous` ({session_id: entry} from the last map)
+    lets a pane whose agent died keep its flags and time of death."""
     procs = procs or process_table()
+    previous = previous or {}
+    now = int(time.time())
     children = {}
     for pid, (ppid, _) in procs.items():
         children.setdefault(ppid, []).append(pid)
@@ -220,6 +266,10 @@ def collect(procs=None):
         # belong to another tmux server.
         cc = next((c for c in claude.get(p["pane_id"], ()) if c["pid"] in tree), None)
         if harness is None:
+            if p["@agent-session"]:
+                entry = died_entry(p, previous, now)
+                if entry:
+                    entries.append(entry)
             continue
         sid, source = None, None
         if harness == "claude" and cc:
@@ -234,6 +284,7 @@ def collect(procs=None):
         entries.append({
             "target": p["target"],
             "pane_id": p["pane_id"],
+            "pane_cwd": p["pane_current_path"],
             "harness": harness,
             "session_id": sid,
             "source": source,
@@ -257,19 +308,23 @@ def cmd_save(args):
     if not m:
         return 0
     pid, start = server_info()
+    prev = read_map(os.path.join(rdir, "last-agents")) or {}
+    previous = {}
+    if prev.get("server_start") == start:  # same server: same panes
+        previous = {e["session_id"]: e for e in prev.get("panes", []) if e.get("session_id")}
     doc = {
         "saved_at": int(time.time()),
         "save_file": os.path.basename(save_file),
         "server_pid": pid,
         "server_start": start,
-        "panes": collect(),
+        "panes": collect(previous=previous),
     }
     name = f"agents_{m.group(1)}.json"
-    tmp = os.path.join(rdir, f".{name}.tmp")
+    tmp = os.path.join(rdir, f".{name}.{os.getpid()}.tmp")
     with open(tmp, "w") as f:
         json.dump(doc, f, indent=1)
     os.replace(tmp, os.path.join(rdir, name))
-    link_tmp = os.path.join(rdir, ".last-agents.tmp")
+    link_tmp = os.path.join(rdir, f".last-agents.{os.getpid()}.tmp")
     if os.path.lexists(link_tmp):
         os.unlink(link_tmp)
     os.symlink(name, link_tmp)
@@ -302,18 +357,6 @@ def load_map(args):
                 if doc and doc.get("saved_at", start) < start:
                     path = candidate
                     break
-        elif args.latest:
-            # Agents died but tmux did not (OOM): saves since then no longer
-            # list the dead panes, so take the newest map from the last day
-            # that still has something to resume.
-            state = current_state()
-            for candidate in reversed(maps):
-                doc = read_map(candidate)
-                if not doc or time.time() - doc.get("saved_at", 0) > RESTORE_WINDOW:
-                    break
-                if any(blocker(e, *state) is None for e in doc.get("panes", [])):
-                    path = candidate
-                    break
     with open(path) as f:
         return path, json.load(f)
 
@@ -343,10 +386,10 @@ def running_now():
     From the process tree, not pane_current_command: an agent started by a
     wrapper script shows its shell there."""
     procs = process_table()
-    current = collect(procs)
+    current = [e for e in collect(procs) if e["source"] != "died"]
     ids = {e["session_id"] for e in current if e["session_id"]}
     ids |= {c["sessionId"] for recs in claude_sessions(procs).values() for c in recs}
-    return ids, {e["target"] for e in current}
+    return ids, {e["pane_id"] for e in current}
 
 
 def wait_for_load(max_load, quiet):
@@ -377,13 +420,16 @@ def answer_trust_prompt(target, timeout):
 
 def current_state():
     live, occupied = running_now()
-    return live, occupied, {p["target"]: p for p in list_panes()}
+    panes = {}
+    for p in list_panes():
+        panes[p["pane_id"]] = panes[p["target"]] = p
+    return live, occupied, panes
 
 
 def blocker(e, live, occupied, panes):
-    """Why entry `e` can't be resumed now, or None."""
+    """Why entry `e` can't be resumed into pane e["dest"] now, or None."""
     sid, harness = e.get("session_id"), e.get("harness")
-    pane = panes.get(e["target"])
+    pane = panes.get(e["dest"])
     if not sid or not e.get("resume"):
         return "no session id recorded"
     if sid in live:
@@ -392,10 +438,15 @@ def blocker(e, live, occupied, panes):
         return "transcript not found"
     if pane is None:
         return "pane gone"
-    if e["target"] in occupied:
+    if pane["pane_id"] in occupied:
         return "pane runs another agent"
     if pane["pane_current_command"] not in SHELLS:
         return f"pane busy ({pane['pane_current_command']})"
+    # By position (after a restore), a closed window renumbers the rest
+    # (renumber-windows): the directory must still be the saved pane's.
+    if e["dest"] == e["target"] and e.get("pane_cwd") and \
+            pane["pane_current_path"] != e["pane_cwd"]:
+        return f"pane moved? now in {pane['pane_current_path']}"
     return None
 
 
@@ -403,10 +454,13 @@ def cmd_resume(args):
     path, doc = load_map(args)
     saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(doc.get("saved_at", 0)))
     print(f"map: {path} (saved {saved}, tmux server pid {doc.get('server_pid')})")
+    # Pane ids hold only within one server: after a restore, go by position.
+    same_server = doc.get("server_start") == server_info()[1]
     plan, state = [], current_state()
     for e in doc.get("panes", []):
         if args.only and e.get("harness") not in args.only:
             continue
+        e["dest"] = e["pane_id"] if same_server and e.get("pane_id") else e["target"]
         plan.append((e, blocker(e, *state)))
     todo = [e for e, why in plan if why is None]
     for e, why in plan:
@@ -432,9 +486,9 @@ def cmd_resume(args):
             continue
         line = f"cd {shlex.quote(e['cwd'])} && {shlex.join(e['resume'])}"
         print(f"[{i + 1}/{len(todo)}] {e['target']}: {shlex.join(e['resume'])}", flush=True)
-        tmux("send-keys", "-t", e["target"], "-l", line)
-        tmux("send-keys", "-t", e["target"], "Enter")
-        if e["harness"] == "claude" and answer_trust_prompt(e["target"], max(args.stagger, 10)):
+        tmux("send-keys", "-t", e["dest"], "-l", line)
+        tmux("send-keys", "-t", e["dest"], "Enter")
+        if e["harness"] == "claude" and answer_trust_prompt(e["dest"], max(args.stagger, 10)):
             print("  answered the folder trust prompt (yes)", flush=True)
         if i + 1 < len(todo):
             time.sleep(max(0.0, args.stagger - (time.time() - started)))
@@ -447,7 +501,8 @@ def main():
     sub.add_parser("save", help="write the pane -> session map for the current save")
     r = sub.add_parser("resume", help="resume agent sessions into their restored panes")
     r.add_argument("--apply", action="store_true", help="send the resume commands (default: dry run)")
-    r.add_argument("--latest", action="store_true", help="use the newest map, even from this tmux server")
+    r.add_argument("--latest", action="store_true",
+                   help="use the newest map, even from this tmux server (agents died, tmux did not)")
     r.add_argument("--file", help="use this agents_*.json")
     r.add_argument("--only", nargs="+", choices=HARNESSES, help="only these harnesses")
     r.add_argument("--stagger", type=float, default=20, help="seconds between resumes (default 20)")
