@@ -165,6 +165,20 @@ class SaveAndResumeTests(TmuxServerTest):
         args = types.SimpleNamespace(file=None, latest=True)
         self.assertEqual(os.path.basename(self.a.load_map(args)[0]), "agents_1.json")
 
+    def test_restore_source_skips_a_live_servers_map(self):
+        pid, start = self.a.server_info()
+        before = start - 60
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        # Both saved before this server started: one by a dead server (the
+        # restore source), a newer one by a tmux server that still runs.
+        Path(self.res, "agents_1.json").write_text(json.dumps(
+            {"server_pid": dead.pid, "server_start": before, "saved_at": before + 1, "panes": []}))
+        Path(self.res, "agents_2.json").write_text(json.dumps(
+            {"server_pid": pid, "server_start": before, "saved_at": before + 2, "panes": []}))
+        args = types.SimpleNamespace(file=None, latest=False)
+        self.assertEqual(os.path.basename(self.a.load_map(args)[0]), "agents_1.json")
+
     def test_restored_pane_must_still_be_in_the_saved_directory(self):
         target = self.tmux("display", "-p", "-t", self.pane, "#{session_name}:#{window_index}.#{pane_index}").strip()
         e = {"target": target, "pane_id": "%999", "harness": "claude", "session_id": SID,

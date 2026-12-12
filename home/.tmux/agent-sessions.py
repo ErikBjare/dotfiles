@@ -366,14 +366,29 @@ def load_map(args):
         # start, though: weeks later the restored panes hold other work.
         restored = None
         if not args.latest and time.time() - start < RESTORE_WINDOW:
-            restored = next((c for c in reversed(maps)
-                             if (read_map(c) or {}).get("saved_at", start) < start), None)
+            for c in reversed(maps):
+                doc = read_map(c) or {}
+                if doc.get("saved_at", start) >= start:
+                    continue
+                # A server still running was not restored from: its panes are
+                # its own (continuum skips the restore when one runs).
+                if tmux_server_alive(doc.get("server_pid")):
+                    continue
+                restored = c
+                break
         # Otherwise this server's own newest map: another live server's
         # panes and sessions are not ours to resume.
         own = next((c for c in reversed(maps) if server_of(read_map(c)) == (pid, start)), None)
         path = restored or own or path
     with open(path) as f:
         return path, json.load(f)
+
+
+def tmux_server_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    out = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return os.path.basename(out.strip()).startswith("tmux")
 
 
 def server_of(doc):
