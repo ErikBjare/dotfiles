@@ -232,6 +232,9 @@ def died_entry(p, previous, now):
         return None
     died_at = prior.get("died_at") or now
     if now - died_at > RESTORE_WINDOW:
+        # Expired: forget it in the pane too, or the next save would see a
+        # fresh death (no prior entry) and carry it again.
+        tmux("set-option", "-pu", "-t", p["pane_id"], "@agent-session")
         return None
     return {
         "target": p["target"],

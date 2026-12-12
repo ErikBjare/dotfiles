@@ -34,7 +34,11 @@ if [ -n "$owner" ] && [ "$owner" != $$ ] && is_loop "$owner"; then
     exit 0
 fi
 t set -g @autosave-pid $$ || exit 0
-# Taking the claim retires every other loop on this socket, including ones
+# Loads racing here both claim; the last write wins. Let it settle, and only
+# the holder goes on (otherwise each would retire the other below).
+sleep 1
+[ "$(t show -gqv @autosave-pid)" = $$ ] || exit 0
+# Holding the claim retires every other loop on this socket, including ones
 # still running the pidfile version of this script, which never read it.
 # (Not this loop, nor its own subshells: the `while` below is one, with the
 # same command line.)
