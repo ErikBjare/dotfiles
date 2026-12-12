@@ -371,7 +371,7 @@ def load_map(args):
                     continue
                 # A server still running was not restored from: its panes are
                 # its own (continuum skips the restore when one runs).
-                if tmux_server_alive(doc.get("server_pid")):
+                if tmux_server_alive(doc.get("server_pid"), doc.get("server_start")):
                     continue
                 restored = c
                 break
@@ -387,11 +387,19 @@ def load_map(args):
         return path, json.load(f)
 
 
-def tmux_server_alive(pid):
-    if not isinstance(pid, int) or pid <= 0:
+def tmux_server_alive(pid, start):
+    """Is the tmux server that started at `start` with `pid` still running?
+    By start time too: after a reboot the pid may belong to this server, a
+    tmux client or anything else."""
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(start, int):
         return False
-    out = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout
-    return os.path.basename(out.strip()).startswith("tmux")
+    out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                         text=True, env=dict(os.environ, LC_ALL="C")).stdout.strip()
+    try:
+        began = time.mktime(time.strptime(" ".join(out.split()), "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        return False
+    return abs(began - start) <= 2
 
 
 def server_of(doc):

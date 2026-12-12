@@ -174,9 +174,17 @@ class SaveAndResumeTests(TmuxServerTest):
         # restore source), a newer one by a tmux server that still runs.
         Path(self.res, "agents_1.json").write_text(json.dumps(
             {"server_pid": dead.pid, "server_start": before, "saved_at": before + 1, "panes": []}))
+        live_tmux = subprocess.run(["ps", "-o", "pid=", "-p", str(pid)], capture_output=True, text=True)
+        self.assertTrue(live_tmux.stdout.strip())
         Path(self.res, "agents_2.json").write_text(json.dumps(
-            {"server_pid": pid, "server_start": before, "saved_at": before + 2, "panes": []}))
+            {"server_pid": pid, "server_start": start, "saved_at": before + 2, "panes": []}))
+        # The same pid with another start time is a predecessor that died
+        # (pid reuse), not a live server: that map is the restore source.
+        Path(self.res, "agents_3.json").write_text(json.dumps(
+            {"server_pid": pid, "server_start": before - 3600, "saved_at": before + 3, "panes": []}))
         args = types.SimpleNamespace(file=None, latest=False)
+        self.assertEqual(os.path.basename(self.a.load_map(args)[0]), "agents_3.json")
+        Path(self.res, "agents_3.json").unlink()
         self.assertEqual(os.path.basename(self.a.load_map(args)[0]), "agents_1.json")
 
     def test_only_another_live_servers_map_is_never_chosen(self):
