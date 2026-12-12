@@ -37,6 +37,7 @@ import time
 
 HOME = os.path.expanduser("~")
 HARNESSES = ("claude", "agy", "codex")
+INTERPRETER = re.compile(r"node(\d+)?|bun|deno|tsx|python3?(\.\d+)?")
 SHELLS = {"zsh", "fish", "bash", "sh", "-zsh", "-fish", "-bash", "-sh"}
 RESTORE_WINDOW = 24 * 3600  # seconds after tmux starts that a restore is resumable
 TRUST_PROMPT = "Is this a project you created or one you trust?"
@@ -144,6 +145,15 @@ def agent_process(tree, procs):
             name = os.path.basename(words[0])
             if name in HARNESSES:
                 return name, words
+            # Under an interpreter (an npm install: node …/bin/codex), the
+            # agent is its script; argv from there on is the agent's.
+            if INTERPRETER.fullmatch(name.lower()):
+                for i, arg in enumerate(words[1:], 1):
+                    if not arg.startswith("-"):
+                        script = re.sub(r"\.(m?js|cjs|ts)$", "", os.path.basename(arg))
+                        if script in HARNESSES:
+                            return script, [script, *words[i + 1:]]
+                        break
     return None, []
 
 
