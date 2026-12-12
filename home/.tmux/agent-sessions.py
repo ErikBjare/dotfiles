@@ -358,7 +358,6 @@ def load_map(args):
         maps = sorted(glob.glob(os.path.join(rdir, "agents_*.json")))
         if not maps:
             sys.exit(f"no agents_*.json in {rdir} yet")
-        path = maps[-1]
         pid, start = server_info()
         # The restore came from the newest save made before this server
         # started (continuum restores `last`). Not "any other server's": a
@@ -379,7 +378,11 @@ def load_map(args):
         # Otherwise this server's own newest map: another live server's
         # panes and sessions are not ours to resume.
         own = next((c for c in reversed(maps) if server_of(read_map(c)) == (pid, start)), None)
-        path = restored or own or path
+        path = restored or own
+        if not path:
+            # Only other live servers' maps: none of them is ours to resume.
+            sys.exit("no map from this tmux server or from one it was restored from; "
+                     "pass --file to choose one")
     with open(path) as f:
         return path, json.load(f)
 

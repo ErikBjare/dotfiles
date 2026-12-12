@@ -179,6 +179,14 @@ class SaveAndResumeTests(TmuxServerTest):
         args = types.SimpleNamespace(file=None, latest=False)
         self.assertEqual(os.path.basename(self.a.load_map(args)[0]), "agents_1.json")
 
+    def test_only_another_live_servers_map_is_never_chosen(self):
+        pid, start = self.a.server_info()
+        Path(self.res, "agents_1.json").write_text(json.dumps(
+            {"server_pid": pid, "server_start": start - 60, "saved_at": start + 5, "panes": []}))
+        for latest in (False, True):
+            with self.assertRaises(SystemExit):
+                self.a.load_map(types.SimpleNamespace(file=None, latest=latest))
+
     def test_restored_pane_must_still_be_in_the_saved_directory(self):
         target = self.tmux("display", "-p", "-t", self.pane, "#{session_name}:#{window_index}.#{pane_index}").strip()
         e = {"target": target, "pane_id": "%999", "harness": "claude", "session_id": SID,
