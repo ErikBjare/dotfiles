@@ -102,7 +102,8 @@ def alive(pid):
 
 
 def claude_sessions():
-    """Live interactive Claude Code sessions: {pane_id: {sessionId, pid}}."""
+    """Live interactive Claude Code sessions: {pane_id: [{sessionId, pid, cwd}]}.
+    A list: pane ids are per tmux server, so another server's %N can collide."""
     by_pane = {}
     for path in glob.glob(os.path.join(HOME, ".claude/sessions/*.json")):
         try:
@@ -115,19 +116,26 @@ def claude_sessions():
             continue
         if d.get("kind") not in (None, "interactive"):
             continue
-        by_pane["%" + where.rsplit("%", 1)[1]] = {"sessionId": sid, "pid": pid, "cwd": d.get("cwd")}
+        by_pane.setdefault("%" + where.rsplit("%", 1)[1], []).append(
+            {"sessionId": sid, "pid": pid, "cwd": d.get("cwd")})
     return by_pane
 
 
-def agent_process(pane_pid, procs, children):
-    """The first claude/agy/codex process under the pane: (harness, argv)."""
-    stack = [pane_pid]
-    seen = set()
-    while stack:
-        pid = stack.pop(0)
-        if pid in seen:
-            continue
-        seen.add(pid)
+def process_tree(root, children):
+    """root and its descendants, breadth first."""
+    order, seen, queue = [], set(), [root]
+    while queue:
+        pid = queue.pop(0)
+        if pid not in seen:
+            seen.add(pid)
+            order.append(pid)
+            queue.extend(children.get(pid, ()))
+    return order
+
+
+def agent_process(tree, procs):
+    """The first claude/agy/codex process in the pane's tree: (harness, argv)."""
+    for pid in tree:
         argv = procs.get(pid, (0, ""))[1]
         try:
             words = shlex.split(argv)
@@ -137,7 +145,6 @@ def agent_process(pane_pid, procs, children):
             name = os.path.basename(words[0])
             if name in HARNESSES:
                 return name, words
-        stack.extend(children.get(pid, ()))
     return None, []
 
 
@@ -203,10 +210,11 @@ def collect():
     claude = claude_sessions()
     entries = []
     for p in list_panes():
-        harness, words = agent_process(int(p["pane_pid"] or 0), procs, children)
-        cc = claude.get(p["pane_id"])
-        if cc and harness is None:
-            harness, words = "claude", shlex.split(procs.get(cc["pid"], (0, ""))[1] or "claude")
+        tree = process_tree(int(p["pane_pid"] or 0), children)
+        harness, words = agent_process(tree, procs)
+        # Only a record whose process runs in this pane: the %N it names may
+        # belong to another tmux server.
+        cc = next((c for c in claude.get(p["pane_id"], ()) if c["pid"] in tree), None)
         if harness is None:
             continue
         sid, source = None, None
@@ -313,7 +321,7 @@ def running_now():
     wrapper script shows its shell there."""
     current = collect()
     ids = {e["session_id"] for e in current if e["session_id"]}
-    ids |= {c["sessionId"] for c in claude_sessions().values()}
+    ids |= {c["sessionId"] for recs in claude_sessions().values() for c in recs}
     return ids, {e["target"] for e in current}
 
 
@@ -343,33 +351,39 @@ def answer_trust_prompt(target, timeout):
     return False
 
 
+def current_state():
+    live, occupied = running_now()
+    return live, occupied, {p["target"]: p for p in list_panes()}
+
+
+def blocker(e, live, occupied, panes):
+    """Why entry `e` can't be resumed now, or None."""
+    sid, harness = e.get("session_id"), e.get("harness")
+    pane = panes.get(e["target"])
+    if not sid or not e.get("resume"):
+        return "no session id recorded"
+    if sid in live:
+        return "already running"
+    if not transcript_exists(harness, sid):
+        return "transcript not found"
+    if pane is None:
+        return "pane gone"
+    if e["target"] in occupied:
+        return "pane runs another agent"
+    if pane["pane_current_command"] not in SHELLS:
+        return f"pane busy ({pane['pane_current_command']})"
+    return None
+
+
 def cmd_resume(args):
     path, doc = load_map(args)
     saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(doc.get("saved_at", 0)))
     print(f"map: {path} (saved {saved}, tmux server pid {doc.get('server_pid')})")
-    live, occupied = running_now()
-    panes = {p["target"]: p for p in list_panes()}
-    plan = []
+    plan, state = [], current_state()
     for e in doc.get("panes", []):
-        sid, harness = e.get("session_id"), e.get("harness")
-        if args.only and harness not in args.only:
+        if args.only and e.get("harness") not in args.only:
             continue
-        pane = panes.get(e["target"])
-        if not sid or not e.get("resume"):
-            why = "no session id recorded"
-        elif sid in live:
-            why = "already running"
-        elif not transcript_exists(harness, sid):
-            why = "transcript not found"
-        elif pane is None:
-            why = "pane gone"
-        elif e["target"] in occupied:
-            why = "pane runs another agent"
-        elif pane["pane_current_command"] not in SHELLS:
-            why = f"pane busy ({pane['pane_current_command']})"
-        else:
-            why = None
-        plan.append((e, why))
+        plan.append((e, blocker(e, *state)))
     todo = [e for e, why in plan if why is None]
     for e, why in plan:
         mark = "resume" if why is None else f"skip: {why}"
@@ -387,6 +401,11 @@ def cmd_resume(args):
     for i, e in enumerate(todo):
         wait_for_load(args.max_load, quiet=False)
         started = time.time()
+        # Minutes may have passed since the plan: check the pane again.
+        why = blocker(e, *current_state())
+        if why:
+            print(f"[{i + 1}/{len(todo)}] {e['target']}: skip: {why}", flush=True)
+            continue
         line = f"cd {shlex.quote(e['cwd'])} && {shlex.join(e['resume'])}"
         print(f"[{i + 1}/{len(todo)}] {e['target']}: {shlex.join(e['resume'])}", flush=True)
         tmux("send-keys", "-t", e["target"], "-l", line)
