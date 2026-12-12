@@ -22,7 +22,8 @@ gptme panes are not covered: its OSC 7501 report carries no conversation id.
 Which save to resume from: by default, within a day of tmux starting, the
 newest map saved before this tmux server started (after a crash, reboot or
 kill-server, the state the restore came from); otherwise the newest map. --latest always takes the newest, for when the agents died but tmux did
-not (OOM). --file names one.
+not (OOM); since saves go on after the agents die, it walks back to the
+newest map from the last day with something left to resume. --file names one.
 """
 
 import argparse
@@ -91,19 +92,11 @@ def process_table():
     return procs
 
 
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def claude_sessions():
+def claude_sessions(procs):
     """Live interactive Claude Code sessions: {pane_id: [{sessionId, pid, cwd}]}.
-    A list: pane ids are per tmux server, so another server's %N can collide."""
+    A list: pane ids are per tmux server, so another server's %N can collide.
+    Records outlive a crash, and their pid may since belong to something
+    else, so the pid must still run claude."""
     by_pane = {}
     for path in glob.glob(os.path.join(HOME, ".claude/sessions/*.json")):
         try:
@@ -112,7 +105,9 @@ def claude_sessions():
         except (OSError, ValueError):
             continue
         pid, sid, where = d.get("pid"), d.get("sessionId"), d.get("tmux") or ""
-        if not (isinstance(pid, int) and sid and "%" in where) or not alive(pid):
+        if not (isinstance(pid, int) and sid and "%" in where):
+            continue
+        if agent_process([pid], procs)[0] != "claude":
             continue
         if d.get("kind") not in (None, "interactive"):
             continue
@@ -211,12 +206,12 @@ def argv_session(harness, words):
     return None
 
 
-def collect():
-    procs = process_table()
+def collect(procs=None):
+    procs = procs or process_table()
     children = {}
     for pid, (ppid, _) in procs.items():
         children.setdefault(ppid, []).append(pid)
-    claude = claude_sessions()
+    claude = claude_sessions(procs)
     entries = []
     for p in list_panes():
         tree = process_tree(int(p["pane_pid"] or 0), children)
@@ -303,15 +298,32 @@ def load_map(args):
         # start, though: weeks later the restored panes hold other work.
         if not args.latest and time.time() - start < RESTORE_WINDOW:
             for candidate in reversed(maps):
-                try:
-                    with open(candidate) as f:
-                        if json.load(f).get("saved_at", start) < start:
-                            path = candidate
-                            break
-                except (OSError, ValueError):
-                    continue
+                doc = read_map(candidate)
+                if doc and doc.get("saved_at", start) < start:
+                    path = candidate
+                    break
+        elif args.latest:
+            # Agents died but tmux did not (OOM): saves since then no longer
+            # list the dead panes, so take the newest map from the last day
+            # that still has something to resume.
+            state = current_state()
+            for candidate in reversed(maps):
+                doc = read_map(candidate)
+                if not doc or time.time() - doc.get("saved_at", 0) > RESTORE_WINDOW:
+                    break
+                if any(blocker(e, *state) is None for e in doc.get("panes", [])):
+                    path = candidate
+                    break
     with open(path) as f:
         return path, json.load(f)
+
+
+def read_map(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def transcript_exists(harness, sid):
@@ -330,9 +342,10 @@ def running_now():
     """(session ids running now, targets of panes with an agent in them).
     From the process tree, not pane_current_command: an agent started by a
     wrapper script shows its shell there."""
-    current = collect()
+    procs = process_table()
+    current = collect(procs)
     ids = {e["session_id"] for e in current if e["session_id"]}
-    ids |= {c["sessionId"] for recs in claude_sessions().values() for c in recs}
+    ids |= {c["sessionId"] for recs in claude_sessions(procs).values() for c in recs}
     return ids, {e["target"] for e in current}
 
 
