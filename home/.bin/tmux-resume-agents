@@ -1,0 +1,4 @@
+#!/bin/sh
+# Resume the Claude Code / agy / Codex sessions a tmux-resurrect restore
+# brought back as shells. Dry run unless --apply; see ~/.tmux/agent-sessions.py.
+exec python3 "$HOME/.tmux/agent-sessions.py" resume "$@"

@@ -7,8 +7,8 @@
 # status bar is hidden (prefix+b). That gap went unnoticed from 2026-11-04 to a
 # crash on 2026-11-12. Continuum still handles restore-on-start.
 #
-# Started from master.conf with run-shell -b on every load; a per-server
-# pidfile keeps reloads from stacking loops. The loop exits with the server.
+# Started from master.conf with run-shell -b on every load; the @autosave-pid
+# claim below keeps reloads from stacking loops. The loop exits with the server.
 # The first save waits a full interval, so a fresh server can't overwrite the
 # `last` save before continuum restores it.
 #
@@ -23,17 +23,20 @@ save_script="$HOME/.tmux/plugins/tmux-resurrect/scripts/save.sh"
 resurrect_dir=$(t show -gqv @resurrect-dir)
 resurrect_dir=${resurrect_dir:-$HOME/.tmux/resurrect}
 
-server_pid=$(t display -p '#{pid}') || exit 0
-pidfile="${TMPDIR:-/tmp}/tmux-autosave-$(id -u)-$server_pid.pid"
-# Atomic create (noclobber); take over only from a dead owner.
-if ! (set -C; echo $$ >"$pidfile") 2>/dev/null; then
-    kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null && exit 0
-    rm -f "$pidfile"
-    (set -C; echo $$ >"$pidfile") 2>/dev/null || exit 0
+# One loop per server, claimed in the server option @autosave-pid. A pidfile
+# in $TMPDIR didn't hold: macOS deletes files there after ~3 days, so every
+# later config reload started another loop (two ran from Dec 6 to Dec 12).
+# The option lives exactly as long as the server. A loop also exits once it
+# no longer holds the claim, so two loads racing to claim settle on one.
+is_loop() { ps -o command= -p "$1" 2>/dev/null | grep -q 'autosave\.sh'; }
+owner=$(t show -gqv @autosave-pid)
+if [ -n "$owner" ] && [ "$owner" != $$ ] && is_loop "$owner"; then
+    exit 0
 fi
-trap 'rm -f "$pidfile"' EXIT
+t set -g @autosave-pid $$ || exit 0
 
 while sleep "$interval" && t has-session 2>/dev/null; do
+    [ "$(t show -gqv @autosave-pid)" = $$ ] || exit 0
     # save.sh runs under this server: run-shell exports TMUX for us.
     "$save_script" quiet
     rc=$?

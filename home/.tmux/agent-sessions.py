@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Which agent session runs in which tmux pane, saved next to every
+tmux-resurrect save, and a helper that resumes them after a restore.
+
+resurrect brings agent panes back as shells with their old screen contents
+(claude/agy/codex are deliberately not in @resurrect-processes: relaunching
+the saved command line would start new sessions with the first prompt). This
+records each pane's session id so they can be resumed instead.
+
+  save      @resurrect-hook-post-save-all: writes agents_<ts>.json beside
+            tmux_resurrect_<ts>.txt and points `last-agents` at it.
+  resume    dry run by default: what would be resumed where. --apply sends
+            `cd <cwd> && <resume command>` to each pane, one at a time.
+
+Session ids come from, in order: ~/.claude/sessions/<pid>.json (Claude Code,
+live processes only), the pane option @agent-session (set by
+~/.claude/scripts/tmux-agent-status.sh from the hook input: Claude/Codex
+session_id, agy root conversationId), @agent-title-conv (agy, agy-title.py),
+and the agent's own argv (`codex resume <id>`, `agy --resume <id>`).
+gptme panes are not covered: its OSC 7501 report carries no conversation id.
+
+Which save to resume from: by default the newest map written by a previous
+tmux server (after a crash, reboot or kill-server, that is the state the
+restore came from). --latest takes the newest map overall, for when the
+agents died but tmux did not (OOM). --file names one.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+HARNESSES = ("claude", "agy", "codex")
+SHELLS = {"zsh", "fish", "bash", "sh", "-zsh", "-fish", "-bash", "-sh"}
+TRUST_PROMPT = "Is this a project you created or one you trust?"
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True)
+
+
+def resurrect_dir():
+    d = tmux("show", "-gqv", "@resurrect-dir").stdout.strip()
+    return os.path.expanduser(d or "~/.tmux/resurrect")
+
+
+def server_info():
+    out = tmux("display", "-p", "#{pid} #{start_time}").stdout.split()
+    return (int(out[0]), int(out[1])) if len(out) == 2 else (0, 0)
+
+
+PANE_FIELDS = [
+    "pane_id", "session_name", "window_index", "pane_index", "pane_pid",
+    "pane_current_command", "pane_current_path", "pane_title",
+    "@agent-session", "@agent-state", "@agent-title-conv",
+]
+
+
+def list_panes():
+    # Tab-separated, as resurrect's own save: tmux escapes control characters
+    # such as \x1f in format output (as \037), but passes tabs through.
+    fmt = "\t".join("#{%s}" % f for f in PANE_FIELDS)
+    out = tmux("list-panes", "-a", "-F", fmt).stdout
+    panes = []
+    for line in out.splitlines():
+        vals = line.split("\t")
+        if len(vals) == len(PANE_FIELDS):
+            p = dict(zip(PANE_FIELDS, vals))
+            p["target"] = f"{p['session_name']}:{p['window_index']}.{p['pane_index']}"
+            panes.append(p)
+    return panes
+
+
+def process_table():
+    """{pid: (ppid, argv string)} from one ps call."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="],
+                         capture_output=True, text=True).stdout
+    procs = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            procs[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+    return procs
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def claude_sessions():
+    """Live interactive Claude Code sessions: {pane_id: {sessionId, pid}}."""
+    by_pane = {}
+    for path in glob.glob(os.path.join(HOME, ".claude/sessions/*.json")):
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        pid, sid, where = d.get("pid"), d.get("sessionId"), d.get("tmux") or ""
+        if not (isinstance(pid, int) and sid and "%" in where) or not alive(pid):
+            continue
+        if d.get("kind") not in (None, "interactive"):
+            continue
+        by_pane["%" + where.rsplit("%", 1)[1]] = {"sessionId": sid, "pid": pid}
+    return by_pane
+
+
+def agent_process(pane_pid, procs, children):
+    """The first claude/agy/codex process under the pane: (harness, argv)."""
+    stack = [pane_pid]
+    seen = set()
+    while stack:
+        pid = stack.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        argv = procs.get(pid, (0, ""))[1]
+        try:
+            words = shlex.split(argv)
+        except ValueError:
+            words = argv.split()
+        if words:
+            name = os.path.basename(words[0])
+            if name in HARNESSES:
+                return name, words
+        stack.extend(children.get(pid, ()))
+    return None, []
+
+
+def flag_value(words, *names):
+    for i, w in enumerate(words):
+        for n in names:
+            if w == n and i + 1 < len(words):
+                return words[i + 1]
+            if w.startswith(n + "="):
+                return w.split("=", 1)[1]
+    return None
+
+
+UUIDISH = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def resume_argv(harness, sid, words):
+    """The command that resumes `sid`, keeping the flags that matter."""
+    if harness == "claude":
+        cmd = ["claude"]
+        if "--dangerously-skip-permissions" in words:
+            cmd.append("--dangerously-skip-permissions")
+        model = flag_value(words, "--model")
+        if model:
+            cmd += ["--model", model]
+        return cmd + ["--resume", sid]
+    if harness == "codex":
+        cmd = ["codex", "resume"]
+        model = flag_value(words, "-m", "--model")
+        if model:
+            cmd += ["-m", model]
+        for f in ("--yolo", "--dangerously-bypass-approvals-and-sandbox"):
+            if f in words:
+                cmd.append(f)
+        return cmd + [sid]
+    if harness == "agy":
+        cmd = ["agy"]
+        if "--dangerously-skip-permissions" in words:
+            cmd.append("--dangerously-skip-permissions")
+        model = flag_value(words, "--model")
+        if model:
+            cmd += ["--model", model]
+        return cmd + ["--resume", sid]
+    return []
+
+
+def argv_session(harness, words):
+    if harness == "codex" and "resume" in words:
+        tail = [w for w in words[words.index("resume") + 1:] if UUIDISH.match(w)]
+        return tail[0] if tail else None
+    if harness == "agy":
+        return flag_value(words, "--resume", "--conversation", "-r")
+    if harness == "claude":
+        return flag_value(words, "--resume", "-r", "--session-id")
+    return None
+
+
+def collect():
+    procs = process_table()
+    children = {}
+    for pid, (ppid, _) in procs.items():
+        children.setdefault(ppid, []).append(pid)
+    claude = claude_sessions()
+    entries = []
+    for p in list_panes():
+        harness, words = agent_process(int(p["pane_pid"] or 0), procs, children)
+        cc = claude.get(p["pane_id"])
+        if cc and harness is None:
+            harness, words = "claude", shlex.split(procs.get(cc["pid"], (0, ""))[1] or "claude")
+        if harness is None:
+            continue
+        sid, source = None, None
+        if harness == "claude" and cc:
+            sid, source = cc["sessionId"], "claude-sessions"
+        elif p["@agent-session"]:
+            sid, source = p["@agent-session"], "pane-option"
+        elif harness == "agy" and p["@agent-title-conv"]:
+            sid, source = p["@agent-title-conv"], "agy-title"
+        else:
+            sid = argv_session(harness, words)
+            source = "argv" if sid else None
+        entries.append({
+            "target": p["target"],
+            "pane_id": p["pane_id"],
+            "harness": harness,
+            "session_id": sid,
+            "source": source,
+            "state": p["@agent-state"],
+            "title": p["pane_title"],
+            "cwd": p["pane_current_path"],
+            "resume": resume_argv(harness, sid, words) if sid else [],
+        })
+    return entries
+
+
+def cmd_save(args):
+    rdir = resurrect_dir()
+    last = os.path.join(rdir, "last")
+    try:
+        save_file = os.readlink(last)
+    except OSError:
+        return 0
+    m = re.search(r"tmux_resurrect_(\w+)\.txt$", save_file)
+    if not m:
+        return 0
+    pid, start = server_info()
+    doc = {
+        "saved_at": int(time.time()),
+        "save_file": os.path.basename(save_file),
+        "server_pid": pid,
+        "server_start": start,
+        "panes": collect(),
+    }
+    name = f"agents_{m.group(1)}.json"
+    tmp = os.path.join(rdir, f".{name}.tmp")
+    with open(tmp, "w") as f:
+        json.dump(doc, f, indent=1)
+    os.replace(tmp, os.path.join(rdir, name))
+    link_tmp = os.path.join(rdir, ".last-agents.tmp")
+    if os.path.lexists(link_tmp):
+        os.unlink(link_tmp)
+    os.symlink(name, link_tmp)
+    os.replace(link_tmp, os.path.join(rdir, "last-agents"))
+    # resurrect prunes its own saves (30 days, keeping at least 5); follow it.
+    for path in glob.glob(os.path.join(rdir, "agents_*.json")):
+        ts = os.path.basename(path)[len("agents_"):-len(".json")]
+        if not os.path.exists(os.path.join(rdir, f"tmux_resurrect_{ts}.txt")):
+            os.unlink(path)
+    return 0
+
+
+def load_map(args):
+    rdir = resurrect_dir()
+    if args.file:
+        path = args.file
+    else:
+        maps = sorted(glob.glob(os.path.join(rdir, "agents_*.json")))
+        if not maps:
+            sys.exit(f"no agents_*.json in {rdir} yet")
+        path = maps[-1]
+        if not args.latest:
+            _, start = server_info()
+            for candidate in reversed(maps):
+                try:
+                    with open(candidate) as f:
+                        if json.load(f).get("server_start") != start:
+                            path = candidate
+                            break
+                except (OSError, ValueError):
+                    continue
+    with open(path) as f:
+        return path, json.load(f)
+
+
+def transcript_exists(harness, sid):
+    if harness == "claude":
+        pattern = os.path.join(HOME, ".claude/projects/*", f"{sid}.jsonl")
+    elif harness == "codex":
+        pattern = os.path.join(HOME, ".codex/sessions/*/*/*", f"rollout-*-{sid}.jsonl")
+    elif harness == "agy":
+        pattern = os.path.join(HOME, ".gemini/antigravity-cli/conversations", f"{sid}.db")
+    else:
+        return False
+    return bool(glob.glob(pattern))
+
+
+def running_now():
+    """(session ids running now, targets of panes with an agent in them).
+    From the process tree, not pane_current_command: an agent started by a
+    wrapper script shows its shell there."""
+    current = collect()
+    ids = {e["session_id"] for e in current if e["session_id"]}
+    ids |= {c["sessionId"] for c in claude_sessions().values()}
+    return ids, {e["target"] for e in current}
+
+
+def wait_for_load(max_load, quiet):
+    """Hold off while the 1-minute load average is above max_load (5 min cap)."""
+    waited = 0
+    while os.getloadavg()[0] > max_load and waited < 300:
+        if not quiet and waited == 0:
+            print(f"  load {os.getloadavg()[0]:.1f} > {max_load:g}, waiting...", flush=True)
+        time.sleep(5)
+        waited += 5
+
+
+def answer_trust_prompt(target, timeout):
+    """Claude asks whether to trust the folder (every time for ~, which it
+    never persists), and its default answer exits. These sessions already
+    ran in this folder, so answer yes. Watches for up to `timeout` seconds."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1)
+        screen = tmux("capture-pane", "-p", "-t", target).stdout
+        if TRUST_PROMPT in screen:
+            tmux("send-keys", "-t", target, "Down")
+            time.sleep(0.3)
+            tmux("send-keys", "-t", target, "Enter")
+            return True
+    return False
+
+
+def cmd_resume(args):
+    path, doc = load_map(args)
+    saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(doc.get("saved_at", 0)))
+    print(f"map: {path} (saved {saved}, tmux server pid {doc.get('server_pid')})")
+    live, occupied = running_now()
+    panes = {p["target"]: p for p in list_panes()}
+    plan = []
+    for e in doc.get("panes", []):
+        sid, harness = e.get("session_id"), e.get("harness")
+        if args.only and harness not in args.only:
+            continue
+        pane = panes.get(e["target"])
+        if not sid or not e.get("resume"):
+            why = "no session id recorded"
+        elif sid in live:
+            why = "already running"
+        elif not transcript_exists(harness, sid):
+            why = "transcript not found"
+        elif pane is None:
+            why = "pane gone"
+        elif e["target"] in occupied:
+            why = "pane runs another agent"
+        elif pane["pane_current_command"] not in SHELLS:
+            why = f"pane busy ({pane['pane_current_command']})"
+        else:
+            why = None
+        plan.append((e, why))
+    todo = [e for e, why in plan if why is None]
+    for e, why in plan:
+        mark = "resume" if why is None else f"skip: {why}"
+        sid = (e.get("session_id") or "-")[:8]
+        print(f"{e['target']:<16} {e['harness']:<6} {sid:<8} {e.get('state') or '-':<8} "
+              f"{(e.get('title') or '')[:44]:<44} {mark}")
+    print(f"{len(todo)} to resume, {len(plan) - len(todo)} skipped")
+    if not args.apply:
+        if todo:
+            print(f"dry run; --apply resumes them {args.stagger:g}s apart")
+        return 0
+    # One at a time, `--stagger` seconds apart (the trust-prompt watch counts
+    # toward it), and not while the machine is already loaded: dozens of
+    # agents starting at once is how a restore turns into the next crash.
+    for i, e in enumerate(todo):
+        wait_for_load(args.max_load, quiet=False)
+        started = time.time()
+        line = f"cd {shlex.quote(e['cwd'])} && {shlex.join(e['resume'])}"
+        print(f"[{i + 1}/{len(todo)}] {e['target']}: {shlex.join(e['resume'])}", flush=True)
+        tmux("send-keys", "-t", e["target"], "-l", line)
+        tmux("send-keys", "-t", e["target"], "Enter")
+        if e["harness"] == "claude" and answer_trust_prompt(e["target"], max(args.stagger, 10)):
+            print("  answered the folder trust prompt (yes)", flush=True)
+        if i + 1 < len(todo):
+            time.sleep(max(0.0, args.stagger - (time.time() - started)))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("save", help="write the pane -> session map for the current save")
+    r = sub.add_parser("resume", help="resume agent sessions into their restored panes")
+    r.add_argument("--apply", action="store_true", help="send the resume commands (default: dry run)")
+    r.add_argument("--latest", action="store_true", help="use the newest map, even from this tmux server")
+    r.add_argument("--file", help="use this agents_*.json")
+    r.add_argument("--only", nargs="+", choices=HARNESSES, help="only these harnesses")
+    r.add_argument("--stagger", type=float, default=20, help="seconds between resumes (default 20)")
+    r.add_argument("--max-load", type=float, default=float(os.cpu_count() or 8),
+                   help="wait while the 1-min load average is above this (default: cores)")
+    args = ap.parse_args()
+    if args.cmd == "save":
+        try:
+            return cmd_save(args)
+        except Exception as exc:  # never fail a resurrect save over this
+            print(f"agent-sessions save: {exc}", file=sys.stderr)
+            return 0
+    return cmd_resume(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
