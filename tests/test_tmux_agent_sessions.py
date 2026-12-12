@@ -108,10 +108,10 @@ class SaveAndResumeTests(TmuxServerTest):
         self.tmux("set", "-p", "-t", self.pane, "@agent-session", SID)
         alive = {"session_id": SID, "harness": "claude", "resume": ["claude", "--model", "opus", "--resume", SID]}
         Path(self.res, "agents_0.json").write_text(json.dumps(
-            {"server_start": self.a.server_info()[1], "panes": [alive]}))
+            {"server_pid": self.a.server_info()[0], "server_start": self.a.server_info()[1], "panes": [alive]}))
         Path(self.res, "last-agents").symlink_to("agents_0.json")
         # Another live tmux server's save in between repoints last-agents.
-        Path(self.res, "agents_00.json").write_text(json.dumps({"server_start": 1, "panes": []}))
+        Path(self.res, "agents_00.json").write_text(json.dumps({"server_pid": 1, "server_start": self.a.server_info()[1], "panes": []}))
         Path(self.res, "last-agents").unlink()
         Path(self.res, "last-agents").symlink_to("agents_00.json")
         entry, = self.save("1")["panes"]
@@ -119,14 +119,15 @@ class SaveAndResumeTests(TmuxServerTest):
         # A day later it expires, and the pane forgets it.
         entry["died_at"] -= self.a.RESTORE_WINDOW + 1
         Path(self.res, "agents_1.json").write_text(json.dumps(
-            {"server_start": self.a.server_info()[1], "panes": [entry]}))
+            {"server_pid": self.a.server_info()[0], "server_start": self.a.server_info()[1], "panes": [entry]}))
         self.assertEqual(self.save("2")["panes"], [])
         self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@agent-session}").strip(), "")
         self.assertEqual(self.save("3")["panes"], [])
 
     def test_resume_types_into_the_recorded_pane(self):
         mark = os.path.join(self.tmp, "resumed")
-        doc = {"saved_at": int(time.time()), "server_start": self.a.server_info()[1], "panes": [{
+        pid, start = self.a.server_info()
+        doc = {"saved_at": int(time.time()), "server_pid": pid, "server_start": start, "panes": [{
             "target": "elsewhere:9.9", "pane_id": self.pane, "harness": "claude", "session_id": SID,
             "cwd": self.tmp, "resume": ["touch", mark],
         }]}

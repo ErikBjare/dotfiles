@@ -316,7 +316,7 @@ def cmd_save(args):
     prev = {}
     for candidate in sorted(glob.glob(os.path.join(rdir, "agents_*.json")), reverse=True):
         doc = read_map(candidate)
-        if doc and doc.get("server_start") == start:
+        if doc and (doc.get("server_pid"), doc.get("server_start")) == (pid, start):
             prev = doc
             break
     previous = {e["session_id"]: e for e in prev.get("panes", []) if e.get("session_id")}
@@ -463,7 +463,8 @@ def cmd_resume(args):
     saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(doc.get("saved_at", 0)))
     print(f"map: {path} (saved {saved}, tmux server pid {doc.get('server_pid')})")
     # Pane ids hold only within one server: after a restore, go by position.
-    same_server = doc.get("server_start") == server_info()[1]
+    # (pid, start time): two servers can start within the same second.
+    same_server = (doc.get("server_pid"), doc.get("server_start")) == server_info()
     plan, state = [], current_state()
     for e in doc.get("panes", []):
         if args.only and e.get("harness") not in args.only:
