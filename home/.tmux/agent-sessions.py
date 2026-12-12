@@ -311,10 +311,15 @@ def cmd_save(args):
     if not m:
         return 0
     pid, start = server_info()
-    prev = read_map(os.path.join(rdir, "last-agents")) or {}
-    previous = {}
-    if prev.get("server_start") == start:  # same server: same panes
-        previous = {e["session_id"]: e for e in prev.get("panes", []) if e.get("session_id")}
+    # This server's own last map (same server, same panes). Not whatever
+    # last-agents points at: another live tmux server saves here too.
+    prev = {}
+    for candidate in sorted(glob.glob(os.path.join(rdir, "agents_*.json")), reverse=True):
+        doc = read_map(candidate)
+        if doc and doc.get("server_start") == start:
+            prev = doc
+            break
+    previous = {e["session_id"]: e for e in prev.get("panes", []) if e.get("session_id")}
     doc = {
         "saved_at": int(time.time()),
         "save_file": os.path.basename(save_file),

@@ -110,6 +110,10 @@ class SaveAndResumeTests(TmuxServerTest):
         Path(self.res, "agents_0.json").write_text(json.dumps(
             {"server_start": self.a.server_info()[1], "panes": [alive]}))
         Path(self.res, "last-agents").symlink_to("agents_0.json")
+        # Another live tmux server's save in between repoints last-agents.
+        Path(self.res, "agents_00.json").write_text(json.dumps({"server_start": 1, "panes": []}))
+        Path(self.res, "last-agents").unlink()
+        Path(self.res, "last-agents").symlink_to("agents_00.json")
         entry, = self.save("1")["panes"]
         self.assertEqual((entry["source"], entry["resume"]), ("died", alive["resume"]))
         # A day later it expires, and the pane forgets it.
