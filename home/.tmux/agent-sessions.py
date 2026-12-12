@@ -20,9 +20,8 @@ and the agent's own argv (`codex resume <id>`, `agy --resume <id>`).
 gptme panes are not covered: its OSC 7501 report carries no conversation id.
 
 Which save to resume from: by default, within a day of tmux starting, the
-newest map written by a previous tmux server (after a crash, reboot or
-kill-server, that is the state the restore came from); otherwise the newest
-map. --latest always takes the newest, for when the agents died but tmux did
+newest map saved before this tmux server started (after a crash, reboot or
+kill-server, the state the restore came from); otherwise the newest map. --latest always takes the newest, for when the agents died but tmux did
 not (OOM). --file names one.
 """
 
@@ -288,13 +287,15 @@ def load_map(args):
             sys.exit(f"no agents_*.json in {rdir} yet")
         path = maps[-1]
         _, start = server_info()
-        # A previous server's map is what a restore came from, but only
-        # shortly after it: weeks later its panes hold other work.
+        # The restore came from the newest save made before this server
+        # started (continuum restores `last`). Not "any other server's": a
+        # second live tmux server may have saved since. Only shortly after
+        # start, though: weeks later the restored panes hold other work.
         if not args.latest and time.time() - start < RESTORE_WINDOW:
             for candidate in reversed(maps):
                 try:
                     with open(candidate) as f:
-                        if json.load(f).get("server_start") != start:
+                        if json.load(f).get("saved_at", start) < start:
                             path = candidate
                             break
                 except (OSError, ValueError):
