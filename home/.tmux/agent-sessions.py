@@ -27,8 +27,10 @@ and is not carried.
 
 Which save to resume from: by default, within a day of tmux starting, the
 newest map saved before this tmux server started (after a crash, reboot or
-kill-server, the state the restore came from); otherwise the newest map.
---latest always takes the newest, for when the agents died but tmux did not.
+kill-server, the state the restore came from); otherwise this server's newest
+map.
+--latest takes this server's newest map (else the newest), for when the
+agents died but tmux did not.
 --file names one.
 
 Panes are found by pane id when the map comes from this tmux server, and by
@@ -316,7 +318,7 @@ def cmd_save(args):
     prev = {}
     for candidate in sorted(glob.glob(os.path.join(rdir, "agents_*.json")), reverse=True):
         doc = read_map(candidate)
-        if doc and (doc.get("server_pid"), doc.get("server_start")) == (pid, start):
+        if doc and server_of(doc) == (pid, start):
             prev = doc
             break
     previous = {e["session_id"]: e for e in prev.get("panes", []) if e.get("session_id")}
@@ -354,19 +356,26 @@ def load_map(args):
         if not maps:
             sys.exit(f"no agents_*.json in {rdir} yet")
         path = maps[-1]
-        _, start = server_info()
+        pid, start = server_info()
         # The restore came from the newest save made before this server
         # started (continuum restores `last`). Not "any other server's": a
         # second live tmux server may have saved since. Only shortly after
         # start, though: weeks later the restored panes hold other work.
+        restored = None
         if not args.latest and time.time() - start < RESTORE_WINDOW:
-            for candidate in reversed(maps):
-                doc = read_map(candidate)
-                if doc and doc.get("saved_at", start) < start:
-                    path = candidate
-                    break
+            restored = next((c for c in reversed(maps)
+                             if (read_map(c) or {}).get("saved_at", start) < start), None)
+        # Otherwise this server's own newest map: another live server's
+        # panes and sessions are not ours to resume.
+        own = next((c for c in reversed(maps) if server_of(read_map(c)) == (pid, start)), None)
+        path = restored or own or path
     with open(path) as f:
         return path, json.load(f)
+
+
+def server_of(doc):
+    """(pid, start time) of the tmux server that wrote a map."""
+    return ((doc or {}).get("server_pid"), (doc or {}).get("server_start"))
 
 
 def read_map(path):
@@ -397,6 +406,12 @@ def running_now():
     current = [e for e in collect(procs) if e["source"] != "died"]
     ids = {e["session_id"] for e in current if e["session_id"]}
     ids |= {c["sessionId"] for recs in claude_sessions(procs).values() for c in recs}
+    # Anywhere else, e.g. in another tmux server: agents with the id in argv.
+    for pid in procs:
+        harness, words = agent_process([pid], procs)
+        if harness:
+            ids.add(argv_session(harness, words))
+    ids.discard(None)
     return ids, {e["pane_id"] for e in current}
 
 
@@ -464,7 +479,7 @@ def cmd_resume(args):
     print(f"map: {path} (saved {saved}, tmux server pid {doc.get('server_pid')})")
     # Pane ids hold only within one server: after a restore, go by position.
     # (pid, start time): two servers can start within the same second.
-    same_server = (doc.get("server_pid"), doc.get("server_start")) == server_info()
+    same_server = server_of(doc) == server_info()
     plan, state = [], current_state()
     for e in doc.get("panes", []):
         if args.only and e.get("harness") not in args.only:

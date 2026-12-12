@@ -48,6 +48,13 @@ class ArgvTests(unittest.TestCase):
         procs = {1: (0, "python3 /home/u/.tmux/vtabs.py - render")}
         self.assertEqual(self.a.agent_process([1], procs), (None, []))
 
+    def test_agent_elsewhere_with_the_id_in_argv_counts_as_running(self):
+        procs = {7: (1, f"codex resume {SID}")}  # e.g. in another tmux server
+        with mock.patch.object(self.a, "process_table", return_value=procs), \
+                mock.patch.object(self.a, "collect", return_value=[]), \
+                mock.patch.object(self.a, "claude_sessions", return_value={}):
+            self.assertIn(SID, self.a.running_now()[0])
+
     def test_resume_keeps_the_flags_that_matter(self):
         words = ["claude", "--dangerously-skip-permissions", "--model", "opus", "first prompt"]
         self.assertEqual(
@@ -142,6 +149,13 @@ class SaveAndResumeTests(TmuxServerTest):
                 break
             time.sleep(0.1)
         self.assertTrue(os.path.exists(mark))
+
+    def test_latest_prefers_this_servers_map(self):
+        pid, start = self.a.server_info()
+        Path(self.res, "agents_1.json").write_text(json.dumps({"server_pid": pid, "server_start": start, "panes": []}))
+        Path(self.res, "agents_2.json").write_text(json.dumps({"server_pid": 1, "server_start": start, "panes": []}))
+        args = types.SimpleNamespace(file=None, latest=True)
+        self.assertEqual(os.path.basename(self.a.load_map(args)[0]), "agents_1.json")
 
     def test_restored_pane_must_still_be_in_the_saved_directory(self):
         target = self.tmux("display", "-p", "-t", self.pane, "#{session_name}:#{window_index}.#{pane_index}").strip()
