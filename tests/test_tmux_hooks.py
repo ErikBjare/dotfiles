@@ -145,10 +145,12 @@ class AutosaveTests(TmuxServerTest):
         saves = Path(save_dir, "count").read_text().count("x")
         self.assertGreaterEqual(saves, 1)
         self.assertLessEqual(saves, 3)
+        # The survivor holds the claim (a server option: it dies with the server).
+        owner, = [p for p in procs if p.poll() is None]
+        self.assertEqual(self.tmux("show", "-gqv", "@autosave-pid").strip(), str(owner.pid))
         self.tmux("kill-server")
         for p in procs:
             p.wait(timeout=5)
-        self.assertEqual(list(Path(self.tmp).glob("tmux-autosave-*")), [])
 
     def test_takes_the_claim_back_from_a_dead_holder(self):
         # A racer that claimed late and was retired leaves its pid behind;

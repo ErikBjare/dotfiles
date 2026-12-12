@@ -29,8 +29,8 @@ Which save to resume from: by default, within a day of tmux starting, the
 newest map saved before this tmux server started (after a crash, reboot or
 kill-server, the state the restore came from); otherwise this server's newest
 map.
---latest takes this server's newest map (else the newest), for when the
-agents died but tmux did not.
+--latest takes this server's newest map (never another server's), for when
+the agents died but tmux did not.
 --file names one.
 
 Panes are found by pane id when the map comes from this tmux server, and by
@@ -579,7 +579,7 @@ def main():
     r = sub.add_parser("resume", help="resume agent sessions into their restored panes")
     r.add_argument("--apply", action="store_true", help="send the resume commands (default: dry run)")
     r.add_argument("--latest", action="store_true",
-                   help="use the newest map, even from this tmux server (agents died, tmux did not)")
+                   help="use this tmux server's newest map (agents died, tmux did not)")
     r.add_argument("--file", help="use this agents_*.json")
     r.add_argument("--only", nargs="+", choices=HARNESSES, help="only these harnesses")
     r.add_argument("--stagger", type=float, default=20, help="seconds between resumes (default 20)")
