@@ -19,10 +19,11 @@ session_id, agy root conversationId), @agent-title-conv (agy, agy-title.py),
 and the agent's own argv (`codex resume <id>`, `agy --resume <id>`).
 gptme panes are not covered: its OSC 7501 report carries no conversation id.
 
-Which save to resume from: by default the newest map written by a previous
-tmux server (after a crash, reboot or kill-server, that is the state the
-restore came from). --latest takes the newest map overall, for when the
-agents died but tmux did not (OOM). --file names one.
+Which save to resume from: by default, within a day of tmux starting, the
+newest map written by a previous tmux server (after a crash, reboot or
+kill-server, that is the state the restore came from); otherwise the newest
+map. --latest always takes the newest, for when the agents died but tmux did
+not (OOM). --file names one.
 """
 
 import argparse
@@ -38,6 +39,7 @@ import time
 HOME = os.path.expanduser("~")
 HARNESSES = ("claude", "agy", "codex")
 SHELLS = {"zsh", "fish", "bash", "sh", "-zsh", "-fish", "-bash", "-sh"}
+RESTORE_WINDOW = 24 * 3600  # seconds after tmux starts that a restore is resumable
 TRUST_PROMPT = "Is this a project you created or one you trust?"
 
 
@@ -113,7 +115,7 @@ def claude_sessions():
             continue
         if d.get("kind") not in (None, "interactive"):
             continue
-        by_pane["%" + where.rsplit("%", 1)[1]] = {"sessionId": sid, "pid": pid}
+        by_pane["%" + where.rsplit("%", 1)[1]] = {"sessionId": sid, "pid": pid, "cwd": d.get("cwd")}
     return by_pane
 
 
@@ -225,7 +227,8 @@ def collect():
             "source": source,
             "state": p["@agent-state"],
             "title": p["pane_title"],
-            "cwd": p["pane_current_path"],
+            # Claude files a transcript under the directory it started in.
+            "cwd": (cc or {}).get("cwd") or p["pane_current_path"],
             "resume": resume_argv(harness, sid, words) if sid else [],
         })
     return entries
@@ -276,8 +279,10 @@ def load_map(args):
         if not maps:
             sys.exit(f"no agents_*.json in {rdir} yet")
         path = maps[-1]
-        if not args.latest:
-            _, start = server_info()
+        _, start = server_info()
+        # A previous server's map is what a restore came from, but only
+        # shortly after it: weeks later its panes hold other work.
+        if not args.latest and time.time() - start < RESTORE_WINDOW:
             for candidate in reversed(maps):
                 try:
                     with open(candidate) as f:
