@@ -59,7 +59,10 @@ TRUST_PROMPT = "Is this a project you created or one you trust?"
 
 
 def tmux(*args):
-    return subprocess.run(["tmux", *args], capture_output=True, text=True)
+    try:
+        return subprocess.run(["tmux", *args], capture_output=True, text=True)
+    except OSError:  # no tmux at all: nothing to read
+        return subprocess.CompletedProcess(["tmux", *args], 127, "", "")
 
 
 def resurrect_dir():

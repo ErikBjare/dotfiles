@@ -52,7 +52,8 @@ class ArgvTests(unittest.TestCase):
         procs = {7: (1, f"codex resume {SID}")}  # e.g. in another tmux server
         with mock.patch.object(self.a, "process_table", return_value=procs), \
                 mock.patch.object(self.a, "collect", return_value=[]), \
-                mock.patch.object(self.a, "claude_sessions", return_value={}):
+                mock.patch.object(self.a, "claude_sessions", return_value={}), \
+                mock.patch.object(self.a, "other_servers_sessions", return_value=set()):
             self.assertIn(SID, self.a.running_now()[0])
 
     def test_resume_keeps_the_flags_that_matter(self):
