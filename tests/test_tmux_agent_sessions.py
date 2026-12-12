@@ -150,6 +150,13 @@ class SaveAndResumeTests(TmuxServerTest):
             time.sleep(0.1)
         self.assertTrue(os.path.exists(mark))
 
+    def test_session_in_another_tmux_server_counts_as_running(self):
+        other = os.path.join(self.tmp, "other")  # same socket directory
+        subprocess.run(["tmux", "-S", other, "-f", "/dev/null", "new-session", "-d", "sh"], check=True)
+        self.addCleanup(subprocess.run, ["tmux", "-S", other, "kill-server"], capture_output=True)
+        subprocess.run(["tmux", "-S", other, "set", "-p", "@agent-session", "codex-elsewhere"], check=True)
+        self.assertIn("codex-elsewhere", self.a.running_now()[0])
+
     def test_latest_prefers_this_servers_map(self):
         pid, start = self.a.server_info()
         Path(self.res, "agents_1.json").write_text(json.dumps({"server_pid": pid, "server_start": start, "panes": []}))

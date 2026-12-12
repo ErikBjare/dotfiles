@@ -411,8 +411,29 @@ def running_now():
         harness, words = agent_process([pid], procs)
         if harness:
             ids.add(argv_session(harness, words))
+    ids |= other_servers_sessions()
     ids.discard(None)
     return ids, {e["pane_id"] for e in current}
+
+
+def other_servers_sessions():
+    """Session ids that panes of the other tmux servers in this socket
+    directory record, read-only: a codex/agy started there without an id in
+    argv shows only there. A stale value (agy has no SessionEnd) only makes
+    a resume skip, which is the safe side."""
+    me = tmux("display", "-p", "#{socket_path}").stdout.strip()
+    ids = set()
+    for sock in glob.glob(os.path.join(os.path.dirname(me) or "/nonexistent", "*")):
+        if sock == me:
+            continue
+        try:
+            out = subprocess.run(
+                ["tmux", "-S", sock, "list-panes", "-a", "-F", "#{@agent-session}\t#{@agent-title-conv}"],
+                capture_output=True, text=True, timeout=2).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        ids.update(v for line in out.splitlines() for v in line.split("\t") if v)
+    return ids
 
 
 def wait_for_load(max_load, quiet):

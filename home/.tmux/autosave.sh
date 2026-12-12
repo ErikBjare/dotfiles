@@ -48,9 +48,17 @@ ps -axo pid=,ppid=,command= | while read -r pid ppid cmd; do
     *autosave.sh\ "$socket"\ * | *autosave.sh\ "$socket") kill "$pid" 2>/dev/null ;;
     esac
 done
+# A slow racer may have written its claim after our check; it is gone now.
+t set -g @autosave-pid $$
 
 while sleep "$interval" && t has-session 2>/dev/null; do
-    [ "$(t show -gqv @autosave-pid)" = $$ ] || exit 0
+    # Yield to a live loop holding the claim; take it back from a dead one,
+    # so there is never a moment with no loop at all.
+    owner=$(t show -gqv @autosave-pid)
+    if [ "$owner" != $$ ]; then
+        [ -n "$owner" ] && is_loop "$owner" && exit 0
+        t set -g @autosave-pid $$
+    fi
     # save.sh runs under this server: run-shell exports TMUX for us.
     "$save_script" quiet
     rc=$?
