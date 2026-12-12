@@ -7,8 +7,8 @@ resurrect brings agent panes back as shells with their old screen contents
 the saved command line would start new sessions with the first prompt). This
 records each pane's session id so they can be resumed instead.
 
-  save      @resurrect-hook-post-save-all: writes agents_<ts>.json beside
-            tmux_resurrect_<ts>.txt and points `last-agents` at it.
+  save      @resurrect-hook-post-save-all: writes agents_<time>_<server pid>.json
+            in the resurrect dir and points `last-agents` at it.
   resume    dry run by default: what would be resumed where. --apply sends
             `cd <cwd> && <resume command>` to each pane, one at a time.
 
@@ -305,17 +305,17 @@ def collect(procs=None, previous=None):
     return entries
 
 
+KEEP_DAYS, KEEP_MIN = 30, 5  # resurrect's own pruning defaults
+
+
 def cmd_save(args):
+    """Write this server's map. Named by its own time and server pid, not
+    after the shared `last` link: another tmux server saving at the same
+    moment may have repointed that already."""
     rdir = resurrect_dir()
-    last = os.path.join(rdir, "last")
-    try:
-        save_file = os.readlink(last)
-    except OSError:
-        return 0
-    m = re.search(r"tmux_resurrect_(\w+)\.txt$", save_file)
-    if not m:
-        return 0
     pid, start = server_info()
+    if not pid:
+        return 0
     # This server's own last map (same server, same panes). Not whatever
     # last-agents points at: another live tmux server saves here too.
     prev = {}
@@ -325,15 +325,15 @@ def cmd_save(args):
             prev = doc
             break
     previous = {e["session_id"]: e for e in prev.get("panes", []) if e.get("session_id")}
+    now = time.time()
     doc = {
-        "saved_at": int(time.time()),
-        "save_file": os.path.basename(save_file),
+        "saved_at": int(now),
         "server_pid": pid,
         "server_start": start,
         "panes": collect(previous=previous),
     }
-    name = f"agents_{m.group(1)}.json"
-    tmp = os.path.join(rdir, f".{name}.{os.getpid()}.tmp")
+    name = f"agents_{time.strftime('%Y%m%dT%H%M%S', time.localtime(now))}_{pid}.json"
+    tmp = os.path.join(rdir, f".{name}.tmp")
     with open(tmp, "w") as f:
         json.dump(doc, f, indent=1)
     os.replace(tmp, os.path.join(rdir, name))
@@ -342,11 +342,14 @@ def cmd_save(args):
         os.unlink(link_tmp)
     os.symlink(name, link_tmp)
     os.replace(link_tmp, os.path.join(rdir, "last-agents"))
-    # resurrect prunes its own saves (30 days, keeping at least 5); follow it.
-    for path in glob.glob(os.path.join(rdir, "agents_*.json")):
-        ts = os.path.basename(path)[len("agents_"):-len(".json")]
-        if not os.path.exists(os.path.join(rdir, f"tmux_resurrect_{ts}.txt")):
-            os.unlink(path)
+    # Prune like resurrect does its saves: older than 30 days, keeping 5.
+    maps = sorted(glob.glob(os.path.join(rdir, "agents_*.json")))
+    for path in maps[:-KEEP_MIN]:
+        try:
+            if now - os.path.getmtime(path) > KEEP_DAYS * 86400:
+                os.unlink(path)
+        except OSError:
+            pass
     return 0
 
 

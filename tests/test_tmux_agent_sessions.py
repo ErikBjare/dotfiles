@@ -102,12 +102,8 @@ class SaveAndResumeTests(TmuxServerTest):
         os.makedirs(self.res)
         self.tmux("set", "-g", "@resurrect-dir", self.res)
 
-    def save(self, ts):
-        Path(self.res, f"tmux_resurrect_{ts}.txt").write_text("")
-        link = Path(self.res, "last")
-        if link.is_symlink():
-            link.unlink()
-        link.symlink_to(f"tmux_resurrect_{ts}.txt")
+    def save(self, _label):
+        time.sleep(1.05)  # maps are named by the second
         self.a.cmd_save(None)
         return json.loads(Path(self.res, "last-agents").read_text())
 
@@ -124,10 +120,13 @@ class SaveAndResumeTests(TmuxServerTest):
         Path(self.res, "last-agents").symlink_to("agents_00.json")
         entry, = self.save("1")["panes"]
         self.assertEqual((entry["source"], entry["resume"]), ("died", alive["resume"]))
+        # Named by this server, so a concurrent save by another can't overwrite it.
+        self.assertTrue(os.readlink(Path(self.res, "last-agents")).endswith(f"_{self.a.server_info()[0]}.json"))
         # A day later it expires, and the pane forgets it.
         entry["died_at"] -= self.a.RESTORE_WINDOW + 1
-        Path(self.res, "agents_1.json").write_text(json.dumps(
-            {"server_pid": self.a.server_info()[0], "server_start": self.a.server_info()[1], "panes": [entry]}))
+        newest = Path(self.res, "last-agents").resolve()
+        doc = json.loads(newest.read_text())
+        newest.write_text(json.dumps({**doc, "panes": [entry]}))
         self.assertEqual(self.save("2")["panes"], [])
         self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@agent-session}").strip(), "")
         self.assertEqual(self.save("3")["panes"], [])
