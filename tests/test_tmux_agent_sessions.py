@@ -1,0 +1,207 @@
+"""~/.tmux/agent-sessions.py (pane -> agent session map saved with each
+tmux-resurrect save; tmux-resume-agents) and the @agent-session pane option
+that tmux-agent-status.sh records for it.
+
+Run with python3 -m unittest discover -s tests. Tests that need tmux start
+their own server on a private socket; HOME is a temp dir, so no live tmux,
+resurrect save or transcript is touched.
+"""
+
+import importlib.util
+import json
+import os
+import subprocess
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_tmux_hooks import HOOK, ROOT, TmuxServerTest
+
+SCRIPT = ROOT / "home/.tmux/agent-sessions.py"
+SID = "11111111-2222-3333-4444-555555555555"
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("agent_sessions", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ArgvTests(unittest.TestCase):
+    def setUp(self):
+        self.a = load()
+
+    def test_agent_under_an_interpreter(self):
+        procs = {
+            1: (0, "zsh"),
+            2: (1, f"node /usr/lib/node_modules/@openai/codex/bin/codex.js resume -m gpt-x {SID}"),
+        }
+        harness, words = self.a.agent_process([1, 2], procs)
+        self.assertEqual(harness, "codex")
+        self.assertEqual(self.a.argv_session(harness, words), SID)
+        self.assertEqual(self.a.resume_argv(harness, "X", words), ["codex", "resume", "-m", "gpt-x", "X"])
+
+    def test_interpreter_running_something_else_is_not_an_agent(self):
+        procs = {1: (0, "python3 /home/u/.tmux/vtabs.py - render")}
+        self.assertEqual(self.a.agent_process([1], procs), (None, []))
+
+    def test_agent_elsewhere_with_the_id_in_argv_counts_as_running(self):
+        procs = {7: (1, f"codex resume {SID}")}  # e.g. in another tmux server
+        with mock.patch.object(self.a, "process_table", return_value=procs), \
+                mock.patch.object(self.a, "collect", return_value=[]), \
+                mock.patch.object(self.a, "claude_sessions", return_value={}), \
+                mock.patch.object(self.a, "other_servers_sessions", return_value=set()):
+            self.assertIn(SID, self.a.running_now()[0])
+
+    def test_resume_keeps_the_flags_that_matter(self):
+        words = ["claude", "--dangerously-skip-permissions", "--model", "opus", "first prompt"]
+        self.assertEqual(
+            self.a.resume_argv("claude", SID, words),
+            ["claude", "--dangerously-skip-permissions", "--model", "opus", "--resume", SID],
+        )
+        self.assertEqual(self.a.resume_argv("agy", SID, ["agy", "-i", "hi"]), ["agy", "--resume", SID])
+
+
+class AgentSessionOptionTests(TmuxServerTest):
+    def run_hook(self, state, payload):
+        env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        env.update(AGY_TITLE="/nonexistent", VTABS="/nonexistent", AGENT_ASK="/nonexistent",
+                   TMUX=f"{self.sock},0,0", TMUX_PANE=self.pane)
+        subprocess.run([str(HOOK), state], input=payload, capture_output=True, text=True, env=env)
+
+    def session(self):
+        return self.tmux("display", "-p", "-t", self.pane, "#{@agent-session}").strip()
+
+    def test_recorded_at_turn_end_and_cleared_on_session_end(self):
+        self.run_hook("working", json.dumps({"session_id": SID}))
+        self.assertEqual(self.session(), "")  # not on every tool call
+        self.run_hook("done", json.dumps({"session_id": SID}))
+        self.assertEqual(self.session(), SID)
+        self.run_hook("clear", json.dumps({"session_id": SID}))
+        self.assertEqual(self.session(), "")
+
+    def test_agy_root_conversation(self):
+        self.run_hook("idle", json.dumps({"conversationId": "c1", "rootConversationId": "c1"}))
+        self.assertEqual(self.session(), "c1")
+
+
+class SaveAndResumeTests(TmuxServerTest):
+    def setUp(self):
+        super().setUp()
+        self.a = load()
+        self.a.HOME = os.path.join(self.tmp, "home")
+        Path(self.a.HOME, ".claude/projects/p").mkdir(parents=True)
+        Path(self.a.HOME, ".claude/projects/p", f"{SID}.jsonl").write_text("{}\n")
+        env = mock.patch.dict(os.environ, {"TMUX": f"{self.sock},0,0"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.res = os.path.join(self.tmp, "res")
+        os.makedirs(self.res)
+        self.tmux("set", "-g", "@resurrect-dir", self.res)
+
+    def save(self, _label):
+        time.sleep(1.05)  # maps are named by the second
+        self.a.cmd_save(None)
+        return json.loads(Path(self.res, "last-agents").read_text())
+
+    def test_died_session_is_carried_with_its_flags_then_expires(self):
+        # The agent is gone (the pane runs sh) but never ran SessionEnd.
+        self.tmux("set", "-p", "-t", self.pane, "@agent-session", SID)
+        alive = {"session_id": SID, "harness": "claude", "resume": ["claude", "--model", "opus", "--resume", SID]}
+        Path(self.res, "agents_0.json").write_text(json.dumps(
+            {"server_pid": self.a.server_info()[0], "server_start": self.a.server_info()[1], "panes": [alive]}))
+        Path(self.res, "last-agents").symlink_to("agents_0.json")
+        # Another live tmux server's save in between repoints last-agents.
+        Path(self.res, "agents_00.json").write_text(json.dumps({"server_pid": 1, "server_start": self.a.server_info()[1], "panes": []}))
+        Path(self.res, "last-agents").unlink()
+        Path(self.res, "last-agents").symlink_to("agents_00.json")
+        entry, = self.save("1")["panes"]
+        self.assertEqual((entry["source"], entry["resume"]), ("died", alive["resume"]))
+        # Named by this server, so a concurrent save by another can't overwrite it.
+        self.assertTrue(os.readlink(Path(self.res, "last-agents")).endswith(f"_{self.a.server_info()[0]}.json"))
+        # A day later it expires, and the pane forgets it.
+        entry["died_at"] -= self.a.RESTORE_WINDOW + 1
+        newest = Path(self.res, "last-agents").resolve()
+        doc = json.loads(newest.read_text())
+        newest.write_text(json.dumps({**doc, "panes": [entry]}))
+        self.assertEqual(self.save("2")["panes"], [])
+        self.assertEqual(self.tmux("display", "-p", "-t", self.pane, "#{@agent-session}").strip(), "")
+        self.assertEqual(self.save("3")["panes"], [])
+
+    def test_resume_types_into_the_recorded_pane(self):
+        mark = os.path.join(self.tmp, "resumed")
+        pid, start = self.a.server_info()
+        doc = {"saved_at": int(time.time()), "server_pid": pid, "server_start": start, "panes": [{
+            "target": "elsewhere:9.9", "pane_id": self.pane, "harness": "claude", "session_id": SID,
+            "cwd": self.tmp, "resume": ["touch", mark],
+        }]}
+        path = os.path.join(self.tmp, "map.json")
+        Path(path).write_text(json.dumps(doc))
+        args = types.SimpleNamespace(file=path, latest=False, only=None, apply=True,
+                                     stagger=0, max_load=1e9)
+        with mock.patch.object(self.a, "answer_trust_prompt", return_value=False):
+            self.a.cmd_resume(args)
+        for _ in range(50):
+            if os.path.exists(mark):
+                break
+            time.sleep(0.1)
+        self.assertTrue(os.path.exists(mark))
+
+    def test_session_in_another_tmux_server_counts_as_running(self):
+        other = os.path.join(self.tmp, "other")  # same socket directory
+        subprocess.run(["tmux", "-S", other, "-f", "/dev/null", "new-session", "-d", "sh"], check=True)
+        self.addCleanup(subprocess.run, ["tmux", "-S", other, "kill-server"], capture_output=True)
+        subprocess.run(["tmux", "-S", other, "set", "-p", "@agent-session", "codex-elsewhere"], check=True)
+        self.assertIn("codex-elsewhere", self.a.running_now()[0])
+
+    def test_latest_prefers_this_servers_map(self):
+        pid, start = self.a.server_info()
+        Path(self.res, "agents_1.json").write_text(json.dumps({"server_pid": pid, "server_start": start, "panes": []}))
+        Path(self.res, "agents_2.json").write_text(json.dumps({"server_pid": 1, "server_start": start, "panes": []}))
+        args = types.SimpleNamespace(file=None, latest=True)
+        self.assertEqual(os.path.basename(self.a.load_map(args)[0]), "agents_1.json")
+
+    def test_restore_source_skips_a_live_servers_map(self):
+        pid, start = self.a.server_info()
+        before = start - 60
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        # Both saved before this server started: one by a dead server (the
+        # restore source), a newer one by a tmux server that still runs.
+        Path(self.res, "agents_1.json").write_text(json.dumps(
+            {"server_pid": dead.pid, "server_start": before, "saved_at": before + 1, "panes": []}))
+        live_tmux = subprocess.run(["ps", "-o", "pid=", "-p", str(pid)], capture_output=True, text=True)
+        self.assertTrue(live_tmux.stdout.strip())
+        Path(self.res, "agents_2.json").write_text(json.dumps(
+            {"server_pid": pid, "server_start": start, "saved_at": before + 2, "panes": []}))
+        # The same pid with another start time is a predecessor that died
+        # (pid reuse), not a live server: that map is the restore source.
+        Path(self.res, "agents_3.json").write_text(json.dumps(
+            {"server_pid": pid, "server_start": before - 3600, "saved_at": before + 3, "panes": []}))
+        args = types.SimpleNamespace(file=None, latest=False)
+        self.assertEqual(os.path.basename(self.a.load_map(args)[0]), "agents_3.json")
+        Path(self.res, "agents_3.json").unlink()
+        self.assertEqual(os.path.basename(self.a.load_map(args)[0]), "agents_1.json")
+
+    def test_only_another_live_servers_map_is_never_chosen(self):
+        pid, start = self.a.server_info()
+        Path(self.res, "agents_1.json").write_text(json.dumps(
+            {"server_pid": pid, "server_start": start - 60, "saved_at": start + 5, "panes": []}))
+        for latest in (False, True):
+            with self.assertRaises(SystemExit):
+                self.a.load_map(types.SimpleNamespace(file=None, latest=latest))
+
+    def test_restored_pane_must_still_be_in_the_saved_directory(self):
+        target = self.tmux("display", "-p", "-t", self.pane, "#{session_name}:#{window_index}.#{pane_index}").strip()
+        e = {"target": target, "pane_id": "%999", "harness": "claude", "session_id": SID,
+             "cwd": self.tmp, "pane_cwd": "/somewhere/else", "resume": ["true"]}
+        e["dest"] = e["target"]  # another server's map: by position
+        why = self.a.blocker(e, *self.a.current_state())
+        self.assertTrue(why and why.startswith("pane moved?"), why)
+
+
+if __name__ == "__main__":
+    unittest.main()

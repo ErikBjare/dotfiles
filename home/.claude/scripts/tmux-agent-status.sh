@@ -54,6 +54,19 @@ if [ "$state" = "done" ]; then
 fi
 set -- "$state"
 
+# @agent-session: which session runs here, for the pane -> session map that
+# ~/.tmux/agent-sessions.py saves with each tmux-resurrect save (resurrect
+# restores agent panes as shells; tmux-resume-agents resumes them). Claude
+# Code and Codex send session_id, agy its root conversationId. Set at session
+# start and each turn's end, not on every tool call; a /clear or resume
+# brings a new id with its SessionStart.
+case "$1" in
+idle | done | waiting | blocked)
+    sid=$(json_field session_id)
+    [ -n "$sid" ] || sid=${root:-$conv}
+    [ -n "$sid" ] && tmux set-option -p -t "$TMUX_PANE" @agent-session "$sid" 2>/dev/null ;;
+esac
+
 # @agent-state-since: epoch of the last state *change*, kept across repeats
 # ("working" fires after every tool call); vtabs shows it as an age ("2m").
 # Same command as set_state() in ~/.tmux/agent-status.py.
@@ -67,7 +80,8 @@ case "$1" in
             set-option -pu -t "$TMUX_PANE" @cc-cost \; \
             set-option -pu -t "$TMUX_PANE" @cc-cache-exp \; \
             set-option -pu -t "$TMUX_PANE" @agent-refs \; \
-            set-option -pu -t "$TMUX_PANE" @agent-ask
+            set-option -pu -t "$TMUX_PANE" @agent-ask \; \
+            set-option -pu -t "$TMUX_PANE" @agent-session
         # ...and statusline.py's "already exported" cache for this pane, so
         # the next session in it exports even if its values are the same.
         rm -f "${TMPDIR:-/tmp}"/claude-statusline/tmux-*-"${TMUX_PANE#%}".json ;;

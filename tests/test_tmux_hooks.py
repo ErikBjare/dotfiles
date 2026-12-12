@@ -150,6 +150,26 @@ class AutosaveTests(TmuxServerTest):
             p.wait(timeout=5)
         self.assertEqual(list(Path(self.tmp).glob("tmux-autosave-*")), [])
 
+    def test_takes_the_claim_back_from_a_dead_holder(self):
+        # A racer that claimed late and was retired leaves its pid behind;
+        # the survivor must not exit over it, or no loop would be left.
+        fake_home = os.path.join(self.tmp, "home")
+        script = Path(fake_home, ".tmux/plugins/tmux-resurrect/scripts/save.sh")
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o755)
+        env = dict(os.environ, HOME=fake_home, TMPDIR=self.tmp)
+        proc = subprocess.Popen(["sh", str(AUTOSAVE), self.sock, "1"], env=env)
+        time.sleep(1.5)
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.tmux("set", "-g", "@autosave-pid", str(dead.pid))
+        time.sleep(2)
+        self.assertIsNone(proc.poll())
+        self.assertEqual(self.tmux("show", "-gqv", "@autosave-pid").strip(), str(proc.pid))
+        self.tmux("kill-server")
+        proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
