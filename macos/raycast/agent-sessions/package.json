@@ -1,0 +1,42 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "agent-sessions",
+  "title": "Agent Sessions",
+  "description": "Search the agent sessions (and other windows) in tmux, and jump to one",
+  "icon": "icon.png",
+  "author": "erikbjare",
+  "license": "MIT",
+  "categories": ["Developer Tools"],
+  "commands": [
+    {
+      "name": "search-agent-sessions",
+      "title": "Search Agent Sessions",
+      "subtitle": "tmux",
+      "description": "Fuzzy-find a Claude Code, agy, Codex or gptme session (or any tmux window) and jump to it",
+      "mode": "view"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "helper",
+      "title": "vtabs-sessions.sh",
+      "description": "Path to the helper that lists and jumps (vtabs, in the dotfiles repo)",
+      "type": "textfield",
+      "required": false,
+      "default": "~/.tmux/vtabs-sessions.sh"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "2.14.1",
+    "@raycast/utils": "2.3.3"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.5",
+    "@types/react": "19.3.0",
+    "typescript": "5.7.2"
+  },
+  "scripts": {
+    "build": "ray build -e dist",
+    "dev": "ray develop"
+  }
+}

@@ -1963,6 +1963,75 @@ class RefTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class SessionSearchTests(unittest.TestCase):
+    """vtabs.py sessions: the lookup behind Raycast, prefix + j and voice."""
+
+    def panes(self):
+        agent = lambda pid, wid, title, **kw: pane(  # noqa: E731
+            pane_id=pid, window_id=wid, window_index=wid[1:], pane_title=f"✳ {title}",
+            pane_current_command="claude", **kw)  # fmt: skip
+        return [
+            pane(pane_id="%0", sidebar=True),
+            agent("%1", "@1", "CI load optimization", state="done", since="900",
+                  pane_current_path="/home/u/gptme", **{"@agent-session": "s-1"}),
+            agent("%2", "@2", "Hogs script efficiency", state="working", since="950",
+                  pane_current_path="/home/u/goldfish", **{"@agent-refs": "o/goldfish#999:a:940"}),
+            pane(pane_id="%3", window_id="@3", window_index="3", pane_current_command="fish",
+                 pane_current_path="/home/u/notes"),
+        ]  # fmt: skip
+
+    def test_entries_list_agents_newest_first_then_windows(self):
+        rp = remote_pane(session_name="work", window_id="@5", pane_id="%5", pane_title="✳ Remote job",
+                         pane_current_command="claude", state="done", since="999")
+        remotes = {"$0:@3": {"host": "box", "conn": ("--", "box"), "session": "work",
+                             "panes": [rp, dict(rp, session_name="other", pane_id="%6")]}}  # fmt: skip
+        entries = vtabs.session_entries(self.panes(), remotes, 1000)
+        self.assertEqual([e["title"] for e in entries], ["Remote job", "Hogs script efficiency", "CI load optimization"])
+        self.assertEqual(entries[0]["where"], "box:work:1")
+        self.assertTrue(entries[0]["target"].startswith("remote|box|work|@5|"))
+        self.assertEqual(entries[2]["session_id"], "s-1")
+        self.assertEqual(entries[2]["repo"], "gptme")
+        self.assertIn("goldfish#999", entries[1]["keywords"])
+        with_windows = vtabs.session_entries(self.panes(), {}, 1000, windows_too=True)
+        self.assertEqual([(e["kind"], e["where"]) for e in with_windows][-1], ("window", "main:3"))
+        self.assertEqual(len(with_windows), 3)  # agent windows are not listed again
+
+    def test_search_scores_word_starts_and_refs(self):
+        entries = vtabs.session_entries(self.panes(), {}, 1000, windows_too=True)
+        # "ci" starts a word in "CI load", only sits inside "efficiency".
+        self.assertEqual([e["title"] for e in vtabs.search(entries, "ci")],
+                         ["CI load optimization", "Hogs script efficiency"])
+        self.assertEqual(vtabs.clear_winner(vtabs.search(entries, "ci"))["pane"], "%1")
+        self.assertEqual([e["pane"] for e in vtabs.search(entries, "goldfish#999")], ["%2"])
+        self.assertEqual([e["pane"] for e in vtabs.search(entries, "hogs goldfish")], ["%2"])
+        self.assertEqual(vtabs.search(entries, "hogs gptme"), [])  # every word must appear
+        self.assertEqual(len(vtabs.search(entries, "")), 3)
+        tie = vtabs.search(entries, "o")  # in both titles' words, nothing to prefer
+        self.assertIsNone(vtabs.clear_winner([dict(tie[0], score=4), dict(tie[1], score=4)]))
+
+    def test_jump_goes_to_a_clear_match_and_refuses_a_tie(self):
+        calls = []
+
+        def fake(*args, check=False):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(vtabs, "live_panes", return_value=self.panes()), \
+                patch.object(vtabs.Shared, "read", return_value={}), \
+                patch.object(vtabs, "tmux", fake), \
+                patch("builtins.print"):
+            vtabs.sessions("--query", "hogs", "--jump")
+            self.assertEqual(calls[-1], ("switch-client", "-t", "$0:@2", ";", "select-pane", "-t", "%2"))
+            calls.clear()
+            with self.assertRaises(SystemExit) as cm:
+                vtabs.sessions("--query", "claude", "--jump")
+            self.assertEqual(cm.exception.code, 4)
+            self.assertEqual(calls, [])
+            with self.assertRaises(SystemExit) as cm:
+                vtabs.sessions("--query", "nothing-like-this", "--jump")
+            self.assertEqual(cm.exception.code, 1)
+
+
 class ServerTests(unittest.TestCase):
     def setUp(self):
         # A stuck test must fail loudly, not stall the suite (and CI) for good.
