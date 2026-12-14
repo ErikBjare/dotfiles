@@ -1994,6 +1994,13 @@ class SessionSearchTests(unittest.TestCase):
         with_windows = vtabs.session_entries(self.panes(), {}, 1000, windows_too=True)
         self.assertEqual([(e["kind"], e["where"]) for e in with_windows][-1], ("window", "main:3"))
         self.assertEqual(len(with_windows), 3)  # agent windows are not listed again
+        # A plain window whose sidebar has focus is still listed, by a real pane.
+        focused_sidebar = self.panes() + [
+            pane(pane_id="%7", window_id="@4", window_index="4", sidebar=True),
+            pane(pane_id="%8", window_id="@4", window_index="4", pane_active="0", pane_current_command="vim"),
+        ]
+        last = vtabs.session_entries(focused_sidebar, {}, 1000, windows_too=True)[-1]
+        self.assertEqual((last["where"], last["pane"]), ("main:4", "%8"))
 
     def test_search_scores_word_starts_and_refs(self):
         entries = vtabs.session_entries(self.panes(), {}, 1000, windows_too=True)

@@ -4453,11 +4453,13 @@ def session_entries(panes, remotes, now, windows_too=False):
                 add(p, remote_target(info["host"], p, local), info["host"])
     out.sort(key=lambda e: e["since"], reverse=True)
     if windows_too:
-        seen = set(agent_windows)
+        # A window's active pane, or its first real one while its sidebar has focus.
+        reps = {}
         for p in panes:
-            if p["sidebar"] or p["pane_active"] != "1" or key(p) in seen:
-                continue
-            seen.add(key(p))
+            if not p["sidebar"] and key(p) not in agent_windows:
+                if key(p) not in reps or (p["pane_active"] == "1" and reps[key(p)]["pane_active"] != "1"):
+                    reps[key(p)] = p
+        for p in reps.values():
             path = p.get("pane_current_path", "")
             out.append({
                 "kind": "window", "target": key(p), "pane": p["pane_id"], "host": "",
