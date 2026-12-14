@@ -2031,8 +2031,24 @@ class SessionSearchTests(unittest.TestCase):
         self.assertEqual([e["pane"] for e in vtabs.search(entries, "hogs goldfish")], ["%2"])
         self.assertEqual(vtabs.search(entries, "hogs gptme"), [])  # every word must appear
         self.assertEqual(len(vtabs.search(entries, "")), 3)
-        tie = vtabs.search(entries, "o")  # in both titles' words, nothing to prefer
-        self.assertIsNone(vtabs.clear_winner([dict(tie[0], score=4), dict(tie[1], score=4)]))
+        tie = vtabs.search(entries, "claude")  # the harness of both: nothing to prefer
+        self.assertEqual(tie[0]["score"], tie[1]["score"])
+        self.assertIsNone(vtabs.clear_winner(tie))
+
+    def test_jump_to_a_remote_checks_the_window_still_shows_it(self):
+        rp = remote_pane(session_name="work", window_id="@5", pane_id="%5")
+        target = vtabs.remote_target("box", rp, "$0:@3")
+        live = {"$0:@3": {"host": "box", "conn": ("--", "box"), "session": "work", "pane": "%3"}}
+        with patch.object(vtabs, "remote_select") as select, \
+                patch.object(vtabs, "tmux", return_value=subprocess.CompletedProcess([], 0, "", "")) as tmux:
+            for remotes in ({}, {"$0:@3": dict(live["$0:@3"], lost=True, conn=None)},
+                            {"$0:@3": dict(live["$0:@3"], host="other")},
+                            {"$0:@3": dict(live["$0:@3"], session="ops")}):
+                self.assertEqual(vtabs.jump_to(target, "%5", remotes).returncode, 1, remotes)
+            select.assert_not_called()
+            tmux.assert_not_called()
+            self.assertEqual(vtabs.jump_to(target, "%5", live).returncode, 0)
+            select.assert_called_once_with(target, ("--", "box"), "%5")
 
     def test_jump_goes_to_a_clear_match_and_refuses_a_tie(self):
         calls = []

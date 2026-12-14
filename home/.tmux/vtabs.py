@@ -4361,10 +4361,14 @@ def jump_to(target, pane_id, remotes):
     remote_target(): the remote pane, and locally the ssh pane showing it.
     Returns tmux's CompletedProcess."""
     if target.startswith("remote|"):
-        local = parse_remote_target(target)[3]
+        host, session, _, local = parse_remote_target(target)
         info = remotes.get(local)
-        if not info:
+        # The ssh window may have disconnected or moved on since the target
+        # was listed (Raycast keeps its list): select only what it still shows.
+        if not info or info.get("lost") or not info.get("conn"):
             return subprocess.CompletedProcess([], 1, "", "remote window is gone")
+        if (info.get("host"), info.get("session")) != (host, session):
+            return subprocess.CompletedProcess([], 1, "", f"that window now shows {info.get('host')}, not {host}:{session}")
         remote_select(target, info["conn"], pane_id)
         ssh_pane = info.get("pane")
         return tmux("switch-client", "-t", local, *([";", "select-pane", "-t", ssh_pane] if ssh_pane else []))
