@@ -1991,6 +1991,11 @@ class SessionSearchTests(unittest.TestCase):
         self.assertEqual(entries[2]["session_id"], "s-1")
         self.assertEqual(entries[2]["repo"], "gptme")
         self.assertIn("goldfish#999", entries[1]["keywords"])
+        # State left by an agent that exited without SessionEnd: a shell, not a session.
+        ghost = pane(pane_id="%9", window_id="@9", window_index="9", pane_current_command="fish",
+                     state="done", since="999")
+        self.assertNotIn("%9", [e["pane"] for e in vtabs.session_entries([ghost], {}, 1000)])
+        self.assertEqual([e["kind"] for e in vtabs.session_entries([ghost], {}, 1000, windows_too=True)], ["window"])
         with_windows = vtabs.session_entries(self.panes(), {}, 1000, windows_too=True)
         self.assertEqual([(e["kind"], e["where"]) for e in with_windows][-1], ("window", "main:3"))
         self.assertEqual(len(with_windows), 3)  # agent windows are not listed again

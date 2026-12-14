@@ -4414,8 +4414,10 @@ def session_entries(panes, remotes, now, windows_too=False):
     agent_windows = set()
 
     def add(p, target, host):
+        # A running harness only: @agent-state outlives an agent that exited
+        # without SessionEnd (agy, a crash), and the pane is a shell again.
         name = harness(p)
-        if p["sidebar"] or not (name or p.get("@agent-state")):
+        if p["sidebar"] or not name:
             return
         if not host:
             agent_windows.add(p["window_id"])

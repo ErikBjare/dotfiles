@@ -36,7 +36,7 @@ fi
 
 out=$(python3 "$here/vtabs.py" "$socket" find "$ref")
 status=$?
-if [ $status -eq 2 ]; then  # not a PR/issue: search session titles, repos, hosts
+if [ $status -eq 2 ] && [ -n "$1" ]; then  # typed words, not a PR/issue: search sessions
     out=$(python3 "$here/vtabs.py" "$socket" sessions --query "$ref" --jump)
     status=$?
 fi
