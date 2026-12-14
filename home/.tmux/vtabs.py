@@ -94,6 +94,7 @@ automatically.
 SOCKET is the tmux socket path, or - to take it from $TMUX.
 """
 
+import contextlib
 import fcntl
 import fnmatch
 import functools
@@ -559,8 +560,38 @@ def harness(pane):
     return None
 
 
+# One hub pass draws every sidebar from the same snapshot, so what does not
+# depend on the sidebar is worked out once per pass (render_pass()), not once
+# per sidebar: 48 sidebars took ~120 ms a pass, mostly repeating this.
+_PASS_MEMO = None
+
+
+@contextlib.contextmanager
+def render_pass():
+    """Share window_info() and remote_elsewhere() across one pass's frames.
+    Keys are object ids; each entry holds its input, so no id is reused while
+    the memo lives. Callers get a copy of window_info() (they update() it)."""
+    global _PASS_MEMO
+    _PASS_MEMO = {}
+    try:
+        yield
+    finally:
+        _PASS_MEMO = None
+
+
 def window_info(panes):
     """Label, rolled-up state and extra pane count for one window."""
+    memo = _PASS_MEMO
+    if memo is None:
+        return _window_info(panes)
+    key = ("w",) + tuple(map(id, panes))
+    hit = memo.get(key)
+    if hit is None:
+        hit = memo[key] = (list(panes), _window_info(panes))
+    return dict(hit[1]) if hit[1] is not None else None
+
+
+def _window_info(panes):
     real = [p for p in panes if not p["sidebar"]]
     if not real:
         return None
@@ -831,6 +862,17 @@ def remote_rows(info, selected, idx_w, cols, now, local=""):
 
 
 def remote_elsewhere(remotes):
+    memo = _PASS_MEMO
+    if memo is None:
+        return _remote_elsewhere(remotes)
+    key = ("e", id(remotes))
+    hit = memo.get(key)
+    if hit is None:
+        hit = memo[key] = (remotes, _remote_elsewhere(remotes))
+    return hit[1]
+
+
+def _remote_elsewhere(remotes):
     """{label: {session: (windows, state)}} for remote sessions that no local
     ssh window shows, from the hosts' live polls.
 
@@ -3740,36 +3782,49 @@ def hub():
                     )
                     sig_changed = shared_sig != last_shared_sig
 
-                    for c in list(registered):
+                    # Sidebars on screen first, sent before the hidden ones
+                    # are drawn: a switch shows the new frame without waiting
+                    # for every other sidebar's repaint (~48 on a busy server).
+                    def pane_seen(c):
                         me = pane_by_id.get(c.pane_id)
-                        if me is None:
-                            continue
-                        c.bar.panes = panes
-                        c.bar.me = me
-                        c.bar.remotes = remotes_view
-                        c.bar.procs = procs_data
-                        cols, rows_h = c.bar.size()
-                        c.cols, c.rows = cols, rows_h
-                        wlines = wlines_for(cols)
-                        c.bar.widget = wlines
-                        vis = c.bar.visible()
-                        foc = c.bar.focused()
-                        me_key = (me["session_id"], me["window_id"], cols, rows_h, vis, foc)
-                        if c.last_frame is not None and not sig_changed and me_key == c.last_me_key:
-                            continue
-                        rows = build(
-                            panes, me, cols, rows_h, foc, now, remotes_view, wlines, procs_data,
-                            hidden=not vis,
-                        )
-                        c.bar.last_rows = rows
-                        frame = paint(rows, cols, foc)
-                        c.last_me_key = me_key
-                        if frame != c.last_frame:
-                            payload = ("\x1b[?2026h" + frame + "\x1b[?2026l").encode()
-                            c.last_frame = frame
-                            if not c.queue(payload):
-                                drop_client(c.fd)
+                        return bool(me) and me["window_active"] == "1" and me["session_attached"] != "0"
+
+                    ordered = sorted(registered, key=lambda c: not pane_seen(c))
+                    with render_pass():
+                        for i, c in enumerate(ordered):
+                            if i and pane_seen(ordered[i - 1]) and not pane_seen(c):
+                                for shown in ordered[:i]:
+                                    if shown.fd in clients and not shown.flush():
+                                        drop_client(shown.fd)
+                            me = pane_by_id.get(c.pane_id)
+                            if me is None or c.fd not in clients:
                                 continue
+                            c.bar.panes = panes
+                            c.bar.me = me
+                            c.bar.remotes = remotes_view
+                            c.bar.procs = procs_data
+                            cols, rows_h = c.bar.size()
+                            c.cols, c.rows = cols, rows_h
+                            wlines = wlines_for(cols)
+                            c.bar.widget = wlines
+                            vis = c.bar.visible()
+                            foc = c.bar.focused()
+                            me_key = (me["session_id"], me["window_id"], cols, rows_h, vis, foc)
+                            if c.last_frame is not None and not sig_changed and me_key == c.last_me_key:
+                                continue
+                            rows = build(
+                                panes, me, cols, rows_h, foc, now, remotes_view, wlines, procs_data,
+                                hidden=not vis,
+                            )
+                            c.bar.last_rows = rows
+                            frame = paint(rows, cols, foc)
+                            c.last_me_key = me_key
+                            if frame != c.last_frame:
+                                payload = ("\x1b[?2026h" + frame + "\x1b[?2026l").encode()
+                                c.last_frame = frame
+                                if not c.queue(payload):
+                                    drop_client(c.fd)
+                                    continue
                     last_shared_sig = shared_sig
                 except Exception:
                     note_error()

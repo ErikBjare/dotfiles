@@ -2667,6 +2667,42 @@ class StabilityAndPerfTests(unittest.TestCase):
             vtabs.shown_signature(local, make_remotes(False), [], {}, now=1000),
         )
 
+    def test_render_pass_draws_the_same_frames_and_hands_out_copies(self):
+        # Three sessions of four windows, each with a sidebar; too tall for 12
+        # rows, so other sessions fold. One ssh window shows a remote session.
+        panes = []
+        for s in range(3):
+            for w in range(4):
+                wid, sid = f"@{s * 10 + w}", f"${s}"
+                common = dict(session_id=sid, session_name=f"s{s}", window_id=wid,
+                              window_index=str(w + 1), window_active="1" if w == 0 else "0")
+                panes.append(pane(pane_id=f"%{s}{w}0", sidebar=True, **common))
+                panes.append(pane(pane_id=f"%{s}{w}1", pane_title=f"✳ task {s}{w}",
+                                  pane_current_command="ssh" if (s, w) == (0, 1) else "claude",
+                                  state="done" if w == 2 else "working", since="900", **common))
+        remotes = {
+            "$0:@1": {"host": "box", "conn": ("--", "box"), "session": "work", "panes": [
+                remote_pane(session_name="work", window_id="@5", pane_title="✳ Remote", state="done", since="1"),
+                remote_pane(session_name="ops", window_id="@6", pane_id="%6", pane_pid="6"),
+            ]},
+        }  # fmt: skip
+
+        def frames():
+            return [
+                vtabs.paint(vtabs.build(panes, me, 40, 12, False, 1000, remotes, None, None, hidden=hidden), 40, False)
+                for me in panes if me["sidebar"] for hidden in (False, True)
+            ]
+
+        plain = frames()
+        with vtabs.render_pass():
+            shared = frames()
+            first = vtabs.window_info(panes[:2])
+            first["label"] = "changed by a caller"
+            self.assertNotEqual(vtabs.window_info(panes[:2])["label"], "changed by a caller")
+        self.assertEqual(shared, plain)
+        self.assertIn("▸", "".join(plain))  # the case that lays out twice
+        self.assertIsNone(vtabs._PASS_MEMO)
+
     def test_toggle_off_dedups_linked_windows_and_batch_isolates_failures(self):
         calls = []
 
