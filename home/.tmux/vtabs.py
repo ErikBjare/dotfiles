@@ -4581,10 +4581,16 @@ def pick_session_fzf(matches, query, remotes):
     if not matches:
         print("no agent sessions")
         raise SystemExit(1)
-    lines = [f"{i}\t{session_line(e)}" for i, e in enumerate(matches)]
+    # Shown dim after each line, so fzf also matches what the line leaves out:
+    # repo, directory, every ref, window and host names (as --query does).
+    def extra(e):
+        words = [e["repo"], e["path"]] + [r["ref"] for r in e["refs"]] + e["keywords"]
+        return " ".join(dict.fromkeys(w for w in words if w))
+
+    lines = [f"{i}\t{session_line(e)}\t\x1b[2m{extra(e)}\x1b[0m" for i, e in enumerate(matches)]
     try:
         chosen = subprocess.run(
-            ["fzf", "--delimiter", "\t", "--with-nth", "2", "--no-sort", "--query", query,
+            ["fzf", "--ansi", "--delimiter", "\t", "--with-nth", "2..", "--no-sort", "--query", query,
              "--prompt", "agent session> ", "--height", "100%", "--reverse", "--no-preview"],
             input="\n".join(lines), stdout=subprocess.PIPE, text=True,
         ).stdout.strip()  # fmt: skip
