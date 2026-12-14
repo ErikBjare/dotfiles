@@ -41,7 +41,7 @@ if [ $status -eq 2 ] && [ -n "$1" ]; then  # typed words, not a PR/issue: search
     status=$?
 fi
 if [ $status -eq 0 ]; then
-    open -a Ghostty
+    open -a "${VTABS_TERMINAL_APP:-Ghostty}"
 fi
 echo "$out" | head -1
 exit $status
