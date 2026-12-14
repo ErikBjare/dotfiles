@@ -2035,6 +2035,17 @@ class SessionSearchTests(unittest.TestCase):
         self.assertEqual(tie[0]["score"], tie[1]["score"])
         self.assertIsNone(vtabs.clear_winner(tie))
 
+    def test_remote_gptme_is_listed_without_its_harness_tag(self):
+        # Remote polls carry FIELDS, which has no @agent-harness.
+        rp = remote_pane(session_name="work", window_id="@5", pane_id="%5", pane_title="gptme task",
+                         pane_current_command="Python", state="working", since="999")
+        remotes = {"$0:@3": {"host": "box", "conn": ("--", "box"), "session": "work", "panes": [rp]}}
+        entries = vtabs.session_entries([], remotes, 1000)
+        self.assertEqual([(e["pane"], e["harness"]) for e in entries], [("%5", "gptme")])
+        idle_python = dict(rp, **{"@agent-state": ""})
+        remotes["$0:@3"]["panes"] = [idle_python]
+        self.assertEqual(vtabs.session_entries([], remotes, 1000), [])
+
     def test_jump_to_a_remote_checks_the_window_still_shows_it(self):
         rp = remote_pane(session_name="work", window_id="@5", pane_id="%5")
         target = vtabs.remote_target("box", rp, "$0:@3")

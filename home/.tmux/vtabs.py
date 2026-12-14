@@ -4421,6 +4421,10 @@ def session_entries(panes, remotes, now, windows_too=False):
         # A running harness only: @agent-state outlives an agent that exited
         # without SessionEnd (agy, a crash), and the pane is a shell again.
         name = harness(p)
+        if not name and host and p.get("@agent-state") and GPTME_PROCESS.fullmatch(p["pane_current_command"]):
+            # Remote polls carry FIELDS only, not the @agent-harness tag: a
+            # Python process that reports a state there is gptme.
+            name = "gptme"
         if p["sidebar"] or not name:
             return
         if not host:
