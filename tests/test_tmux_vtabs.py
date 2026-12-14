@@ -1962,7 +1962,6 @@ class RefTests(unittest.TestCase):
         self.assertEqual([(p["window_id"], p["window_active"]) for p in panes], [("@1", "0"), ("@2", "1")])
 
 
-@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class SessionSearchTests(unittest.TestCase):
     """vtabs.py sessions: the lookup behind Raycast, prefix + j and voice."""
 
@@ -2032,6 +2031,7 @@ class SessionSearchTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 1)
 
 
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class ServerTests(unittest.TestCase):
     def setUp(self):
         # A stuck test must fail loudly, not stall the suite (and CI) for good.
