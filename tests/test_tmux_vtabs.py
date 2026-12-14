@@ -2002,6 +2002,20 @@ class SessionSearchTests(unittest.TestCase):
         last = vtabs.session_entries(focused_sidebar, {}, 1000, windows_too=True)[-1]
         self.assertEqual((last["where"], last["pane"]), ("main:4", "%8"))
 
+    def test_linked_windows_and_shared_remotes_are_listed_once(self):
+        panes = self.panes()
+        # The CI window linked into a second, unattached session.
+        panes.append(dict(panes[1], session_id="$1", session_name="other", session_attached="0"))
+        rp = remote_pane(session_name="work", window_id="@5", pane_id="%5", pane_pid="55",
+                         pane_title="✳ Remote job", pane_current_command="claude", state="done", since="999")
+        info = {"host": "box", "conn": ("--", "box"), "session": "work", "panes": [rp]}
+        remotes = {"$0:@3": info, "$0:@9": dict(info)}
+        entries = vtabs.session_entries(panes, remotes, 1000, windows_too=True)
+        self.assertEqual(sorted(e["pane"] for e in entries), ["%1", "%2", "%3", "%5"])
+        self.assertEqual(next(e for e in entries if e["pane"] == "%1")["where"], "main:1")  # the viewed session
+        self.assertEqual(vtabs.clear_winner(vtabs.search(entries, "remote job"))["pane"], "%5")
+        self.assertEqual(vtabs.clear_winner(vtabs.search(entries, "ci load"))["pane"], "%1")
+
     def test_search_scores_word_starts_and_refs(self):
         entries = vtabs.session_entries(self.panes(), {}, 1000, windows_too=True)
         # "ci" starts a word in "CI load", only sits inside "efficiency".

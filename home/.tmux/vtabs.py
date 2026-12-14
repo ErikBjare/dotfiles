@@ -69,7 +69,7 @@ you can jump to (title, harness, state, repo, refs, where), `--query TEXT`
 narrows it (every word must appear; title words count most), `--json` is for
 the Raycast "Search Agent Sessions" extension (macos/raycast/agent-sessions),
 `--jump` goes to the clear best match (vtabs-find.sh with words instead of a
-ref) and `--pick` chooses with fzf (prefix + / opens it in a popup).
+ref) and `--pick` chooses with fzf (prefix + j opens it in a popup).
 
 Bottom widget: the output of @vtabs-widget (a command; default vtabs-widget.py
 next to this file, "none" disables) fills otherwise empty rows. It gets the
@@ -4418,7 +4418,7 @@ def session_entries(panes, remotes, now, windows_too=False):
         if p["sidebar"] or not (name or p.get("@agent-state")):
             return
         if not host:
-            agent_windows.add(key(p))
+            agent_windows.add(p["window_id"])
         path = p.get("pane_current_path", "")
         refs = [{"ref": ref, "acted": acted, "when": when} for ref, acted, when in pane_refs(p)]
         since = p.get("@agent-state-since", "")
@@ -4443,23 +4443,37 @@ def session_entries(panes, remotes, now, windows_too=False):
             "keywords": [k for k in dict.fromkeys(keywords) if k],
         })  # fmt: skip
 
+    # One entry per pane: a linked window lists its panes once per session
+    # (the one being viewed wins, as in own_record()), and two ssh windows can
+    # show the same remote session (the first wins). A duplicate would tie
+    # with itself and stop --jump.
+    best = {}
     for p in panes:
+        rank = (p["session_attached"] != "0", p["window_active"] == "1")
+        if p["pane_id"] not in best or rank > best[p["pane_id"]][0]:
+            best[p["pane_id"]] = (rank, p)
+    for _, p in best.values():
         add(p, key(p), "")
+    shown = set()
     for local, info in (remotes or {}).items():
         if info.get("lost") or not info.get("panes"):
             continue
         for p in info["panes"]:
-            if p["session_name"] == info["session"]:
+            ident = (info["host"], p["pane_id"], p.get("pane_pid", ""))
+            if p["session_name"] == info["session"] and ident not in shown:
+                shown.add(ident)
                 add(p, remote_target(info["host"], p, local), info["host"])
     out.sort(key=lambda e: e["since"], reverse=True)
     if windows_too:
         # A window's active pane, or its first real one while its sidebar has focus.
+        # (A linked window once, by the session being viewed.)
         reps = {}
         for p in panes:
-            if not p["sidebar"] and key(p) not in agent_windows:
-                if key(p) not in reps or (p["pane_active"] == "1" and reps[key(p)]["pane_active"] != "1"):
-                    reps[key(p)] = p
-        for p in reps.values():
+            if not p["sidebar"] and p["window_id"] not in agent_windows:
+                rank = (p["pane_active"] == "1", p["session_attached"] != "0", p["window_active"] == "1")
+                if p["window_id"] not in reps or rank > reps[p["window_id"]][0]:
+                    reps[p["window_id"]] = (rank, p)
+        for _, p in reps.values():
             path = p.get("pane_current_path", "")
             out.append({
                 "kind": "window", "target": key(p), "pane": p["pane_id"], "host": "",
