@@ -64,6 +64,13 @@ then most recent; remote panes too, in the session their ssh window shows.
 vtabs-find.sh wraps it for Raycast (by default the active tab of the browser
 you were last in, from ActivityWatch: vtabs-find-url.py).
 
+Searching agent sessions: `vtabs.py SOCKET sessions` lists every agent session
+you can jump to (title, harness, state, repo, refs, where), `--query TEXT`
+narrows it (every word must appear; title words count most), `--json` is for
+the Raycast "Search Agent Sessions" extension (macos/raycast/agent-sessions),
+`--jump` goes to the clear best match (vtabs-find.sh with words instead of a
+ref) and `--pick` chooses with fzf (prefix + j opens it in a popup).
+
 Bottom widget: the output of @vtabs-widget (a command; default vtabs-widget.py
 next to this file, "none" disables) fills otherwise empty rows. It gets the
 sidebar's state as JSON on stdin and prints lines (SGR colours allowed), like
@@ -88,6 +95,8 @@ automatically.
     vtabs.py SOCKET seen              mark finished turns on focused clients seen
     vtabs.py SOCKET adopt [@WINDOW]   take that sidebar's width for all (drag end)
     vtabs.py SOCKET find REF [--list] go to the agent pane that touched a PR/issue
+    vtabs.py SOCKET sessions [--query TEXT] [--json|--jump|--pick]  agent sessions
+    vtabs.py SOCKET jump TARGET %PANE go to a session (as listed by sessions --json)
     vtabs.py SOCKET render            the sidebar program (execs thin pane client)
     vtabs.py SOCKET hub               the per-server hub daemon (auto-started)
 
@@ -186,7 +195,7 @@ FIELDS = (
     "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost @agent-refs @agent-ask"
 ).split()
 # Local panes only: remote polls (and their caches) keep FIELDS' layout.
-LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified"]
+LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified", "@agent-session"]
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
 # double-quoted. Anything looser would match e.g. "nvim vtabs.py", and
@@ -4389,6 +4398,38 @@ def find_matches(query, panes, remotes):
     return found
 
 
+def live_panes():
+    """snapshot() with wrapper-started agents found by our own ps scan, not the
+    sidebars' (fresh only while one is visible, and up to AGENTS_FRESH old):
+    they are found with sidebars hidden or off, and one that just exited is not."""
+    panes = snapshot(overlay=False)
+    try:
+        ps_text = subprocess.run(AGENTS_PS, capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        ps_text = ""  # tmux's own view still finds ordinary agent panes
+    apply_agents(panes, pane_agents(ps_text, {p["pane_pid"]: p["pane_id"] for p in panes if p.get("pane_pid")}))
+    return panes
+
+
+def jump_to(target, pane_id, remotes):
+    """Switch the tmux client to a local "$s:@w" target and pane, or to a
+    remote_target(): the remote pane, and locally the ssh pane showing it.
+    Returns tmux's CompletedProcess."""
+    if target.startswith("remote|"):
+        host, session, _, local = parse_remote_target(target)
+        info = remotes.get(local)
+        # The ssh window may have disconnected or moved on since the target
+        # was listed (Raycast keeps its list): select only what it still shows.
+        if not info or info.get("lost") or not info.get("conn"):
+            return subprocess.CompletedProcess([], 1, "", "remote window is gone")
+        if (info.get("host"), info.get("session")) != (host, session):
+            return subprocess.CompletedProcess([], 1, "", f"that window now shows {info.get('host')}, not {host}:{session}")
+        remote_select(target, info["conn"], pane_id)
+        ssh_pane = info.get("pane")
+        return tmux("switch-client", "-t", local, *([";", "select-pane", "-t", ssh_pane] if ssh_pane else []))
+    return tmux("switch-client", "-t", target, ";", "select-pane", "-t", pane_id)
+
+
 def find(text="", *flags):
     """Go to the pane whose agent session touched a PR/issue (vtabs-find.sh,
     Raycast). Prints what it found; exits 1 if nothing matched."""
@@ -4398,30 +4439,14 @@ def find(text="", *flags):
         raise SystemExit(2)
     now = int(time.time())
     remotes = Shared.read(now) or {}
-    # Our own scan (one ps), not the sidebars' (fresh only while one is visible,
-    # and up to AGENTS_FRESH old): wrapper-started agents are found with sidebars
-    # hidden or off, and one that just exited is not.
-    panes = snapshot(overlay=False)
-    try:
-        ps_text = subprocess.run(AGENTS_PS, capture_output=True, text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        ps_text = ""  # tmux's own view still finds ordinary agent panes
-    apply_agents(panes, pane_agents(ps_text, {p["pane_pid"]: p["pane_id"] for p in panes if p.get("pane_pid")}))
-    matches = find_matches(query, panes, remotes)
+    matches = find_matches(query, live_panes(), remotes)
     name = f"{query[1]}#{query[2]}"
     if not matches:
         print(f"no agent session has touched {name}")
         raise SystemExit(1)
     if "--list" not in flags:
         acted, when, p, target = matches[0]
-        if target.startswith("remote|"):
-            # The matched remote pane, and locally the ssh pane showing it.
-            local = parse_remote_target(target)[3]
-            remote_select(target, remotes[local]["conn"], p["pane_id"])
-            ssh_pane = remotes[local].get("pane")
-            done = tmux("switch-client", "-t", local, *([";", "select-pane", "-t", ssh_pane] if ssh_pane else []))
-        else:
-            done = tmux("switch-client", "-t", target, ";", "select-pane", "-t", p["pane_id"])
+        done = jump_to(target, p["pane_id"], remotes)
         if done.returncode:  # no client to switch, or the pane is gone
             print(f"found {name} but could not switch: {done.stderr.strip() or 'tmux failed'}")
             raise SystemExit(3)
@@ -4430,6 +4455,236 @@ def find(text="", *flags):
         ago = age(str(when), now)
         print(f"{where}{p['session_name']}:{p['window_index']} {pane_label(p)} "
               f"({'acted' if acted else 'viewed'} {'just now' if ago == 'now' else ago + ' ago'})")
+
+
+# ------------------------------------------------ agent session search
+#
+# One lookup for every front end: the Raycast "Search Agent Sessions" list
+# (it filters session_entries() itself), the tmux picker (sessions --pick)
+# and one-shot callers such as vtabs-find.sh or voice (sessions --query Q --jump).
+
+
+def session_entries(panes, remotes, now, windows_too=False):
+    """Every agent session we can jump to, as plain dicts: local agent panes,
+    and remote ones in the session their ssh window shows (one we can select).
+    Most recently changed first. `windows_too`: also every other local tmux
+    window, by its active pane ("kind": "window"), after the agents."""
+    out = []
+    agent_windows = set()
+
+    def add(p, target, host):
+        # A running harness only: @agent-state outlives an agent that exited
+        # without SessionEnd (agy, a crash), and the pane is a shell again.
+        name = harness(p)
+        if not name and host and p.get("@agent-state") and GPTME_PROCESS.fullmatch(p["pane_current_command"]):
+            # Remote polls carry FIELDS only, not the @agent-harness tag: a
+            # Python process that reports a state there is gptme.
+            name = "gptme"
+        if p["sidebar"] or not name:
+            return
+        if not host:
+            agent_windows.add(p["window_id"])
+        path = p.get("pane_current_path", "")
+        refs = [{"ref": ref, "acted": acted, "when": when} for ref, acted, when in pane_refs(p)]
+        since = p.get("@agent-state-since", "")
+        keywords = [os.path.basename(path), p["session_name"], p.get("window_name", ""), name or "", host]
+        for r in refs:
+            keywords += [r["ref"], r["ref"].split("/", 1)[-1], "#" + r["ref"].rsplit("#", 1)[-1]]
+        out.append({
+            "kind": "agent",
+            "target": target,
+            "pane": p["pane_id"],
+            "host": host,
+            "where": f"{host + ':' if host else ''}{p['session_name']}:{p['window_index']}",
+            "title": pane_label(p),
+            "harness": name or "",
+            "state": state_of(p) or "",
+            "since": int(since) if since.isdigit() else 0,
+            "age": age(since, now),
+            "path": path,
+            "repo": os.path.basename(path.rstrip("/")),
+            "session_id": p.get("@agent-session", ""),
+            "refs": refs,
+            "keywords": [k for k in dict.fromkeys(keywords) if k],
+        })  # fmt: skip
+
+    # One entry per pane: a linked window lists its panes once per session
+    # (the one being viewed wins, as in own_record()), and two ssh windows can
+    # show the same remote session (the first wins). A duplicate would tie
+    # with itself and stop --jump.
+    best = {}
+    for p in panes:
+        rank = (p["session_attached"] != "0", p["window_active"] == "1")
+        if p["pane_id"] not in best or rank > best[p["pane_id"]][0]:
+            best[p["pane_id"]] = (rank, p)
+    for _, p in best.values():
+        add(p, key(p), "")
+    shown = set()
+    for local, info in (remotes or {}).items():
+        if info.get("lost") or not info.get("panes"):
+            continue
+        for p in info["panes"]:
+            ident = (info["host"], p["pane_id"], p.get("pane_pid", ""))
+            if p["session_name"] == info["session"] and ident not in shown:
+                shown.add(ident)
+                add(p, remote_target(info["host"], p, local), info["host"])
+    out.sort(key=lambda e: e["since"], reverse=True)
+    if windows_too:
+        # A window's active pane, or its first real one while its sidebar has focus.
+        # (A linked window once, by the session being viewed.)
+        reps = {}
+        for p in panes:
+            if not p["sidebar"] and p["window_id"] not in agent_windows:
+                rank = (p["pane_active"] == "1", p["session_attached"] != "0", p["window_active"] == "1")
+                if p["window_id"] not in reps or rank > reps[p["window_id"]][0]:
+                    reps[p["window_id"]] = (rank, p)
+        for _, p in reps.values():
+            path = p.get("pane_current_path", "")
+            out.append({
+                "kind": "window", "target": key(p), "pane": p["pane_id"], "host": "",
+                "where": f"{p['session_name']}:{p['window_index']}", "title": pane_label(p),
+                "harness": "", "state": "", "since": 0, "age": "", "path": path,
+                "repo": os.path.basename(path.rstrip("/")), "session_id": "", "refs": [],
+                "keywords": [k for k in dict.fromkeys(
+                    [p["pane_current_command"], p["session_name"], p.get("window_name", "")]) if k],
+            })  # fmt: skip
+    return out
+
+
+# A query word scores by the best field it appears in: the title says what a
+# session is about, refs and the repo where, the rest only narrows.
+SEARCH_FIELDS = (("title", 4), ("refs", 3), ("repo", 2), ("path", 1), ("other", 1))
+
+
+def search_score(entry, query):
+    """How well `entry` matches `query` (0: not at all). A PR/issue query
+    matches sessions that touched it; otherwise every word must appear."""
+    ref = parse_ref(query)
+    if ref:
+        hits = [r for r in entry["refs"] if ref_matches(ref, r["ref"])]
+        return max((3 if r["acted"] else 2) for r in hits) * 4 if hits else 0
+    fields = {
+        "title": entry["title"],
+        "refs": " ".join(r["ref"] for r in entry["refs"]),
+        "repo": entry["repo"],
+        "path": entry["path"],
+        "other": " ".join([entry["where"], entry["harness"], entry["state"]] + entry["keywords"]),
+    }
+    fields = {k: v.lower() for k, v in fields.items()}
+    total = 0
+    for word in query.lower().split():
+        # A word start counts double: "ci" is about "CI load", not "efficiency".
+        start = re.compile(r"(?<![a-z0-9])" + re.escape(word))
+        best = max(
+            (w * (2 if start.search(fields[name]) else 1) for name, w in SEARCH_FIELDS if word in fields[name]),
+            default=0,
+        )
+        if not best:
+            return 0
+        total += best
+    return total
+
+
+def search(entries, query):
+    """Entries matching `query`, best first (then most recent)."""
+    scored = [(search_score(e, query), e) for e in entries] if query.strip() else [(1, e) for e in entries]
+    scored = [(s, e) for s, e in scored if s]
+    scored.sort(key=lambda m: (m[0], m[1]["kind"] == "agent", m[1]["since"]), reverse=True)
+    return [dict(e, score=s) for s, e in scored]
+
+
+def clear_winner(matches):
+    """The one match a one-shot caller may jump to without asking."""
+    if len(matches) == 1 or (len(matches) > 1 and matches[0]["score"] > matches[1]["score"]):
+        return matches[0]
+    return None
+
+
+def session_line(e):
+    if e["kind"] == "window":
+        return f"{e['where']}  {e['title']}  [{e['keywords'][0] if e['keywords'] else 'window'}]"
+    state = f" {e['state']}" + (f" {e['age']}" if e["age"] else "") if e["state"] else ""
+    refs = " ".join(r["ref"].split("/", 1)[-1] for r in e["refs"] if r["acted"])[:60]
+    return f"{e['where']}  {e['title']}  [{e['harness'] or '?'}{state}]" + (f"  {refs}" if refs else "")
+
+
+def sessions(*args):
+    """List agent sessions; see the section comment. Flags:
+    --json           machine-readable entries (with "score" when querying)
+    --all            other tmux windows too, after the agent sessions
+    --query TEXT     only sessions matching TEXT (words or a PR/issue)
+    --jump           go to the clear best match; exit 4 when several tie
+    --pick           choose with fzf (the tmux popup), then go there
+    Exit 1 when nothing matches, 3 when tmux could not switch."""
+    args = list(args)
+    query = ""
+    if "--query" in args:
+        i = args.index("--query")
+        query = " ".join(args[i + 1 : i + 2])
+    now = int(time.time())
+    remotes = Shared.read(now) or {}
+    matches = search(session_entries(live_panes(), remotes, now, "--all" in args), query)
+    if "--pick" in args:
+        return pick_session_fzf(matches, query, remotes)
+    if "--json" in args and "--jump" not in args:
+        print(json.dumps(matches))
+        return
+    if not matches:
+        print(f"no agent session matches {query!r}" if query else "no agent sessions")
+        raise SystemExit(1)
+    if "--jump" in args:
+        best = clear_winner(matches)
+        if best is None:
+            print(f"{len(matches)} sessions match: " + " · ".join(e["title"] for e in matches[:4]))
+            raise SystemExit(4)
+        done = jump_to(best["target"], best["pane"], remotes)
+        if done.returncode:
+            print(f"found {best['title']} but could not switch: {done.stderr.strip() or 'tmux failed'}")
+            raise SystemExit(3)
+        print(session_line(best))
+        return
+    for e in matches:
+        print(session_line(e))
+
+
+def jump(target="", pane_id="", *_):
+    """Go to a session_entries() target and pane (Raycast's Enter)."""
+    if not target or not pane_id:
+        raise SystemExit("usage: jump TARGET PANE")
+    done = jump_to(target, pane_id, Shared.read(int(time.time())) or {})
+    if done.returncode:
+        print(done.stderr.strip() or "tmux failed")
+        raise SystemExit(3)
+
+
+def pick_session_fzf(matches, query, remotes):
+    """fzf over the sessions (tmux popup: vtabs.conf), then jump."""
+    if not matches:
+        print("no agent sessions")
+        raise SystemExit(1)
+    # Shown dim after each line, so fzf also matches what the line leaves out:
+    # repo, directory, every ref, window and host names (as --query does).
+    def extra(e):
+        words = [e["repo"], e["path"]] + [r["ref"] for r in e["refs"]] + e["keywords"]
+        return " ".join(dict.fromkeys(w for w in words if w))
+
+    lines = [f"{i}\t{session_line(e)}\t\x1b[2m{extra(e)}\x1b[0m" for i, e in enumerate(matches)]
+    try:
+        chosen = subprocess.run(
+            ["fzf", "--ansi", "--delimiter", "\t", "--with-nth", "2..", "--no-sort", "--query", query,
+             "--prompt", "agent session> ", "--height", "100%", "--reverse", "--no-preview"],
+            input="\n".join(lines), stdout=subprocess.PIPE, text=True,
+        ).stdout.strip()  # fmt: skip
+    except OSError:
+        print("fzf not found")
+        raise SystemExit(1)
+    if not chosen:
+        return
+    e = matches[int(chosen.split("\t", 1)[0])]
+    done = jump_to(e["target"], e["pane"], remotes)
+    if done.returncode:
+        print(done.stderr.strip() or "tmux failed")
+        raise SystemExit(3)
 
 
 def adopt(target=None, mouse_x=None):
@@ -4469,13 +4724,15 @@ def main(argv):
         "seen": seen,
         "adopt": adopt,
         "find": find,
+        "sessions": sessions,
+        "jump": jump,
         "render": render,
         "hub": hub,
         "procs": procs,
     }
     if command not in commands:
         raise SystemExit(__doc__)
-    if command in ("render", "procs", "hub", "find"):  # sidebar, hub, scan, and find's output
+    if command in ("render", "procs", "hub", "find", "sessions", "jump"):  # sidebar, hub, scan, and find's output
         commands[command](*args)
         return
     # Everything else runs from hooks and key bindings (run-shell -b): tmux
