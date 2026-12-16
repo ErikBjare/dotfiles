@@ -1715,6 +1715,159 @@ class WidgetTests(unittest.TestCase):
         self.assertEqual(plain, ["7d 80% · 2 sessions $9 · 1 working"])  # AW unreachable: no AW line  # fmt: skip
 
 
+def agent_window(i, title, state, since, **kw):
+    """An agent pane in window @i, not the one shown."""
+    return pane(window_id=f"@{i}", window_index=str(i), pane_id=f"%{i}", window_active="0",
+                pane_title=f"✳ {title}", pane_current_command="claude", state=state,
+                since=str(since), **kw)  # fmt: skip
+
+
+class RecentStripTests(unittest.TestCase):
+    def setUp(self):
+        # Real time: state_of() reads the clock (a long "waiting" is done).
+        self.NOW = int(time.time())
+        patch.object(vtabs, "_opt_cache", {}).start()
+        self.addCleanup(patch.stopall)
+        self.side = pane(pane_id="%0", sidebar=True)
+        self.me = pane(pane_id="%1", pane_title="✳ Here", pane_current_command="claude",
+                       state="done", since=str(self.NOW - 5))  # fmt: skip
+
+    def build(self, *others, rows=30, cols=32, **kw):
+        return vtabs.build([self.side, self.me, *others], self.side, cols, rows, now=self.NOW, **kw)
+
+    def strip(self, rows):
+        lines = text(rows)
+        at = next((i for i, line in enumerate(lines) if line.startswith(" recent ─")), None)
+        return [] if at is None else lines[at + 1 :]
+
+    def test_fresh_ended_windows_newest_first_at_the_bottom(self):
+        now = self.NOW
+        others = [
+            agent_window(2, "Seen a bit ago", "done", now - 300, seen=str(now - 300)),
+            agent_window(3, "Asks you", "done", now - 40, **{"@agent-ask": str(now - 40)}),
+            agent_window(4, "Just finished", "done", now - 10),
+            agent_window(5, "Blocked", "blocked", now - 500),
+            agent_window(6, "Errored", "error", now - 200),
+            agent_window(7, "Too old", "done", now - vtabs.RECENT_FRESH),
+            agent_window(8, "Busy", "working", now - 1),
+            agent_window(9, "Background", "waiting", now - 1),
+            agent_window(10, "Idle", "idle", now - 1),
+        ]
+        rows = self.build(*others)
+        self.assertEqual(len(rows), 30)
+        strip = self.strip(rows)
+        # At most RECENT_MAX, newest first; the window shown here is not news.
+        self.assertEqual(strip, [
+            "  ✳ Just finished         now +",
+            "  ✳ Asks you              now ?",
+            "  ✳ Errored                3m x",
+            "  ✳ Seen a bit ago         5m +",
+            "  ✳ Blocked                8m !",
+        ])  # fmt: skip
+        self.assertEqual(rows[-1][0][-1], ("!", "1;38;5;221"))
+        # Seen stays dim, as in its window row.
+        seen = next(r for r in rows if "Seen a bit ago" in "".join(t for t, _ in r[0]) and r[1] and rows.index(r) > 20)
+        self.assertEqual(seen[0][-1], ("+", "1;38;5;242"))
+        # Clickable like the window rows: same targets.
+        self.assertEqual([r[1] for r in rows[-5:]], ["$0:@4", "$0:@3", "$0:@6", "$0:@2", "$0:@5"])
+        self.assertTrue(all(not r[2] for r in rows[-6:]))  # never the selection
+
+    def test_nothing_fresh_takes_no_rows(self):
+        old = agent_window(2, "Old", "done", self.NOW - 4000)
+        busy = agent_window(3, "Busy", "working", self.NOW - 10)
+        lines = text(self.build(old, busy))
+        self.assertEqual(len(lines), 4)  # header + 3 windows, no padding
+        self.assertFalse(any("recent" in line for line in lines))
+        # The only fresh window is this one: nothing elsewhere happened.
+        self.assertEqual(len(text(self.build())), 2)
+
+    def test_strip_size_follows_what_is_fresh_and_the_height(self):
+        others = [agent_window(i, f"T{i}", "done", self.NOW - i) for i in range(2, 9)]
+        self.assertEqual(len(self.strip(self.build(*others[:2]))), 2)
+        self.assertEqual(len(self.strip(self.build(*others))), vtabs.RECENT_MAX)
+        # A short sidebar: at most a third of it, the list keeps the rest.
+        rows = self.build(*others, rows=12)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(len(self.strip(rows)), 3)
+        self.assertEqual(self.strip(self.build(*others, rows=5)), [])
+        # Focused: the key hint stays last, below the strip.
+        lines = text(self.build(*others, focused=True))
+        self.assertTrue(lines[-1].startswith(" ↑↓ switch"))
+        self.assertTrue(lines[-2].startswith("  ✳ T"))
+
+    def test_widget_sits_above_the_strip(self):
+        fresh = agent_window(2, "Fresh", "done", self.NOW - 30)
+        lines = text(self.build(fresh, rows=12, widget=[[("w1", "")]]))
+        self.assertEqual(lines[-3:], ["w1", " recent ───────────────────────", "  ✳ Fresh                 now +"])
+
+    def test_option_sets_or_disables_freshness(self):
+        fresh = agent_window(2, "Two minutes", "done", self.NOW - 120)
+        self.assertEqual(len(self.strip(self.build(fresh))), 1)
+        vtabs._opt_cache["@vtabs-recent"] = "60"
+        self.assertEqual(self.strip(self.build(fresh)), [])
+        vtabs._opt_cache["@vtabs-recent"] = "0"
+        self.assertEqual(self.strip(self.build(agent_window(2, "x", "done", self.NOW - 1))), [])
+
+    def test_signature_changes_when_an_entry_goes_stale(self):
+        # A limit that is not whole minutes: the age text alone would not
+        # change when the entry drops out, so hidden frames would keep it.
+        vtabs._opt_cache["@vtabs-recent"] = "90"
+        a = agent_window(2, "A", "done", 1000)
+        sig = lambda now: vtabs.shown_signature([a], {}, [], {}, now)  # noqa: E731
+        self.assertEqual(age_now := vtabs.age("1000", 1089), vtabs.age("1000", 1090))
+        self.assertTrue(age_now)
+        self.assertNotEqual(sig(1089), sig(1090))
+        r = remote_pane(session_name="work", window_id="@5", state="done", since="1000")
+        local = pane(pane_current_command="ssh")
+        view = {key(local): {"host": "box", "session": "work", "panes": [r]}}
+        rsig = lambda now: vtabs.shown_signature([local], view, [], {}, now)  # noqa: E731
+        self.assertNotEqual(rsig(1089), rsig(1090))
+
+    def test_remote_windows_listed_one_by_one(self):
+        now = self.NOW
+        ssh = pane(window_id="@2", window_index="2", pane_id="%2", window_active="0",
+                   pane_current_command="ssh")  # fmt: skip
+        ssh2 = pane(window_id="@3", window_index="3", pane_id="%3", window_active="0",
+                    pane_current_command="ssh")  # fmt: skip
+        rpanes = [
+            remote_pane(session_name="work", window_id="@5", window_index="1", pane_id="%5",
+                        pane_title="✳ Remote done", pane_current_command="claude",
+                        state="done", since=str(now - 60)),
+            remote_pane(session_name="work", window_id="@6", window_index="2", pane_id="%6",
+                        window_active="0", pane_title="✳ Remote asks", pane_current_command="claude",
+                        state="done", since=str(now - 20), **{"@agent-ask": str(now - 20)}),
+            remote_pane(session_name="other", window_id="@7", pane_id="%7",
+                        state="done", since=str(now - 10)),
+        ]  # fmt: skip
+        info = {"host": "box", "conn": ("--", "box"), "session": "work", "panes": rpanes}
+        # Two windows into one host session: each remote window once.
+        remotes = {key(ssh): info, key(ssh2): dict(info)}
+        rows = self.build(ssh, ssh2, remotes=remotes)
+        self.assertEqual(self.strip(rows), ["  ✳ Remote asks           now ?", "  ✳ Remote done            1m +"])
+        self.assertEqual(rows[-2][1], f"remote|box|work|@6|{key(ssh)}")
+        # Inside the ssh window: the remote window it shows is the one here.
+        side = pane(window_id="@2", window_index="2", pane_id="%9", window_active="0", sidebar=True)
+        rows = vtabs.build([side, ssh], side, 32, 30, now=now, remotes={key(ssh): info})
+        self.assertEqual(self.strip(rows), ["  ✳ Remote asks           now ?"])
+
+    def test_click_on_strip_row_switches_to_that_window(self):
+        bar = vtabs.Sidebar("%0")
+        now = int(time.time())
+        bar.panes = [
+            pane(pane_id="%0", sidebar=True, pane_height="30"), pane(pane_id="%1"),
+            agent_window(2, "Fresh", "done", now - 5),
+        ]
+        bar.me = bar.panes[0]
+        tmux = patch.object(vtabs, "tmux").start()
+        tmux.return_value.returncode = 0
+        rows = vtabs.build(bar.panes, bar.me, 32, 30, focused=True)
+        y = len(rows) - 1  # the strip's one entry, above the key hint
+        self.assertEqual(rows[y - 1][1], "$0:@2")
+        bar.keys(f"\x1b[<0;5;{y}M".encode())
+        calls = [c.args for c in tmux.call_args_list]
+        self.assertEqual(calls[-1][:3], ("switch-client", "-t", "$0:@2"))
+
+
 class InputTests(unittest.TestCase):
     def setUp(self):
         self.bar = vtabs.Sidebar("%0")
@@ -2710,7 +2863,7 @@ class StabilityAndPerfTests(unittest.TestCase):
 
     def test_batched_options_use_one_tmux_call(self):
         calls = []
-        values = vtabs.SEP.join(("my-widget", "15", "900", "work main", "72", "12345", "on", ""))
+        values = vtabs.SEP.join(("my-widget", "15", "900", "120", "work main", "72", "12345", "on", ""))
 
         def fake(*args, check=False):
             calls.append(args)
@@ -2725,6 +2878,8 @@ class StabilityAndPerfTests(unittest.TestCase):
             self.assertEqual(vtabs.cached_option("@vtabs-widget"), "my-widget")
             self.assertEqual(vtabs.cached_option("@vtabs-widget-interval"), "15")
             self.assertEqual(vtabs.cached_option("@vtabs-waiting-max"), "900")
+            self.assertEqual(vtabs.cached_option("@vtabs-recent"), "120")
+            self.assertEqual(vtabs.recent_fresh(), 120)
             self.assertEqual(vtabs.cached_option("@vtabs-session-order"), "work main")
             self.assertEqual(vtabs.cached_option("@cc-7d"), "72")
             self.assertEqual(vtabs.cached_option("@cc-7d-reset"), "12345")
