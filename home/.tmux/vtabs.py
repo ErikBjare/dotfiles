@@ -537,7 +537,11 @@ def transcript_title(path):
             if size < done:
                 done, title = 0, ""
             f.seek(done)
-            for line in f.read().splitlines():
+            data = f.read()
+            # Only whole lines: a record still being written is read next time.
+            complete = data[: data.rfind(b"\n") + 1]
+            size = done + len(complete)
+            for line in complete.splitlines():
                 if b'"custom-title"' not in line and b'"ai-title"' not in line:
                     continue
                 try:

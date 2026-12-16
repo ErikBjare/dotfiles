@@ -231,12 +231,12 @@ def classify_paths(paths: list[str], scratch: str) -> tuple[list[str], list[str]
             if g("rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
                 problems.append(f"{top.replace(HOME, '~')} (not a git worktree)")
                 continue
-            dirty = g("status", "--porcelain", "--untracked-files=no").stdout.strip()
+            dirty = g("status", "--porcelain", "--untracked-files=normal").stdout.strip()  # untracked files stay behind too
             branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
             remote = g("remote", "get-url", "origin").stdout.strip()
             ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"
             if dirty or ahead != "0":
-                problems.append(f"{top.replace(HOME, '~')} ({'uncommitted changes' if dirty else 'commits not pushed'})")
+                problems.append(f"{top.replace(HOME, '~')} ({'uncommitted or untracked files' if dirty else 'commits not pushed'})")
             else:
                 worktrees.append(f"{top.replace(HOME, '~')} = branch {branch} of {remote}")
             continue
@@ -389,7 +389,7 @@ def move(args) -> None:
     ssh(args.host, f"tmux -L {SOCK} send-keys -t ={name}: -l {shlex.quote(note(rcwd, args.host, worktrees, scratch, rscratch))}\n"
                    f"sleep 0.5; tmux -L {SOCK} send-keys -t ={name}: Enter")
     print("waiting for the moved session to reply (a cold resume re-reads the whole context)...")
-    reply = wait_reply(args.host, rt, before)
+    reply = wait_reply(args.host, rt, before, args.reply_timeout)
     if not reply:
         die(f"no reply within {args.reply_timeout}s; local session left running, remote one too. "
             f"Inspect: ssh -t {args.host} tmux -L {SOCK} attach -t {name}")

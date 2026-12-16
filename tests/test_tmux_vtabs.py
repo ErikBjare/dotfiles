@@ -3319,6 +3319,16 @@ class TranscriptTitleTests(unittest.TestCase):
             f.write(json.dumps({"type": "ai-title", "aiTitle": "Later AI title"}) + "\n")
         self.assertEqual(self.label("claude"), "Renamed by Erik")
 
+    def test_a_half_written_record_is_read_once_complete(self):
+        self.assertEqual(self.label("claude"), "Privacy filter regex gaps")
+        record = json.dumps({"type": "custom-title", "customTitle": "Renamed mid-write"}) + "\n"
+        with open(self.transcript, "a") as f:
+            f.write(record[:20])
+        self.assertEqual(self.label("claude"), "Privacy filter regex gaps")
+        with open(self.transcript, "a") as f:
+            f.write(record[20:])
+        self.assertEqual(self.label("claude"), "Renamed mid-write")
+
     def test_real_titles_and_other_panes_are_left_alone(self):
         self.assertEqual(self.label("✳ Wiki facts extraction depth"), "Wiki facts extraction depth")
         self.assertEqual(self.label("claude --resume", cmd="vim"), "claude --resume")
