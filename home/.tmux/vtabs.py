@@ -833,17 +833,23 @@ def recent_strip(sessions, remotes, me, cols, now, budget):
             found.append(win)
 
     here = key(me)
+    # The remote window shown here, if this is an ssh window: left out of
+    # every view of that host, also another ssh window into the same session.
+    if here in remotes:
+        info = remotes[here]
+        active = remote_active(info)
+        if active:
+            done.add((info["host"], info["session"], active))
     for _, wins in sessions.values():
         for win in wins:
             if win.get("remote") == "live":  # its remote windows, one by one
                 info = remotes[win["id"]]
-                active = remote_active(info) if win["id"] == here else None
-                for rwid, rpanes in windows(info["panes"] or [], per_session=True).items():
+                for rpanes in windows(info["panes"] or [], per_session=True).values():
                     rinfo = window_info(rpanes)
                     first = rpanes[0]
-                    if rinfo and first["session_name"] == info["session"] and first["window_id"] != active:
+                    if rinfo and first["session_name"] == info["session"]:
                         rinfo.update(id=remote_target(info["host"], first, win["id"]))
-                        add(rinfo, (info["host"], rwid))
+                        add(rinfo, (info["host"], info["session"], first["window_id"]))
             elif win["id"] != here:
                 add(win, win["id"].rsplit(":", 1)[-1])
     if not found:

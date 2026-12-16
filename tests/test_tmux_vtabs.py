@@ -1849,6 +1849,16 @@ class RecentStripTests(unittest.TestCase):
         side = pane(window_id="@2", window_index="2", pane_id="%9", window_active="0", sidebar=True)
         rows = vtabs.build([side, ssh], side, 32, 30, now=now, remotes={key(ssh): info})
         self.assertEqual(self.strip(rows), ["  ✳ Remote asks           now ?"])
+        # Also while another ssh window shows the same session (the view
+        # processed after this one must not add it back).
+        for order in ((ssh2, ssh), (ssh, ssh2)):
+            rows = vtabs.build([side, *order], side, 32, 30, now=now, remotes=remotes)
+            self.assertEqual(self.strip(rows), ["  ✳ Remote asks           now ?"], order)
+        # Nothing else fresh: no strip at all, not the window shown here.
+        quiet = [rpanes[0], dict(rpanes[1], **{"@agent-state": "working"})]
+        two = {key(ssh): dict(info, panes=quiet), key(ssh2): dict(info, panes=quiet)}
+        lines = text(vtabs.build([side, ssh, ssh2], side, 32, 30, now=now, remotes=two))
+        self.assertFalse(any(line.startswith(" recent") for line in lines), lines)
 
     def test_click_on_strip_row_switches_to_that_window(self):
         bar = vtabs.Sidebar("%0")
