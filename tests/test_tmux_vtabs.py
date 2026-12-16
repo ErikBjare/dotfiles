@@ -3298,6 +3298,27 @@ class TaggedRemoteTests(unittest.TestCase):
         self.assertEqual(view[key(wrapped)]["host"], "erb-main3")
 
 
+class AgentUnderShellTests(unittest.TestCase):
+    def label(self, shell, title, state):
+        p = pane(pane_current_command=shell, pane_title=title, pane_current_path="/home/u/proj")
+        p["@agent-state"] = state
+        return vtabs.pane_label(p)
+
+    def test_running_agent_under_a_shell_shows_its_title(self):
+        for shell in ("fish", "zsh", "bash"):
+            self.assertEqual(self.label(shell, "✳ Ntfy alerts channel access", "done"), "Ntfy alerts channel access")
+            self.assertEqual(self.label(shell, "✦ Hill-Climb Agent Fleet Optimization", "idle"),
+                             "Hill-Climb Agent Fleet Optimization")
+            self.assertEqual(self.label(shell, "⠂ Busy one", "working"), "Busy one")
+
+    def test_a_title_the_agent_left_behind_does_not_count(self):
+        # bash/zsh keep an exited agent's title; SessionEnd has cleared @agent-state.
+        for shell in ("fish", "zsh", "bash"):
+            self.assertEqual(self.label(shell, "✳ Fix login bug", ""), "proj")
+            self.assertEqual(self.label(shell, "cd ~/Programming/activitywatch", "done"), "proj")
+            self.assertEqual(self.label(shell, "", ""), "proj")
+
+
 class TranscriptTitleTests(unittest.TestCase):
     """A claude pane still titled with its launch command gets its transcript's title."""
 

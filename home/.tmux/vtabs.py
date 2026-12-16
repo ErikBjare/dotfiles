@@ -466,7 +466,7 @@ def pane_label(pane):
     cmd = pane["pane_current_command"]
     where = os.path.basename(pane["pane_current_path"].rstrip("/")) or "/"
     tagged = not pane.get("remote") and remote_tag(pane) is not None  # a wrapper (session-move attach)
-    if cmd in SHELLS and not tagged:
+    if cmd in SHELLS and not tagged and not agent_under_shell(pane):
         return where  # a shell's title is usually stale (last command)
     title = pane["pane_title"].strip()
     if cmd == "claude" and not pane.get("remote") and LAUNCH_TITLE.match(re.sub(r"^[^\w@~/(\[]+", "", title)):
@@ -486,6 +486,17 @@ def pane_label(pane):
     return f"{cmd}:{where}"
 
 
+# An agent under a shell that did not exec it (`fish -c claude ...`) leaves the
+# pane reporting the shell, while its title starts with the agent's glyph:
+# Claude Code ✳ or a braille spinner, agy ✦, Codex ◎. The glyph alone can
+# outlive the agent (bash and zsh never retitle at their prompt), so it counts
+# only with a live @agent-state: SessionEnd clears that on exit, and
+# clear_stale() drops it from a pane left at a shell.
+AGENT_TITLE = re.compile("^[\u2733\u2726\u25ce\u2800-\u28ff]")
+
+
+def agent_under_shell(pane):
+    return bool(pane.get("@agent-state")) and bool(AGENT_TITLE.match(pane["pane_title"]))
 # A claude pane titled with its own command line: "claude", "claude --resume",
 # "claude --dangerously-skip-permissions 'h" (fish's title of the launch).
 LAUNCH_TITLE = re.compile(r"^claude(?:\s|$)")
