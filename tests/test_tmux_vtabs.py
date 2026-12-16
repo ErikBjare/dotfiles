@@ -3249,7 +3249,7 @@ class TaggedRemoteTests(unittest.TestCase):
         dead.wait()
         self.assertIsNone(vtabs.remote_tag({"@vtabs-remote": f"{self.TAG}|{dead.pid}"}))
         self.assertIsNone(vtabs.remote_tag({"@vtabs-remote": f"{self.TAG}|notapid"}))
-        stale = pane(pane_current_command="fish", pane_title="ssh erb-main3", pane_current_path="/home/u/proj")
+        stale = pane(pane_current_command="fish", pane_title="✳ old", pane_current_path="/home/u/proj")
         stale["@vtabs-remote"] = f"{self.TAG}|{dead.pid}"
         self.assertFalse(vtabs.is_remote_pane(stale))
         self.assertEqual(vtabs.pane_label(stale), "proj")  # a plain shell again
@@ -3299,16 +3299,24 @@ class TaggedRemoteTests(unittest.TestCase):
 
 
 class AgentUnderShellTests(unittest.TestCase):
-    def test_shell_pane_with_an_agent_title_shows_the_title(self):
-        for title, want in [
-            ("✳ Ntfy alerts channel access", "Ntfy alerts channel access"),
-            ("✦ Hill-Climb Agent Fleet Optimization", "Hill-Climb Agent Fleet Optimization"),
-            ("⠂ Busy one", "Busy one"),
-            ("cd ~/Programming/activitywatch", "proj"),  # fish's own title: stale, folder instead
-            ("", "proj"),
-        ]:
-            p = pane(pane_current_command="fish", pane_title=title, pane_current_path="/home/u/proj")
-            self.assertEqual(vtabs.pane_label(p), want, title)
+    def label(self, shell, title, state):
+        p = pane(pane_current_command=shell, pane_title=title, pane_current_path="/home/u/proj")
+        p["@agent-state"] = state
+        return vtabs.pane_label(p)
+
+    def test_running_agent_under_a_shell_shows_its_title(self):
+        for shell in ("fish", "zsh", "bash"):
+            self.assertEqual(self.label(shell, "✳ Ntfy alerts channel access", "done"), "Ntfy alerts channel access")
+            self.assertEqual(self.label(shell, "✦ Hill-Climb Agent Fleet Optimization", "idle"),
+                             "Hill-Climb Agent Fleet Optimization")
+            self.assertEqual(self.label(shell, "⠂ Busy one", "working"), "Busy one")
+
+    def test_a_title_the_agent_left_behind_does_not_count(self):
+        # bash/zsh keep an exited agent's title; SessionEnd has cleared @agent-state.
+        for shell in ("fish", "zsh", "bash"):
+            self.assertEqual(self.label(shell, "✳ Fix login bug", ""), "proj")
+            self.assertEqual(self.label(shell, "cd ~/Programming/activitywatch", "done"), "proj")
+            self.assertEqual(self.label(shell, "", ""), "proj")
 
 
 class TranscriptTitleTests(unittest.TestCase):
