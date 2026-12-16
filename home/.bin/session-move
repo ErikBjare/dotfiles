@@ -379,7 +379,8 @@ def move(args) -> None:
 
     # 2. start it there and tell it where it is
     conf = "~/.config/session-move/tmux.conf"
-    cmd = " ".join(shlex.quote(x) for x in [rclaude, *flags, "--resume", sid])
+    # exec: claude replaces the shell tmux starts it with, so the pane reports `claude`, not the shell.
+    cmd = "exec " + " ".join(shlex.quote(x) for x in [rclaude, *flags, "--resume", sid])
     ssh(args.host, f"""
         cat > {conf} <<'EOF'
 {REMOTE_TMUX_CONF}EOF
