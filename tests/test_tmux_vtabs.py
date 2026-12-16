@@ -3242,6 +3242,17 @@ class TaggedRemoteTests(unittest.TestCase):
         self.assertEqual(vtabs.remote_tag({"@vtabs-remote": "box||"})["conn"], ("--", "box"))
         for bad in ("", "box", "box|moved", "b;ox|moved|s", "box|mo ved|s", "a|b|c|d"):
             self.assertIsNone(vtabs.remote_tag({"@vtabs-remote": bad}), bad)
+        # The wrapper's pid: a tag it left behind (respawn-pane -k, crash) stops counting.
+        live = vtabs.remote_tag({"@vtabs-remote": f"{self.TAG}|{os.getpid()}"})
+        self.assertEqual(live["argv_session"], "ntfy-alerts-7373")
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.assertIsNone(vtabs.remote_tag({"@vtabs-remote": f"{self.TAG}|{dead.pid}"}))
+        self.assertIsNone(vtabs.remote_tag({"@vtabs-remote": f"{self.TAG}|notapid"}))
+        stale = pane(pane_current_command="fish", pane_title="✳ old", pane_current_path="/home/u/proj")
+        stale["@vtabs-remote"] = f"{self.TAG}|{dead.pid}"
+        self.assertFalse(vtabs.is_remote_pane(stale))
+        self.assertEqual(vtabs.pane_label(stale), "proj")  # a plain shell again
         # Its own cache: the moved server is not the host's default server.
         self.assertNotEqual(vtabs.conn_key("erb-main3", info["conn"]), vtabs.conn_key("erb-main3", ("--", "erb-main3")))
 
@@ -3278,7 +3289,10 @@ class TaggedRemoteTests(unittest.TestCase):
         with patch.object(vtabs.subprocess, "run", side_effect=AssertionError("no ps")):
             r.discover([wrapped])
         self.assertIn("70", r.hosts)
-        with patch.object(vtabs, "load_remote", return_value=(moved, [])), patch.object(vtabs, "tmux"):
+        # The tag names the session even when another one is the server's only attached client
+        # (this pane reconnecting after sleep): the attach heuristic must not win.
+        clients = [{"session": "degraded-tank-2109", "size": "32x20", "activity": 1}]
+        with patch.object(vtabs, "load_remote", return_value=(moved, clients)), patch.object(vtabs, "tmux"):
             view = r.view([wrapped], now=1000)
         self.assertEqual(view[key(wrapped)]["session"], "ntfy-alerts-7373")
         self.assertEqual(view[key(wrapped)]["host"], "erb-main3")

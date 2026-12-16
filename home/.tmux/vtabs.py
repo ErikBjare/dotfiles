@@ -116,6 +116,7 @@ import fnmatch
 import functools
 import hashlib
 import json
+import mmap
 import os
 import re
 import select
@@ -464,7 +465,7 @@ REMOTE_TITLE = (
 def pane_label(pane):
     cmd = pane["pane_current_command"]
     where = os.path.basename(pane["pane_current_path"].rstrip("/")) or "/"
-    tagged = bool(pane.get("@vtabs-remote"))  # a wrapper (session-move attach) shows a remote pane
+    tagged = not pane.get("remote") and remote_tag(pane) is not None  # a wrapper (session-move attach)
     if cmd in SHELLS and not tagged:
         return where  # a shell's title is usually stale (last command)
     title = pane["pane_title"].strip()
@@ -515,7 +516,7 @@ def _claude_session_id_of(pane_pid):
     pids = [pane_pid]
     try:
         pids += subprocess.run(
-            ["pgrep", "-P", pids[0]], capture_output=True, text=True, timeout=2
+            ["pgrep", "-P", pids[0]], capture_output=True, text=True, timeout=0.5
         ).stdout.split()
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -527,35 +528,49 @@ def _claude_session_id_of(pane_pid):
     return ""
 
 
+def _last_record(mm, kind, start, end):
+    """The last `{"type":"KIND",...}` line in mm[start:end], parsed, else None.
+    rfind on the mapping: no copy of the transcript, which can be hundreds of MB."""
+    needles = (b'"type":"' + kind + b'"', b'"type": "' + kind + b'"')  # compact (Claude) or spaced
+    while (i := max(mm.rfind(n, start, end) for n in needles)) >= 0:
+        nl = mm.rfind(b"\n", start, i)
+        s = nl + 1 if nl >= 0 else start
+        e = mm.find(b"\n", i, end)
+        try:
+            entry = json.loads(mm[s : e if e >= 0 else end])
+        except ValueError:
+            end = s
+            continue
+        if entry.get("type") == kind.decode():
+            return entry
+        end = s
+    return None
+
+
 def transcript_title(path):
-    """The last custom-title (a /rename) or ai-title in a Claude transcript.
-    Reads only what was appended since the last call."""
+    """The last custom-title (a /rename, which beats any ai-title) or else the
+    last ai-title in a Claude transcript. Searches only what was appended since
+    the last call, and only whole lines: a record still being written is read
+    next time."""
     done, title = _TRANSCRIPT_TITLES.get(path, (0, ""))
     try:
         with open(path, "rb") as f:
-            size = f.seek(0, 2)
+            size = os.fstat(f.fileno()).st_size
             if size < done:
                 done, title = 0, ""
-            f.seek(done)
-            data = f.read()
-            # Only whole lines: a record still being written is read next time.
-            complete = data[: data.rfind(b"\n") + 1]
-            size = done + len(complete)
-            for line in complete.splitlines():
-                if b'"custom-title"' not in line and b'"ai-title"' not in line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                kind = entry.get("type")
-                if kind == "custom-title" and entry.get("customTitle"):
-                    title = "=" + entry["customTitle"]  # a rename beats any later ai-title
-                elif kind == "ai-title" and entry.get("aiTitle") and not title.startswith("="):
-                    title = entry["aiTitle"]
-    except OSError:
+            if size > done:
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    end = mm.rfind(b"\n", done, size) + 1
+                    if end > done:
+                        if (rename := _last_record(mm, b"custom-title", done, end)) and rename.get("customTitle"):
+                            title = "=" + rename["customTitle"]
+                        elif not title.startswith("="):
+                            if (ai := _last_record(mm, b"ai-title", done, end)) and ai.get("aiTitle"):
+                                title = ai["aiTitle"]
+                        done = end
+    except (OSError, ValueError):
         return ""
-    _TRANSCRIPT_TITLES[path] = (size, title)
+    _TRANSCRIPT_TITLES[path] = (done, title)
     return title.removeprefix("=")
 
 
@@ -1748,27 +1763,43 @@ SSH_COMMANDS = {"ssh", "mosh-client", "autossh"}
 # A pane that shows a remote tmux through a wrapper (session-move attach: a
 # reconnect loop around `ssh -t HOST tmux -L moved attach -t =NAME`) reports the
 # wrapper's shell as its command, so it says where it points instead:
-# @vtabs-remote "HOST|SOCKET|SESSION" (SOCKET is tmux -L's name, empty for the default).
+# @vtabs-remote "HOST|SOCKET|SESSION|PID" (SOCKET is tmux -L's name, empty for
+# the default; PID is the wrapper's, so a tag it never cleared, e.g. after a
+# respawn-pane -k or a crash, stops counting once the wrapper is gone).
 # The socket rides in conn as one TMUX_SOCKET_ARG element that ssh_command()
 # turns into `tmux -L SOCKET` on the remote side (and conn_key() hashes).
 TMUX_SOCKET_ARG = "+tmux-socket="
 
 
 def remote_tag(pane):
-    """{host, conn, argv_session} from a pane's @vtabs-remote, else None."""
+    """{host, conn, argv_session} from a pane's live @vtabs-remote, else None."""
     parts = pane.get("@vtabs-remote", "").split("|")
-    if len(parts) != 3:
+    if len(parts) not in (3, 4):
         return None
-    host, sock, session = parts
+    host, sock, session = parts[:3]
     if not re.fullmatch(r"[\w.:@-]+", host) or not re.fullmatch(r"[\w.-]*", sock):
+        return None
+    if len(parts) == 4 and not _alive(parts[3]):
         return None
     conn = ((TMUX_SOCKET_ARG + sock,) if sock else ()) + ("--", host)
     return {"host": host.rsplit("@", 1)[-1], "conn": conn, "argv_session": session or None}
 
 
+def _alive(pid):
+    if not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass  # exists, not ours
+    return True
+
+
 def is_remote_pane(pane):
-    """A local pane showing another host: ssh/mosh running in it, or a tagged wrapper."""
-    return pane["pane_current_command"] in SSH_COMMANDS or bool(pane.get("@vtabs-remote"))
+    """A local pane showing another host: ssh/mosh running in it, or a live tagged wrapper."""
+    return pane["pane_current_command"] in SSH_COMMANDS or remote_tag(pane) is not None
 # ssh options that take a value (the destination is the first other argument).
 SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
 # The remote session a local ssh pane shows, from the title a remote tmux sets
@@ -2602,7 +2633,10 @@ class Remotes:
         for p, host, conn, ckey, remote, clients in live:
             if p["pane_id"] in resolved:
                 continue  # linked window: same pane listed in multiple sessions
-            sess = pick_session(
+            # A tag names its session outright: no title/size/attach guessing,
+            # which could pick another session on the same server.
+            tag = remote_tag(p)
+            sess = (tag or {}).get("argv_session") or pick_session(
                 p["pane_title"], remote, clients, f"{p['pane_width']}x{p['pane_height']}", strict=True
             )
             if sess:

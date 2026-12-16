@@ -17,7 +17,7 @@ What `session-move <pane>` does:
      the session where it is now and what's not available. Waits for its reply.
   5. Exits the local copy with /exit, then replaces the pane with an ssh attach loop that reconnects
      after sleep or network drops. When the remote session ends, the pane drops to a shell.
-     The loop tags its pane @vtabs-remote "host|moved|name", so vtabs shows the remote session
+     The loop tags its pane @vtabs-remote "host|moved|name|pid", so vtabs shows the remote session
      (and which host it is on) as a subtree, as it does for a plain `ssh -t host tmux attach`.
 
 The local transcript stays where it was, as the pre-move copy. State: ~/.local/state/session-move/.
@@ -34,6 +34,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -459,9 +460,17 @@ def attach(host: str, name: str) -> None:
     print(f"\033]2;{name}\033\\", end="", flush=True)
     # The pane's command is this wrapper (tmux reports its shell), not ssh: tell vtabs where it
     # points so it shows the remote session as a subtree under this window, like an ssh attach.
+    # Our pid rides along: vtabs ignores the tag once we are gone (respawn-pane -k, a crash).
     pane = os.environ.get("TMUX_PANE", "")
     if pane:
-        tm("set-option", "-p", "-t", pane, "@vtabs-remote", f"{host}|{SOCK}|{name}")
+        tm("set-option", "-p", "-t", pane, "@vtabs-remote", f"{host}|{SOCK}|{name}|{os.getpid()}")
+
+        def untag_and_exit(signum, _frame):
+            tm("set-option", "-pu", "-t", pane, "@vtabs-remote")
+            sys.exit(128 + signum)
+
+        signal.signal(signal.SIGHUP, untag_and_exit)
+        signal.signal(signal.SIGTERM, untag_and_exit)
     while True:
         try:
             rc = subprocess.call(["ssh", "-t", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
