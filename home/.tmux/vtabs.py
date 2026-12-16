@@ -202,7 +202,7 @@ FIELDS = (
     "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost @agent-refs @agent-ask"
 ).split()
 # Local panes only: remote polls (and their caches) keep FIELDS' layout.
-LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified", "@agent-session"]
+LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified", "@agent-session", "@vtabs-remote"]
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
 # double-quoted. Anything looser would match e.g. "nvim vtabs.py", and
@@ -464,10 +464,15 @@ REMOTE_TITLE = (
 def pane_label(pane):
     cmd = pane["pane_current_command"]
     where = os.path.basename(pane["pane_current_path"].rstrip("/")) or "/"
-    if cmd in SHELLS:
+    tagged = bool(pane.get("@vtabs-remote"))  # a wrapper (session-move attach) shows a remote pane
+    if cmd in SHELLS and not tagged:
         return where  # a shell's title is usually stale (last command)
     title = pane["pane_title"].strip()
-    if cmd in ("ssh", "mosh-client", "autossh", "et"):
+    if cmd == "claude" and not pane.get("remote") and LAUNCH_TITLE.match(re.sub(r"^[^\w@~/(\[]+", "", title)):
+        # The title fish set when it started claude; Claude Code never retitled
+        # this pane (seen on sessions days old). Its transcript has the title.
+        title = claude_transcript_title(pane) or title
+    if cmd in ("ssh", "mosh-client", "autossh", "et") or tagged:
         title = unmosh(title)
         for pattern in REMOTE_TITLE:
             if m := pattern.match(title):
@@ -478,6 +483,98 @@ def pane_label(pane):
     if title and title not in HOSTNAMES:
         return title
     return f"{cmd}:{where}"
+
+
+# A claude pane titled with its own command line: "claude", "claude --resume",
+# "claude --dangerously-skip-permissions 'h" (fish's title of the launch).
+LAUNCH_TITLE = re.compile(r"^claude(?:\s|$)")
+_TRANSCRIPT_TITLES = {}  # transcript path -> (bytes read, last title found)
+
+
+_SESSION_IDS = {}  # pane_pid -> (monotonic, session id): pane_label runs every render
+
+
+def claude_session_id(pane):
+    """The Claude Code session id of a local pane: the hook-set @agent-session,
+    else ~/.claude/sessions/<pid>.json of the pane's process or its child."""
+    if sid := pane.get("@agent-session", ""):
+        return sid
+    key = pane.get("pane_pid", "")
+    cached = _SESSION_IDS.get(key)
+    if cached and time.monotonic() - cached[0] < 60:
+        return cached[1]
+    if len(_SESSION_IDS) > 256:
+        _SESSION_IDS.clear()
+    sid = _claude_session_id_of(key)
+    _SESSION_IDS[key] = (time.monotonic(), sid)
+    return sid
+
+
+def _claude_session_id_of(pane_pid):
+    sessions = Path(os.path.expanduser("~/.claude/sessions"))
+    pids = [pane_pid]
+    try:
+        pids += subprocess.run(
+            ["pgrep", "-P", pids[0]], capture_output=True, text=True, timeout=2
+        ).stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for pid in pids:
+        try:
+            return json.loads((sessions / f"{pid}.json").read_text()).get("sessionId", "")
+        except (OSError, ValueError):
+            continue
+    return ""
+
+
+def transcript_title(path):
+    """The last custom-title (a /rename) or ai-title in a Claude transcript.
+    Reads only what was appended since the last call."""
+    done, title = _TRANSCRIPT_TITLES.get(path, (0, ""))
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            if size < done:
+                done, title = 0, ""
+            f.seek(done)
+            for line in f.read().splitlines():
+                if b'"custom-title"' not in line and b'"ai-title"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                kind = entry.get("type")
+                if kind == "custom-title" and entry.get("customTitle"):
+                    title = "=" + entry["customTitle"]  # a rename beats any later ai-title
+                elif kind == "ai-title" and entry.get("aiTitle") and not title.startswith("="):
+                    title = entry["aiTitle"]
+    except OSError:
+        return ""
+    _TRANSCRIPT_TITLES[path] = (size, title)
+    return title.removeprefix("=")
+
+
+_TRANSCRIPT_PATHS = {}  # session id -> (monotonic, transcript path or "" if not found yet)
+
+
+def _transcript_path(sid):
+    found_at, path = _TRANSCRIPT_PATHS.get(sid, (None, ""))
+    if found_at is None or (not path and time.monotonic() - found_at > 60):
+        hits = sorted(Path(os.path.expanduser("~/.claude/projects")).glob(f"*/{sid}.jsonl"))
+        path = str(hits[0]) if hits else ""
+        if len(_TRANSCRIPT_PATHS) > 256:
+            _TRANSCRIPT_PATHS.clear()
+        _TRANSCRIPT_PATHS[sid] = (time.monotonic(), path)
+    return path
+
+
+def claude_transcript_title(pane):
+    sid = claude_session_id(pane)
+    if not sid or not re.fullmatch(r"[\w-]+", sid):
+        return ""
+    path = _transcript_path(sid)
+    return transcript_title(path) if path else ""
 
 
 # "waiting" (turn over, own background work still running) becomes done after
@@ -1644,6 +1741,30 @@ REDISCOVER = 60  # seconds between re-reading which host each ssh pane is on
 # a prompt); screen changes after that mean the pane is being used again.
 LOST_SETTLE = 3
 SSH_COMMANDS = {"ssh", "mosh-client", "autossh"}
+# A pane that shows a remote tmux through a wrapper (session-move attach: a
+# reconnect loop around `ssh -t HOST tmux -L moved attach -t =NAME`) reports the
+# wrapper's shell as its command, so it says where it points instead:
+# @vtabs-remote "HOST|SOCKET|SESSION" (SOCKET is tmux -L's name, empty for the default).
+# The socket rides in conn as one TMUX_SOCKET_ARG element that ssh_command()
+# turns into `tmux -L SOCKET` on the remote side (and conn_key() hashes).
+TMUX_SOCKET_ARG = "+tmux-socket="
+
+
+def remote_tag(pane):
+    """{host, conn, argv_session} from a pane's @vtabs-remote, else None."""
+    parts = pane.get("@vtabs-remote", "").split("|")
+    if len(parts) != 3:
+        return None
+    host, sock, session = parts
+    if not re.fullmatch(r"[\w.:@-]+", host) or not re.fullmatch(r"[\w.-]*", sock):
+        return None
+    conn = ((TMUX_SOCKET_ARG + sock,) if sock else ()) + ("--", host)
+    return {"host": host.rsplit("@", 1)[-1], "conn": conn, "argv_session": session or None}
+
+
+def is_remote_pane(pane):
+    """A local pane showing another host: ssh/mosh running in it, or a tagged wrapper."""
+    return pane["pane_current_command"] in SSH_COMMANDS or bool(pane.get("@vtabs-remote"))
 # ssh options that take a value (the destination is the first other argument).
 SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
 # The remote session a local ssh pane shows, from the title a remote tmux sets
@@ -1926,6 +2047,11 @@ def ssh_target(argv):
 def ssh_command(conn, remote_cmd):
     """argv running remote_cmd over the pane's connection, through our own
     ControlMaster. Our -o options come first: ssh keeps the first value."""
+    sockets = [c[len(TMUX_SOCKET_ARG):] for c in conn if c.startswith(TMUX_SOCKET_ARG)]
+    if sockets:
+        conn = [c for c in conn if not c.startswith(TMUX_SOCKET_ARG)]
+        # Every tmux the remote command runs (poll: `tmux ... && tmux ...`) talks to that server.
+        remote_cmd = re.sub(r"(^|&& |; |\|\| )tmux ", rf"\1tmux -L {shlex.quote(sockets[0])} ", remote_cmd)
     directory = cache_dir()
     return [
         "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
@@ -1986,13 +2112,18 @@ def parse_remote_children(ps_text, panes):
 
 
 def remote_children(panes):
-    """{pane_pid: {host, conn, argv_session}} for ssh/mosh/autossh panes."""
-    if not any(p["pane_current_command"] in SSH_COMMANDS for p in panes):
-        return {}
-    out = subprocess.run(
-        ["ps", "-ax", "-o", "pid=,ppid=,command="], capture_output=True, text=True
-    ).stdout
-    return parse_remote_children(out, panes)
+    """{pane_pid: {host, conn, argv_session}} for ssh/mosh/autossh panes, and
+    for panes tagged @vtabs-remote (the tag wins: it names the socket too)."""
+    found = {}
+    if any(p["pane_current_command"] in SSH_COMMANDS for p in panes):
+        out = subprocess.run(
+            ["ps", "-ax", "-o", "pid=,ppid=,command="], capture_output=True, text=True
+        ).stdout
+        found = parse_remote_children(out, panes)
+    for p in panes:
+        if info := remote_tag(p):
+            found[p["pane_pid"]] = info
+    return found
 
 
 def ssh_children(panes):
@@ -2335,8 +2466,8 @@ class Remotes:
         sig = frozenset(
             (p["pane_pid"], p["pane_current_command"], _discover_title_key(p["pane_title"]))
             for p in panes
-            if p["pane_current_command"] in SSH_COMMANDS
-        )
+            if is_remote_pane(p)
+        ) | frozenset((p["pane_pid"], p.get("@vtabs-remote")) for p in panes if p.get("@vtabs-remote"))
         now = time.monotonic()
         if sig != self.sig or now - self.found_at > REDISCOVER:
             self.sig, self.found_at = sig, now
@@ -2455,12 +2586,12 @@ class Remotes:
             if p["sidebar"]:
                 continue
             target = self.hosts.get(p["pane_pid"])
-            if target and p["pane_current_command"] in SSH_COMMANDS:
+            if target and is_remote_pane(p):
                 host, conn = target
                 ckey = conn_key(host, conn)
                 remote, clients = load_remote(host, now, ckey, clients=True)
                 live.append((p, host, conn, ckey, remote, clients))
-            elif p.get("@vtabs-ssh") and p["pane_current_command"] not in SSH_COMMANDS:
+            elif p.get("@vtabs-ssh") and not is_remote_pane(p):
                 if lost := self.lost(p, now):
                     out.setdefault(key(p), lost)
         claimed, resolved = {}, {}
