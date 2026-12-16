@@ -1860,6 +1860,44 @@ class RecentStripTests(unittest.TestCase):
         lines = text(vtabs.build([side, ssh, ssh2], side, 32, 30, now=now, remotes=two))
         self.assertFalse(any(line.startswith(" recent") for line in lines), lines)
 
+    def test_linked_windows_by_window_not_by_target(self):
+        now = self.NOW
+        # The window shown here, linked into a second session.
+        linked_me = dict(self.me, session_id="$1", session_name="other", session_attached="0",
+                         window_index="4", state="done", since=str(now - 5))  # fmt: skip
+        mine = [self.side, self.me, linked_me]
+        mine[1] = dict(self.me, **{"@agent-state-since": str(now - 5)})
+        lines = text(vtabs.build(mine, self.side, 32, 30, now=now))
+        self.assertFalse(any(line.startswith(" recent") for line in lines), lines)  # no rows
+        # Another window, linked into both sessions: listed once.
+        fresh = agent_window(2, "Linked", "done", now - 30)
+        fresh2 = dict(fresh, session_id="$1", session_name="other", session_attached="0")
+        rows = vtabs.build([*mine, fresh, fresh2], self.side, 32, 30, now=now)
+        self.assertEqual(self.strip(rows), ["  ✳ Linked                now +"])
+
+    def test_remote_window_shown_here_through_an_alias(self):
+        # Two ssh windows into one server under two host names: the remote
+        # window shown here is the same window in both views.
+        now = self.NOW
+        ssh = pane(window_id="@2", window_index="2", pane_id="%2", window_active="0",
+                   pane_current_command="ssh")  # fmt: skip
+        alias = pane(window_id="@3", window_index="3", pane_id="%3", window_active="0",
+                     pane_current_command="ssh")  # fmt: skip
+        side = pane(window_id="@2", window_index="2", pane_id="%9", window_active="0", sidebar=True)
+        rpanes = [remote_pane(session_name="work", window_id="@5", pane_id="%5", pane_pid="505",
+                              pane_title="✳ Shown here", pane_current_command="claude",
+                              state="done", since=str(now - 20))]  # fmt: skip
+        remotes = {
+            key(ssh): {"host": "box", "conn": ("--", "box"), "session": "work", "panes": rpanes},
+            key(alias): {"host": "box-alias", "conn": ("--", "box-alias"), "session": "work",
+                         "panes": rpanes},
+        }  # fmt: skip
+        lines = text(vtabs.build([side, ssh, alias], side, 32, 30, now=now, remotes=remotes))
+        self.assertFalse(any(line.startswith(" recent") for line in lines), lines)
+        # From a local window, the remote window is listed once, not per alias.
+        rows = self.build(ssh, alias, remotes=remotes)
+        self.assertEqual(self.strip(rows), ["  ✳ Shown here            now +"])
+
     def test_click_on_strip_row_switches_to_that_window(self):
         bar = vtabs.Sidebar("%0")
         now = int(time.time())

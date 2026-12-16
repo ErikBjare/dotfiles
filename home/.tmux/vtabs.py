@@ -832,14 +832,23 @@ def recent_strip(sessions, remotes, me, cols, now, budget):
             done.add(uniq)
             found.append(win)
 
-    here = key(me)
-    # The remote window shown here, if this is an ssh window: left out of
-    # every view of that host, also another ssh window into the same session.
-    if here in remotes:
-        info = remotes[here]
-        active = remote_active(info)
-        if active:
-            done.add((info["host"], info["session"], active))
+    # Identities, never click targets: a window linked into two sessions has
+    # one target per session, and one remote server can be reached under two
+    # host names (aliases). Local: the window id. Remote: its window id and
+    # pane pids (unique per machine, as in remote_elsewhere), else the host.
+    def remote_id(info, wid):
+        pids = sorted({p["pane_pid"] for p in info["panes"] or []
+                       if p["window_id"] == wid and p.get("pane_pid")})  # fmt: skip
+        return ("remote", wid, tuple(pids) or info["host"])
+
+    # The window shown here is not news, in any session it is linked into;
+    # in an ssh window, that is the remote window it shows, in every view of it.
+    done.add(me["window_id"])
+    for target, info in remotes.items():
+        if target.rsplit(":", 1)[-1] == me["window_id"] and not info.get("lost") and info["panes"]:
+            active = remote_active(info)
+            if active:
+                done.add(remote_id(info, active))
     for _, wins in sessions.values():
         for win in wins:
             if win.get("remote") == "live":  # its remote windows, one by one
@@ -849,8 +858,8 @@ def recent_strip(sessions, remotes, me, cols, now, budget):
                     first = rpanes[0]
                     if rinfo and first["session_name"] == info["session"]:
                         rinfo.update(id=remote_target(info["host"], first, win["id"]))
-                        add(rinfo, (info["host"], info["session"], first["window_id"]))
-            elif win["id"] != here:
+                        add(rinfo, remote_id(info, first["window_id"]))
+            else:
                 add(win, win["id"].rsplit(":", 1)[-1])
     if not found:
         return []
