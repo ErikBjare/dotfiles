@@ -3346,7 +3346,9 @@ class TranscriptTitleTests(unittest.TestCase):
     def test_real_titles_and_other_panes_are_left_alone(self):
         self.assertEqual(self.label("✳ Wiki facts extraction depth"), "Wiki facts extraction depth")
         self.assertEqual(self.label("claude --resume", cmd="vim"), "claude --resume")
-        no_session = pane(pane_pid="1", pane_current_command="claude", pane_title="claude --resume")
+        gone = subprocess.Popen(["true"])  # a pid with no children and no sessions file
+        gone.wait()
+        no_session = pane(pane_pid=str(gone.pid), pane_current_command="claude", pane_title="claude --resume")
         self.assertEqual(vtabs.pane_label(no_session), "claude --resume")  # nothing better known
 
 
