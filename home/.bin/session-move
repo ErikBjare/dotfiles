@@ -463,8 +463,11 @@ def attach(host: str, name: str) -> None:
     if pane:
         tm("set-option", "-p", "-t", pane, "@vtabs-remote", f"{host}|{SOCK}|{name}")
     while True:
-        rc = subprocess.call(["ssh", "-t", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                              host, remote])
+        try:
+            rc = subprocess.call(["ssh", "-t", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                                  host, remote])
+        except KeyboardInterrupt:  # Ctrl-C while ssh is still connecting: stop, untag, drop to a shell
+            break
         if rc in (0, 42):
             print(f"\n[session-move] {name} on {host} has ended. This pane is a local shell now.")
             break
