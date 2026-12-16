@@ -1823,6 +1823,29 @@ class RecentStripTests(unittest.TestCase):
         rsig = lambda now: vtabs.shown_signature([local], view, [], {}, now)  # noqa: E731
         self.assertNotEqual(rsig(1089), rsig(1090))
 
+    def test_signature_changes_when_the_strip_reorders(self):
+        # A finished 30 s ago, B 10 s ago; A finishes another turn: same
+        # state, label and age ("now"), but A now comes first in the strip.
+        now = self.NOW
+
+        def sig(a_since, now=now):
+            a = agent_window(2, "A", "done", a_since)
+            b = agent_window(3, "B", "done", now - 10)
+            return vtabs.shown_signature([a, b], {}, [], {}, now)
+
+        self.assertEqual(vtabs.age(str(now - 30), now), vtabs.age(str(now - 1), now))
+        self.assertNotEqual(sig(now - 30), sig(now - 1))
+        # Outside the strip, the exact time is not part of it: no extra repaints.
+        old = vtabs.RECENT_FRESH + 3600
+        self.assertEqual(sig(now - old), sig(now - old - 5))
+        r = lambda since: remote_pane(session_name="work", window_id="@5", pane_pid="505",  # noqa: E731
+                                      state="done", since=str(since))
+        local = pane(pane_current_command="ssh")
+        rsig = lambda since: vtabs.shown_signature(  # noqa: E731
+            [local], {key(local): {"host": "box", "session": "work", "panes": [r(since)]}}, [], {}, now)
+        self.assertNotEqual(rsig(now - 30), rsig(now - 1))
+        self.assertEqual(rsig(now - old), rsig(now - old - 5))
+
     def test_remote_windows_listed_one_by_one(self):
         now = self.NOW
         ssh = pane(window_id="@2", window_index="2", pane_id="%2", window_active="0",

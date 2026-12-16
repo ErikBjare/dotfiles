@@ -2958,7 +2958,7 @@ def shown_signature(panes, remotes, widget, procs, now):
                 wid, first["session_name"], first["window_index"], first["window_bell_flag"],
                 info["label"], info["state"], info["extra"], info["harness"], info["ref"],
                 age(info["since"], now) if info["state"] else "",
-                is_recent(info["state"], info["since"], now, fresh),
+                recent_key(info["state"], info["since"], now, fresh),
             ))  # fmt: skip
     remote = {}
     for wid, info in sorted(remotes.items()):
@@ -2967,13 +2967,21 @@ def shown_signature(panes, remotes, widget, procs, now):
             (p["session_name"], p["window_id"], p["window_index"], p["window_active"],
              p.get("pane_active", ""), pane_label(p), state_of(p),
              age(p.get("@agent-state-since", ""), now), harness(p), shown_ref(p),
-             is_recent(state_of(p), p.get("@agent-state-since", ""), now, fresh))
+             recent_key(state_of(p), p.get("@agent-state-since", ""), now, fresh))
             for p in info.get("panes") or []
             if not p["sidebar"] and p["session_name"] == shown_sess
         ]  # fmt: skip
         remote[wid] = (info["host"], shown_sess, info.get("lost"), info.get("failed"), rows)
     elsewhere = remote_elsewhere(remotes)
     return json.dumps([wins, remote, elsewhere, widget, procs], sort_keys=True, default=str)
+
+
+def recent_key(state, since, now, fresh):
+    """A window's part in the recent strip, for shown_signature(): its exact
+    since while listed (the strip is ordered by it: a second finish within
+    the same age bucket reorders it), else nothing, so windows outside the
+    strip repaint no more often than before."""
+    return since if is_recent(state, since, now, fresh) else ""
 
 
 def wake_others(panes, own_window):
