@@ -834,12 +834,12 @@ def recent_strip(sessions, remotes, me, cols, now, budget):
 
     # Identities, never click targets: a window linked into two sessions has
     # one target per session, and one remote server can be reached under two
-    # host names (aliases). Local: the window id. Remote: its window id and
-    # pane pids (unique per machine, as in remote_elsewhere), else the host.
-    def remote_id(info, wid):
-        pids = sorted({p["pane_pid"] for p in info["panes"] or []
-                       if p["window_id"] == wid and p.get("pane_pid")})  # fmt: skip
-        return ("remote", wid, tuple(pids) or info["host"])
+    # host names (aliases). Local: the window id. Remote: its window id on
+    # its server, grouped as the tree groups them (remote_servers).
+    server = {t: i for i, (_, targets) in enumerate(remote_servers(remotes)) for t in targets}
+
+    def remote_id(target, wid):
+        return ("remote", server.get(target, target), wid)
 
     # The window shown here is not news, in any session it is linked into;
     # in an ssh window, that is the remote window it shows, in every view of it.
@@ -848,7 +848,7 @@ def recent_strip(sessions, remotes, me, cols, now, budget):
         if target.rsplit(":", 1)[-1] == me["window_id"] and not info.get("lost") and info["panes"]:
             active = remote_active(info)
             if active:
-                done.add(remote_id(info, active))
+                done.add(remote_id(target, active))
     for _, wins in sessions.values():
         for win in wins:
             if win.get("remote") == "live":  # its remote windows, one by one
@@ -858,7 +858,7 @@ def recent_strip(sessions, remotes, me, cols, now, budget):
                     first = rpanes[0]
                     if rinfo and first["session_name"] == info["session"]:
                         rinfo.update(id=remote_target(info["host"], first, win["id"]))
-                        add(rinfo, remote_id(info, first["window_id"]))
+                        add(rinfo, remote_id(win["id"], first["window_id"]))
             else:
                 add(win, win["id"].rsplit(":", 1)[-1])
     if not found:
@@ -974,34 +974,43 @@ def remote_elsewhere(remotes):
     return hit[1]
 
 
-def _remote_elsewhere(remotes):
-    """{label: {session: (windows, state)}} for remote sessions that no local
-    ssh window shows, from the hosts' live polls.
+def remote_servers(remotes):
+    """[(host, [local targets])]: the live polls in `remotes`, one group per
+    remote tmux server.
 
-    One group per remote tmux server. Polls that share a pane (its pid,
-    unique per machine, with pane id and session) are the same server,
-    however ssh was invoked (ssh box, ssh me@box, ssh -A box, any alias);
-    me@box and you@box running their own servers stay apart. The label is
-    the host, or the ssh destination when two servers share a host name.
+    Polls that share a pane (its pid, unique per machine, with pane id and
+    session) are the same server, however ssh was invoked (ssh box, ssh
+    me@box, ssh -A box, any alias); me@box and you@box running their own
+    servers stay apart. A group is named by its first poll's host.
     """
     def pane_keys(panes):
         return {(p["pane_pid"], p["pane_id"], p["session_name"]) for p in panes if p.get("pane_pid")}
 
-    servers = []  # [host, pane keys, polls]
-    for info in remotes.values():
+    servers = []  # [host, pane keys, targets]
+    for target, info in remotes.items():
         if info.get("lost") or not info["panes"]:
             continue
         pids = pane_keys(info["panes"])
-        group = [info["host"], pids, [info]]
+        group = [info["host"], pids, [target]]
         for other in [s for s in servers if s[1] & pids]:
             servers.remove(other)
             group[0] = other[0]  # named as first seen
             group[1] |= other[1]
             group[2] = other[2] + group[2]
         servers.append(group)
-    names = [host for host, _, _ in servers]
+    return [(host, targets) for host, _, targets in servers]
+
+
+def _remote_elsewhere(remotes):
+    """{label: {session: (windows, state)}} for remote sessions that no local
+    ssh window shows, from the hosts' live polls: one group per remote tmux
+    server (remote_servers). The label is the host, or the ssh destination
+    when two servers share a host name.
+    """
+    servers = [(host, [remotes[t] for t in targets]) for host, targets in remote_servers(remotes)]
+    names = [host for host, _ in servers]
     out = {}
-    for host, _, polls in servers:
+    for host, polls in servers:
         # A disconnected window's dim tree is stale and shows no state: its
         # session stays listed here, live.
         shown = {info["session"] for info in polls}

@@ -1831,16 +1831,17 @@ class RecentStripTests(unittest.TestCase):
                     pane_current_command="ssh")  # fmt: skip
         rpanes = [
             remote_pane(session_name="work", window_id="@5", window_index="1", pane_id="%5",
-                        pane_title="✳ Remote done", pane_current_command="claude",
+                        pane_pid="505", pane_title="✳ Remote done", pane_current_command="claude",
                         state="done", since=str(now - 60)),
             remote_pane(session_name="work", window_id="@6", window_index="2", pane_id="%6",
-                        window_active="0", pane_title="✳ Remote asks", pane_current_command="claude",
+                        pane_pid="506", window_active="0", pane_title="✳ Remote asks", pane_current_command="claude",
                         state="done", since=str(now - 20), **{"@agent-ask": str(now - 20)}),
-            remote_pane(session_name="other", window_id="@7", pane_id="%7",
+            remote_pane(session_name="other", window_id="@7", pane_id="%7", pane_pid="507",
                         state="done", since=str(now - 10)),
         ]  # fmt: skip
         info = {"host": "box", "conn": ("--", "box"), "session": "work", "panes": rpanes}
-        # Two windows into one host session: each remote window once.
+        # Two windows into one host session (one server: they share panes,
+        # as remote_servers groups them): each remote window once.
         remotes = {key(ssh): info, key(ssh2): dict(info)}
         rows = self.build(ssh, ssh2, remotes=remotes)
         self.assertEqual(self.strip(rows), ["  ✳ Remote asks           now ?", "  ✳ Remote done            1m +"])
@@ -1897,6 +1898,31 @@ class RecentStripTests(unittest.TestCase):
         # From a local window, the remote window is listed once, not per alias.
         rows = self.build(ssh, alias, remotes=remotes)
         self.assertEqual(self.strip(rows), ["  ✳ Shown here            now +"])
+
+    def test_same_window_and_pid_on_two_servers_are_two_entries(self):
+        # Two machines can both have window @0 with a pane pid 505; they are
+        # one server only when they share a pane key, as in the tree.
+        now = self.NOW
+        a = pane(window_id="@2", window_index="2", pane_id="%2", window_active="0",
+                 pane_current_command="ssh")  # fmt: skip
+        b = pane(window_id="@3", window_index="3", pane_id="%3", window_active="0",
+                 pane_current_command="ssh")  # fmt: skip
+
+        def poll(host, pane_id, title, since):
+            r = remote_pane(session_name="work", window_id="@0", pane_id=pane_id, pane_pid="505",
+                            pane_title=f"✳ {title}", pane_current_command="claude",
+                            state="done", since=str(since))  # fmt: skip
+            return {"host": host, "conn": ("--", host), "session": "work", "panes": [r]}
+
+        remotes = {key(a): poll("host-a", "%0", "On A", now - 90),
+                   key(b): poll("host-b", "%7", "On B", now - 10)}  # fmt: skip
+        self.assertEqual(len(vtabs.remote_servers(remotes)), 2)
+        rows = self.build(a, b, remotes=remotes)
+        self.assertEqual(self.strip(rows), ["  ✳ On B                  now +", "  ✳ On A                   1m +"])
+        # Inside host-a's window: only host-a's @0 is the one shown here.
+        side = pane(window_id="@2", window_index="2", pane_id="%9", window_active="0", sidebar=True)
+        rows = vtabs.build([side, a, b], side, 32, 30, now=now, remotes=remotes)
+        self.assertEqual(self.strip(rows), ["  ✳ On B                  now +"])
 
     def test_click_on_strip_row_switches_to_that_window(self):
         bar = vtabs.Sidebar("%0")
