@@ -71,6 +71,13 @@ the Raycast "Search Agent Sessions" extension (macos/raycast/agent-sessions),
 `--jump` goes to the clear best match (vtabs-find.sh with words instead of a
 ref) and `--pick` chooses with fzf (prefix + j opens it in a popup).
 
+Recent strip: the last few windows whose turn ended within @vtabs-recent
+seconds (default 600; 0 turns it off), newest first, at the bottom of the
+sidebar, "label age mark" like their rows and clickable the same way. Ended
+means done/seen, asked you something, blocked or errored: what a ding was
+about. Working, waiting and idle windows are not news, nor the window you are
+in. With nothing that fresh, the strip takes no rows.
+
 Bottom widget: the output of @vtabs-widget (a command; default vtabs-widget.py
 next to this file, "none" disables) fills otherwise empty rows. It gets the
 sidebar's state as JSON on stdin and prints lines (SGR colours allowed), like
@@ -230,6 +237,7 @@ BATCHED_OPTIONS = (
     "@vtabs-widget",
     "@vtabs-widget-interval",
     "@vtabs-waiting-max",
+    "@vtabs-recent",
     "@vtabs-session-order",
     "@cc-7d",
     "@cc-7d-reset",
@@ -540,6 +548,29 @@ def rollup(states):
     return min(states, key=PRIORITY.get) if states else ""
 
 
+# The recent strip lists windows whose turn ended this recently (seconds;
+# @vtabs-recent overrides it, 0 turns the strip off). Ended: what a ding is
+# about, seen or not. Working/waiting/idle are not events to look at.
+# Ages count whole minutes, so a multiple of 60 drops an entry on the same
+# tick its age changes; shown_signature() keeps any other value exact.
+RECENT_FRESH = 600
+RECENT_MAX = 5
+RECENT_STATES = {"blocked", "error", "asks", "done", "seen"}
+
+
+def recent_fresh():
+    """@vtabs-recent as the hub's batched option read last left it: never a
+    tmux call of its own (render and shown_signature() run every pass)."""
+    raw = _opt_cache.get("@vtabs-recent", "")
+    return int(raw) if raw.isdigit() else RECENT_FRESH
+
+
+def is_recent(state, since, now, fresh=None):
+    """Whether a window in `state` since `since` belongs in the recent strip."""
+    fresh = recent_fresh() if fresh is None else fresh
+    return state in RECENT_STATES and since.isdigit() and now - int(since) < fresh
+
+
 # Which agent runs in a pane, and how its window row marks it: Claude Code's
 # star in its orange, Antigravity's (agy) in Gemini blue, gptme, Codex.
 HARNESSES = {
@@ -753,6 +784,8 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
     elsewhere = remote_elsewhere(remotes)
 
     budget = rows - 1 if focused else rows
+    strip = recent_strip(sessions, remotes, me, cols, now, budget)
+    budget -= len(strip)
     out = layout(False)
     if len(out) > budget:
         out = layout(True)
@@ -773,9 +806,69 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
         if lines:
             out += [([], None, False)] * (budget - len(out) - len(lines))
             out += [(line, None, False) for line in lines]
+    if strip:
+        out += [([], None, False)] * (budget - len(out))
+        out += strip
     if focused:
         hint = " ↑↓ switch  1-9  g latest  ⏎ back  P procs"
         out.append(([(hint[:cols], "38;5;245")], None, False))
+    return out
+
+
+def recent_strip(sessions, remotes, me, cols, now, budget):
+    """Rows of the recent strip: a rule, then the freshest ended windows
+    (is_recent), newest first, at most RECENT_MAX and a third of the rows.
+    Built from build()'s window infos and the remote polls it already has:
+    no tmux calls. Skips the window shown here (local, or the remote window
+    an ssh window here shows) and lists a linked window once."""
+    fresh = recent_fresh()
+    room = min(RECENT_MAX, budget // 3 - 1)
+    if fresh <= 0 or room < 1:
+        return []
+    found, done = [], set()
+
+    def add(win, uniq):
+        if uniq not in done and is_recent(win["state"], win["since"], now, fresh):
+            done.add(uniq)
+            found.append(win)
+
+    # Identities, never click targets: a window linked into two sessions has
+    # one target per session, and one remote server can be reached under two
+    # host names (aliases). Local: the window id. Remote: its window id on
+    # its server, grouped as the tree groups them (remote_servers).
+    server = {t: i for i, (_, targets) in enumerate(remote_servers(remotes)) for t in targets}
+
+    def remote_id(target, wid):
+        return ("remote", server.get(target, target), wid)
+
+    # The window shown here is not news, in any session it is linked into;
+    # in an ssh window, that is the remote window it shows, in every view of it.
+    done.add(me["window_id"])
+    for target, info in remotes.items():
+        if target.rsplit(":", 1)[-1] == me["window_id"] and not info.get("lost") and info["panes"]:
+            active = remote_active(info)
+            if active:
+                done.add(remote_id(target, active))
+    for _, wins in sessions.values():
+        for win in wins:
+            if win.get("remote") == "live":  # its remote windows, one by one
+                info = remotes[win["id"]]
+                for rpanes in windows(info["panes"] or [], per_session=True).values():
+                    rinfo = window_info(rpanes)
+                    first = rpanes[0]
+                    if rinfo and first["session_name"] == info["session"]:
+                        rinfo.update(id=remote_target(info["host"], first, win["id"]))
+                        add(rinfo, remote_id(win["id"], first["window_id"]))
+            else:
+                add(win, win["id"].rsplit(":", 1)[-1])
+    if not found:
+        return []
+    found.sort(key=lambda w: int(w["since"]), reverse=True)
+    head = [(" recent " + "─" * max(cols - 9, 0), "38;5;240")]
+    out = [(head, None, False)]
+    for win in found[:room]:
+        win = dict(win, index="", bell=False, extra=0)
+        out.extend(window_rows(win, False, 0, cols, now))
     return out
 
 
@@ -881,34 +974,43 @@ def remote_elsewhere(remotes):
     return hit[1]
 
 
-def _remote_elsewhere(remotes):
-    """{label: {session: (windows, state)}} for remote sessions that no local
-    ssh window shows, from the hosts' live polls.
+def remote_servers(remotes):
+    """[(host, [local targets])]: the live polls in `remotes`, one group per
+    remote tmux server.
 
-    One group per remote tmux server. Polls that share a pane (its pid,
-    unique per machine, with pane id and session) are the same server,
-    however ssh was invoked (ssh box, ssh me@box, ssh -A box, any alias);
-    me@box and you@box running their own servers stay apart. The label is
-    the host, or the ssh destination when two servers share a host name.
+    Polls that share a pane (its pid, unique per machine, with pane id and
+    session) are the same server, however ssh was invoked (ssh box, ssh
+    me@box, ssh -A box, any alias); me@box and you@box running their own
+    servers stay apart. A group is named by its first poll's host.
     """
     def pane_keys(panes):
         return {(p["pane_pid"], p["pane_id"], p["session_name"]) for p in panes if p.get("pane_pid")}
 
-    servers = []  # [host, pane keys, polls]
-    for info in remotes.values():
+    servers = []  # [host, pane keys, targets]
+    for target, info in remotes.items():
         if info.get("lost") or not info["panes"]:
             continue
         pids = pane_keys(info["panes"])
-        group = [info["host"], pids, [info]]
+        group = [info["host"], pids, [target]]
         for other in [s for s in servers if s[1] & pids]:
             servers.remove(other)
             group[0] = other[0]  # named as first seen
             group[1] |= other[1]
             group[2] = other[2] + group[2]
         servers.append(group)
-    names = [host for host, _, _ in servers]
+    return [(host, targets) for host, _, targets in servers]
+
+
+def _remote_elsewhere(remotes):
+    """{label: {session: (windows, state)}} for remote sessions that no local
+    ssh window shows, from the hosts' live polls: one group per remote tmux
+    server (remote_servers). The label is the host, or the ssh destination
+    when two servers share a host name.
+    """
+    servers = [(host, [remotes[t] for t in targets]) for host, targets in remote_servers(remotes)]
+    names = [host for host, _ in servers]
     out = {}
-    for host, _, polls in servers:
+    for host, polls in servers:
         # A disconnected window's dim tree is stale and shows no state: its
         # session stays listed here, live.
         shown = {info["session"] for info in polls}
@@ -2846,6 +2948,7 @@ class Shared:
 def shown_signature(panes, remotes, widget, procs, now):
     """Everything a sidebar shows apart from which row is its own: changes
     to this are what hidden sidebars must repaint for."""
+    fresh = recent_fresh()
     wins = []
     for wid, wpanes in windows(panes, per_session=True).items():
         info = window_info(wpanes)
@@ -2855,6 +2958,7 @@ def shown_signature(panes, remotes, widget, procs, now):
                 wid, first["session_name"], first["window_index"], first["window_bell_flag"],
                 info["label"], info["state"], info["extra"], info["harness"], info["ref"],
                 age(info["since"], now) if info["state"] else "",
+                recent_key(info["state"], info["since"], now, fresh),
             ))  # fmt: skip
     remote = {}
     for wid, info in sorted(remotes.items()):
@@ -2862,13 +2966,22 @@ def shown_signature(panes, remotes, widget, procs, now):
         rows = [
             (p["session_name"], p["window_id"], p["window_index"], p["window_active"],
              p.get("pane_active", ""), pane_label(p), state_of(p),
-             age(p.get("@agent-state-since", ""), now), harness(p), shown_ref(p))
+             age(p.get("@agent-state-since", ""), now), harness(p), shown_ref(p),
+             recent_key(state_of(p), p.get("@agent-state-since", ""), now, fresh))
             for p in info.get("panes") or []
             if not p["sidebar"] and p["session_name"] == shown_sess
         ]  # fmt: skip
         remote[wid] = (info["host"], shown_sess, info.get("lost"), info.get("failed"), rows)
     elsewhere = remote_elsewhere(remotes)
     return json.dumps([wins, remote, elsewhere, widget, procs], sort_keys=True, default=str)
+
+
+def recent_key(state, since, now, fresh):
+    """A window's part in the recent strip, for shown_signature(): its exact
+    since while listed (the strip is ordered by it: a second finish within
+    the same age bucket reorders it), else nothing, so windows outside the
+    strip repaint no more often than before."""
+    return since if is_recent(state, since, now, fresh) else ""
 
 
 def wake_others(panes, own_window):
