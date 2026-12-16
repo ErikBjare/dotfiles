@@ -107,6 +107,10 @@ def children() -> dict[int, list[tuple[int, str]]]:
 
 
 def claude_in(pane_pid: int, kids) -> int | None:
+    # The pane's own process first: a pane started as `claude ...` has no shell above it.
+    root = next((comm for ks in kids.values() for c, comm in ks if c == pane_pid), "")
+    if os.path.basename(root) == "claude" and os.path.exists(f"{HOME}/.claude/sessions/{pane_pid}.json"):
+        return pane_pid
     stack = [pane_pid]
     while stack:
         p = stack.pop()
