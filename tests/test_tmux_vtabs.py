@@ -3228,5 +3228,129 @@ class StabilityAndPerfTests(unittest.TestCase):
         self.assertEqual(tmux.call_args.args[:3], ("switch-client", "-t", "$0:@2"))
 
 
+class TaggedRemoteTests(unittest.TestCase):
+    """Panes that show a remote tmux through a wrapper (session-move attach)."""
+
+    TAG = "erb-main3|moved|ntfy-alerts-7373"
+
+    def test_remote_tag_carries_host_socket_and_session(self):
+        info = vtabs.remote_tag({"@vtabs-remote": self.TAG})
+        self.assertEqual(info["host"], "erb-main3")
+        self.assertEqual(info["argv_session"], "ntfy-alerts-7373")
+        self.assertEqual(info["conn"][-2:], ("--", "erb-main3"))
+        # The default server needs no socket element; bad tags are ignored.
+        self.assertEqual(vtabs.remote_tag({"@vtabs-remote": "box||"})["conn"], ("--", "box"))
+        for bad in ("", "box", "box|moved", "b;ox|moved|s", "box|mo ved|s", "a|b|c|d"):
+            self.assertIsNone(vtabs.remote_tag({"@vtabs-remote": bad}), bad)
+        # The wrapper's pid: a tag it left behind (respawn-pane -k, crash) stops counting.
+        live = vtabs.remote_tag({"@vtabs-remote": f"{self.TAG}|{os.getpid()}"})
+        self.assertEqual(live["argv_session"], "ntfy-alerts-7373")
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.assertIsNone(vtabs.remote_tag({"@vtabs-remote": f"{self.TAG}|{dead.pid}"}))
+        self.assertIsNone(vtabs.remote_tag({"@vtabs-remote": f"{self.TAG}|notapid"}))
+        stale = pane(pane_current_command="fish", pane_title="✳ old", pane_current_path="/home/u/proj")
+        stale["@vtabs-remote"] = f"{self.TAG}|{dead.pid}"
+        self.assertFalse(vtabs.is_remote_pane(stale))
+        self.assertEqual(vtabs.pane_label(stale), "proj")  # a plain shell again
+        # Its own cache: the moved server is not the host's default server.
+        self.assertNotEqual(vtabs.conn_key("erb-main3", info["conn"]), vtabs.conn_key("erb-main3", ("--", "erb-main3")))
+
+    def test_ssh_command_points_every_remote_tmux_at_the_socket(self):
+        conn = vtabs.remote_tag({"@vtabs-remote": self.TAG})["conn"]
+        cmd = vtabs.ssh_command(conn, "tmux list-panes -a -F x && tmux list-clients -F y")
+        self.assertEqual(cmd[-3:], ["--", "erb-main3", "tmux -L moved list-panes -a -F x && tmux -L moved list-clients -F y"])
+        self.assertFalse(any(c.startswith(vtabs.TMUX_SOCKET_ARG) for c in cmd))
+        plain = vtabs.ssh_command(("--", "box"), "tmux select-window -t s:@1")
+        self.assertEqual(plain[-1], "tmux select-window -t s:@1")
+
+    def test_remote_children_reads_the_tag_without_ps(self):
+        wrapped = pane(pane_pid="70", pane_current_command="fish")
+        wrapped["@vtabs-remote"] = self.TAG
+        plain = pane(pane_id="%2", pane_pid="71", pane_current_command="fish")
+        with patch.object(vtabs.subprocess, "run", side_effect=AssertionError("no ps for tagged panes")):
+            got = vtabs.remote_children([wrapped, plain])
+        self.assertEqual(set(got), {"70"})
+        self.assertEqual(got["70"]["argv_session"], "ntfy-alerts-7373")
+        self.assertTrue(vtabs.is_remote_pane(wrapped))
+        self.assertFalse(vtabs.is_remote_pane(plain))
+
+    def test_view_resolves_the_tagged_session_and_labels_by_title(self):
+        wrapped = pane(pane_pid="70", pane_current_command="fish", pane_title="✳ Ntfy alerts channel access")
+        wrapped["@vtabs-remote"] = self.TAG
+        self.assertEqual(vtabs.pane_label(wrapped), "Ntfy alerts channel access")  # not the shell's folder
+        moved = [
+            remote_pane(session_name="ntfy-alerts-7373", window_id="@1", pane_current_command="claude",
+                        pane_title="✳ Ntfy alerts channel access"),
+            remote_pane(session_name="degraded-tank-2109", window_id="@2", pane_id="%2",
+                        pane_current_command="claude", pane_title="✳ Degraded tank on server3"),
+        ]  # fmt: skip
+        r = vtabs.Remotes()
+        with patch.object(vtabs.subprocess, "run", side_effect=AssertionError("no ps")):
+            r.discover([wrapped])
+        self.assertIn("70", r.hosts)
+        # The tag names the session even when another one is the server's only attached client
+        # (this pane reconnecting after sleep): the attach heuristic must not win.
+        clients = [{"session": "degraded-tank-2109", "size": "32x20", "activity": 1}]
+        with patch.object(vtabs, "load_remote", return_value=(moved, clients)), patch.object(vtabs, "tmux"):
+            view = r.view([wrapped], now=1000)
+        self.assertEqual(view[key(wrapped)]["session"], "ntfy-alerts-7373")
+        self.assertEqual(view[key(wrapped)]["host"], "erb-main3")
+
+
+class TranscriptTitleTests(unittest.TestCase):
+    """A claude pane still titled with its launch command gets its transcript's title."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home)
+        for cache in (vtabs._SESSION_IDS, vtabs._TRANSCRIPT_PATHS, vtabs._TRANSCRIPT_TITLES):
+            cache.clear()
+        (self.home / ".claude/sessions").mkdir(parents=True)
+        (self.home / ".claude/projects/-home-u").mkdir(parents=True)
+        (self.home / ".claude/sessions/999.json").write_text(json.dumps({"sessionId": "abc-123", "pid": 999}))
+        self.transcript = self.home / ".claude/projects/-home-u/abc-123.jsonl"
+        self.transcript.write_text(
+            json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n"
+            + json.dumps({"type": "ai-title", "aiTitle": "Privacy filter regex gaps"}) + "\n"
+        )
+        patcher = patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def label(self, title, cmd="claude", **kw):
+        return vtabs.pane_label(pane(pane_pid="999", pane_current_command=cmd, pane_title=title, **kw))
+
+    def test_launch_command_title_falls_back_to_the_transcript(self):
+        for title in ("claude --dangerously-skip-permissions 'h", "✳ claude --resume", "claude"):
+            vtabs._SESSION_IDS.clear()
+            self.assertEqual(self.label(title), "Privacy filter regex gaps", title)
+
+    def test_a_rename_wins_and_appended_titles_are_picked_up(self):
+        self.assertEqual(self.label("claude"), "Privacy filter regex gaps")
+        with open(self.transcript, "a") as f:
+            f.write(json.dumps({"type": "custom-title", "customTitle": "Renamed by Erik"}) + "\n")
+            f.write(json.dumps({"type": "ai-title", "aiTitle": "Later AI title"}) + "\n")
+        self.assertEqual(self.label("claude"), "Renamed by Erik")
+
+    def test_a_half_written_record_is_read_once_complete(self):
+        self.assertEqual(self.label("claude"), "Privacy filter regex gaps")
+        record = json.dumps({"type": "custom-title", "customTitle": "Renamed mid-write"}) + "\n"
+        with open(self.transcript, "a") as f:
+            f.write(record[:20])
+        self.assertEqual(self.label("claude"), "Privacy filter regex gaps")
+        with open(self.transcript, "a") as f:
+            f.write(record[20:])
+        self.assertEqual(self.label("claude"), "Renamed mid-write")
+
+    def test_real_titles_and_other_panes_are_left_alone(self):
+        self.assertEqual(self.label("✳ Wiki facts extraction depth"), "Wiki facts extraction depth")
+        self.assertEqual(self.label("claude --resume", cmd="vim"), "claude --resume")
+        gone = subprocess.Popen(["true"])  # a pid with no children and no sessions file
+        gone.wait()
+        no_session = pane(pane_pid=str(gone.pid), pane_current_command="claude", pane_title="claude --resume")
+        self.assertEqual(vtabs.pane_label(no_session), "claude --resume")  # nothing better known
+
+
 if __name__ == "__main__":
     unittest.main()

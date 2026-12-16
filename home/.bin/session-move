@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Move an idle Claude Code session from this machine to another host, keeping it in the same tmux pane.
+
+Why: erb-m2 is a 16 GB laptop. Each Claude session holds 350-650 MB even when idle, sleeps with the
+lid, and stalls under swap. erb-main3 (32 cores, 123 GB, always on) can hold them instead, while Erik
+keeps talking to them from the same local pane.
+
+What `session-move <pane>` does:
+  1. Resolves the pane (%id, session:win.pane, or a title substring) to its Claude process and session.
+  2. Refuses unless the session is idle: status idle, turn finished, input box empty, no background
+     shells or agents (--force skips the shell/agent check), and the same cwd exists on the host
+     (/Users/erb/... maps to /home/erb/...).
+  3. Copies the transcript (plus its subagent/tool-result dir and todos) into the host's
+     ~/.claude/projects/<slug>/.
+  4. Starts `claude --resume <id>` there in a dedicated tmux server (`tmux -L moved`, no prefix key and
+     no status bar, so every key passes through and titles reach vtabs), and types a short note telling
+     the session where it is now and what's not available. Waits for its reply.
+  5. Exits the local copy with /exit, then replaces the pane with an ssh attach loop that reconnects
+     after sleep or network drops. When the remote session ends, the pane drops to a shell.
+     The loop tags its pane @vtabs-remote "host|moved|name|pid", so vtabs shows the remote session
+     (and which host it is on) as a subtree, as it does for a plain `ssh -t host tmux attach`.
+
+The local transcript stays where it was, as the pre-move copy. State: ~/.local/state/session-move/.
+
+  session-move <pane> [--host erb-main3] [--dry-run] [--force]
+  session-move list [--host erb-main3]
+  session-move attach <host> <name>      (what the pane runs; reconnect loop)
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = f"{HOME}/.local/state/session-move"
+SOCK = "moved"
+ENV = {k: v for k, v in os.environ.items() if k != "TMUX"}  # always the default local server
+REMOTE_TMUX_CONF = """\
+# session-move: an invisible wrapper so a moved Claude session behaves like a local pane.
+set -g prefix None
+unbind C-b
+set -g status off
+set -g escape-time 0
+set -g history-limit 50000
+set -g default-terminal "tmux-256color"
+set -g focus-events on
+set -g extended-keys on
+set -g allow-passthrough on
+set -g set-titles on
+set -g set-titles-string "#{pane_title}"
+set -as terminal-features ",*:RGB"
+"""
+
+
+def die(msg: str) -> None:
+    print(f"session-move: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def tm(*args: str) -> str:
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, env=ENV).stdout
+
+
+def ssh(host: str, script: str, timeout: int = 120, check: bool = True) -> str:
+    """Run a bash script on the host (login shell for PATH). erb-main3's login shell may be fish."""
+    p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "bash -l -s"],
+                       input=script, capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode != 0:
+        die(f"ssh {host} failed ({p.returncode}): {p.stderr.strip()[-400:]}")
+    return p.stdout
+
+
+def slug(path: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def remote_path(path: str, rhome: str) -> str:
+    return rhome + path[len(HOME):] if path == HOME or path.startswith(HOME + "/") else path
+
+
+# ---- resolving the pane -------------------------------------------------------------------------
+
+def panes() -> list[dict]:
+    out = []
+    fmt = "#{pane_id}\t#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_title}"
+    for line in tm("list-panes", "-a", "-F", fmt).splitlines():
+        pid_, ppid, loc, title = line.split("\t", 3)
+        out.append(dict(id=pid_, pid=int(ppid), loc=loc, title=title))
+    return out
+
+
+def children() -> dict[int, list[tuple[int, str]]]:
+    kids: dict[int, list[tuple[int, str]]] = {}
+    for line in subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True).stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            kids.setdefault(int(parts[1]), []).append((int(parts[0]), parts[2]))
+    return kids
+
+
+def claude_in(pane_pid: int, kids) -> int | None:
+    # The pane's own process first: a pane started as `claude ...` has no shell above it.
+    root = next((comm for ks in kids.values() for c, comm in ks if c == pane_pid), "")
+    if os.path.basename(root) == "claude" and os.path.exists(f"{HOME}/.claude/sessions/{pane_pid}.json"):
+        return pane_pid
+    stack = [pane_pid]
+    while stack:
+        p = stack.pop()
+        for c, comm in kids.get(p, []):
+            if os.path.basename(comm) == "claude" and os.path.exists(f"{HOME}/.claude/sessions/{c}.json"):
+                return c
+            stack.append(c)
+    return None
+
+
+def resolve(target: str) -> tuple[dict, int, dict]:
+    ps = panes()
+    hit = [p for p in ps if target in (p["id"], p["loc"])] or \
+          [p for p in ps if target.lower() in p["title"].lower()]
+    kids = children()
+    hit = [p for p in hit if claude_in(p["pid"], kids)]
+    if not hit:
+        die(f"no pane running Claude matches {target!r}")
+    if len(hit) > 1:
+        die("ambiguous: " + "; ".join(f'{p["loc"]} {p["title"]}' for p in hit))
+    pane = hit[0]
+    pid = claude_in(pane["pid"], kids)
+    with open(f"{HOME}/.claude/sessions/{pid}.json") as f:
+        return pane, pid, json.load(f)
+
+
+# ---- idle checks --------------------------------------------------------------------------------
+
+def input_box(pane_id: str) -> tuple[str, str]:
+    """(typed text in the input box, footer text). Dim (ESC[2m) text is Claude's suggestion, not a draft."""
+    raw = tm("capture-pane", "-p", "-e", "-t", pane_id).splitlines()
+    plain = [re.sub(r"\x1b\[[0-9;]*m", "", l) for l in raw]
+    rules = [i for i, l in enumerate(plain) if l.strip().startswith("─────")]
+    if len(rules) < 2:
+        return "?", ""
+    a, b = rules[-2], rules[-1]
+    box = "\n".join(raw[a + 1:b])
+    footer = "\n".join(plain[b + 1:])
+    if "\x1b[2m" in box:
+        box = re.sub(r"\x1b\[2m.*?(\x1b\[(22|0)?m|$)", "", box, flags=re.S)
+    text = re.sub(r"\x1b\[[0-9;]*m", "", box).replace("❯", "", 1).strip()
+    return text, footer
+
+
+def transcript(session_id: str) -> str | None:
+    fs = glob.glob(f"{HOME}/.claude/projects/*/{session_id}.jsonl")
+    return max(fs, key=os.path.getmtime) if fs else None
+
+
+MAC_ONLY = {
+    "Goldfish MCP": r"mcp__goldfish__",
+    "Chrome/AppleScript": r"osascript|chrome-applescript|cdp-helper|remote-debugging|claude-in-chrome|Claude_Browser|computer-use",
+    "keychain/pass": r"\bpass (show|insert|ls)|security find-",
+    "local mail": r"notmuch|mbsync|gmail-draft",
+    "macOS system tools": r"launchctl|pmset|tmutil|codesign|xcodebuild|xcrun|notarytool|\.app/Contents|\bopen -a\b|screencapture|yabai",
+    "vault": r"\bvault (open|close|sync)|~/Vaults",
+}
+LOCAL_PATH = re.compile(r"(?:/Users/erb|~)/(worktrees|work|Downloads|Desktop|Documents|Vaults)/[^\s'\"`)\]:;,]+|/private/tmp/[^\s'\"`)\]:;,]+")
+
+
+def recent_tool_use(path: str, n: int = 200) -> list[str]:
+    """The last n tool calls, as 'name input' strings."""
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 8_000_000))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    calls: list[str] = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") != "assistant":
+            continue
+        for c in (e.get("message") or {}).get("content") or []:
+            if isinstance(c, dict) and c.get("type") == "tool_use":
+                calls.append(f"{c.get('name', '')} {json.dumps(c.get('input', ''))[:4000]}")
+    return calls[-n:]
+
+
+def mac_only_use(calls: list[str]) -> dict[str, int]:
+    hits: dict[str, int] = {}
+    for c in calls:
+        for k, rx in MAC_ONLY.items():
+            if re.search(rx, c):
+                hits[k] = hits.get(k, 0) + 1
+    return hits
+
+
+def local_paths(calls: list[str]) -> list[str]:
+    """Top-level dirs under non-synced locations the session worked in (e.g. ~/worktrees/foo)."""
+    seen = []
+    for c in calls:
+        for m in LOCAL_PATH.finditer(c):
+            p = m.group(0).replace("~", HOME, 1) if m.group(0).startswith("~") else m.group(0)
+            parts = p.split("/")
+            if p.startswith(HOME):
+                top = "/".join(parts[:5])
+            elif re.match(r"/private/tmp/claude-\d+/", p):
+                top = "/".join(parts[:7])  # /private/tmp/claude-<uid>/<project>/<session>/scratchpad
+            else:
+                top = "/".join(parts[:4])
+            if top not in seen:
+                seen.append(top)
+    return seen
+
+
+def classify_paths(paths: list[str], scratch: str) -> tuple[list[str], list[str], list[str]]:
+    """Split the non-synced paths a session used into (blocking problems, worktree notes, dirs to copy)."""
+    problems, worktrees, copy = [], [], []
+    for p in paths:
+        if not os.path.exists(p):
+            continue  # gone since: nothing to carry over
+        if scratch and p.startswith(os.path.dirname(scratch)):
+            if scratch not in copy:
+                copy.append(scratch)
+            continue
+        if re.match(r"/private/tmp/claude-\d+/", p):
+            continue  # another session's scratchpad, read in passing
+        top = p.rstrip("/")
+        if "/worktrees/" in top:
+            g = lambda *a: subprocess.run(["git", "-C", top, *a], capture_output=True, text=True)
+            if g("rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+                problems.append(f"{top.replace(HOME, '~')} (not a git worktree)")
+                continue
+            dirty = g("status", "--porcelain", "--untracked-files=normal").stdout.strip()  # untracked files stay behind too
+            branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            remote = g("remote", "get-url", "origin").stdout.strip()
+            ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"
+            if dirty or ahead != "0":
+                problems.append(f"{top.replace(HOME, '~')} ({'uncommitted or untracked files' if dirty else 'commits not pushed'})")
+            else:
+                worktrees.append(f"{top.replace(HOME, '~')} = branch {branch} of {remote}")
+            continue
+        problems.append(top.replace(HOME, "~"))
+    return problems, worktrees, copy
+
+
+def last_role(path: str) -> str | None:
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 2_000_000))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") in ("user", "assistant") and not e.get("isMeta"):
+            return e["type"]
+    return None
+
+
+# ---- moving -------------------------------------------------------------------------------------
+
+def name_for(title: str, session_id: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", re.sub(r"^\W+", "", title).lower()).strip("-")[:28] or "session"
+    return f"{base}-{session_id[:4]}"
+
+
+def claude_flags(pid: int) -> list[str]:
+    argv = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+    keep, out = {"--model", "--effort", "--permission-mode"}, []
+    for i, a in enumerate(argv):
+        if a == "--dangerously-skip-permissions":
+            out.append(a)
+        elif a in keep and i + 1 < len(argv):
+            out += [a, argv[i + 1]]
+    return out
+
+
+def note(rcwd: str, host: str, worktrees: list[str] = (), scratch: str = "", rscratch: str = "") -> str:
+    extra = ""
+    if rscratch:
+        extra += f" Your scratchpad {scratch} was copied to {rscratch}; use that path for scratch files from now on."
+    if worktrees:
+        extra += (" These worktrees stayed on the laptop, all committed and pushed; recreate any you still need under "
+                  "~/worktrees here from GitHub: " + "; ".join(worktrees) + ".")
+    return (
+        f"[session-move] Erik moved this conversation from erb-m2 (the 16 GB Mac laptop) to {host} "
+        f"(always-on Linux box, lots of RAM) to free memory on the laptop. He is still talking to you through "
+        f"the same tmux pane. It runs Linux, not macOS: /Users is a symlink to /home there, so the paths you "
+        f"used still work (cwd {rcwd}); use GNU tool flags (sed -i, date, stat). Files outside synced folders "
+        f"(~/worktrees, ~/work, /private/tmp scratch files) stayed on the laptop. Not available here: the Goldfish "
+        f"and Roam MCP servers, Chrome/AppleScript automation, the macOS keychain and pass, notmuch mail, launchd "
+        f"and other macOS tools; if the work needs one of those, say so rather than working around it. Repos under "
+        f"~/Programming are Syncthing-shared with erb-m2: don't commit or pull there (erbot is the exception, "
+        f"it has its own clone here); for code work use a clone or worktree under ~/worktrees. Heavy builds and "
+        f"tests are fine here.{extra} Reply with one line saying where you are and what you were last doing, then wait."
+    )
+
+
+def move(args) -> None:
+    pane, pid, sess = resolve(args.target)
+    sid, cwd, title = sess["sessionId"], sess.get("cwd", HOME), pane["title"] or sess.get("name", "")
+    print(f"session: {title} [{pane['loc']}] pid {pid}, cwd {cwd}")
+
+    problems = []
+    if sess.get("status") != "idle":
+        problems.append(f"status is {sess.get('status')!r}, not idle")
+    tpath = transcript(sid)
+    if not tpath:
+        die(f"no transcript found for {sid}")
+    if last_role(tpath) != "assistant":
+        problems.append("the last turn didn't finish with a reply")
+    typed, footer = input_box(pane["id"])
+    if typed:
+        problems.append(f"the input box has text in it: {typed[:60]!r}")
+    if re.search(r"\b\d+ (shell|agent)s?\b", footer) and not args.force:
+        problems.append("background shells or agents are running (--force to move anyway; they stop)")
+
+    calls = recent_tool_use(tpath)
+    mac = mac_only_use(calls)
+    if mac and not args.force:
+        problems.append("its recent work used Mac-only tools: " + ", ".join(f"{k} ({v}x)" for k, v in mac.items())
+                        + " (--force to move anyway)")
+
+    rhome = ssh(args.host, 'printf %s "$HOME"').strip()
+    rcwd = remote_path(cwd, rhome)
+    probe = ssh(args.host, f"""
+        test -d {shlex.quote(rcwd)} && echo cwd-ok
+        command -v claude || true
+        tmux -L {SOCK} has-session -t ={name_for(title, sid)} 2>/dev/null && echo name-taken
+        true""")
+    paths = local_paths(calls)
+    scratch = next(iter(glob.glob(f"/private/tmp/claude-{os.getuid()}/*/{sid}/scratchpad")), "")
+    worktrees, copy_dirs = [], []
+    if paths:
+        q = " ".join(shlex.quote(remote_path(p, rhome)) for p in paths)
+        missing_remote = set(ssh(args.host, f"for p in {q}; do test -e \"$p\" || echo \"$p\"; done; true").split())
+        missing = [p for p in paths if remote_path(p, rhome) in missing_remote]
+        blocking, worktrees, copy_dirs = classify_paths(missing, scratch)
+        if blocking and not args.force:
+            problems.append(f"it used local-only paths {args.host} can't see: " + ", ".join(blocking[:8])
+                            + " (--force to move anyway)")
+    if "cwd-ok" not in probe:
+        problems.append(f"{rcwd} doesn't exist on {args.host}")
+    rclaude = next((l for l in probe.splitlines() if l.endswith("/claude")), "")
+    if not rclaude:
+        problems.append(f"claude isn't on PATH on {args.host}")
+    name = name_for(title, sid)
+    if "name-taken" in probe:
+        problems.append(f"a moved session named {name} already runs on {args.host}")
+    if problems:
+        die("not moving:\n  - " + "\n  - ".join(problems))
+
+    rproj = f"{rhome}/.claude/projects/{slug(rcwd)}"
+    flags = claude_flags(pid)
+    print(f"→ {args.host}:{rcwd}  tmux -L {SOCK} session {name}  flags {' '.join(flags) or '-'}")
+    if args.dry_run:
+        print("dry run: nothing changed")
+        return
+
+    # 1. copy the transcript, its sidecar dir and todos
+    ssh(args.host, f"mkdir -p {shlex.quote(rproj)} ~/.claude/todos ~/.config/session-move")
+    files = [tpath] + [p for p in [tpath[:-6]] if os.path.isdir(p)]
+    subprocess.run(["rsync", "-a", *files, f"{args.host}:{rproj}/"], check=True)
+    rscratch = ""
+    for d in copy_dirs:
+        rscratch = f"{rhome}/.cache/session-move/{sid}/scratchpad"
+        ssh(args.host, f"mkdir -p {shlex.quote(rscratch)}")
+        subprocess.run(["rsync", "-a", d + "/", f"{args.host}:{rscratch}/"], check=True)
+    todos = glob.glob(f"{HOME}/.claude/todos/{sid}*.json")
+    if todos:
+        subprocess.run(["rsync", "-a", *todos, f"{args.host}:.claude/todos/"], check=True)
+
+    # 2. start it there and tell it where it is
+    conf = "~/.config/session-move/tmux.conf"
+    cmd = " ".join(shlex.quote(x) for x in [rclaude, *flags, "--resume", sid])
+    ssh(args.host, f"""
+        cat > {conf} <<'EOF'
+{REMOTE_TMUX_CONF}EOF
+        tmux -L {SOCK} -f {conf} new-session -d -s {name} -x 200 -y 50 -c {shlex.quote(rcwd)} {shlex.quote(cmd)}
+        tmux -L {SOCK} source-file {conf}
+        """)
+    rt = f"{rproj}/{sid}.jsonl"
+    before = int(ssh(args.host, f"wc -l < {shlex.quote(rt)}").strip() or 0)
+    if not wait_ready(args.host, name):
+        die(f"the resumed session didn't reach its prompt on {args.host}; local session left running. "
+            f"Inspect: ssh -t {args.host} tmux -L {SOCK} attach -t {name}")
+    ssh(args.host, f"tmux -L {SOCK} send-keys -t ={name}: -l {shlex.quote(note(rcwd, args.host, worktrees, scratch, rscratch))}\n"
+                   f"sleep 0.5; tmux -L {SOCK} send-keys -t ={name}: Enter")
+    print("waiting for the moved session to reply (a cold resume re-reads the whole context)...")
+    reply = wait_reply(args.host, rt, before, args.reply_timeout)
+    if not reply:
+        die(f"no reply within {args.reply_timeout}s; local session left running, remote one too. "
+            f"Inspect: ssh -t {args.host} tmux -L {SOCK} attach -t {name}")
+    print(f"remote says: {reply[:300]}")
+
+    # 3. retire the local copy, then put the remote one in its pane
+    tm("send-keys", "-t", pane["id"], "/exit", "Enter")
+    for _ in range(90):
+        if not alive(pid):
+            break
+        time.sleep(2)
+    else:
+        die(f"the local Claude (pid {pid}) didn't exit after /exit; both copies are running. "
+            f"Close the local one by hand, then: tmux respawn-pane -k -t {pane['id']} 'session-move attach {args.host} {name}'")
+    me = os.path.realpath(__file__)
+    tm("respawn-pane", "-k", "-t", pane["id"], f"{shlex.quote(me)} attach {args.host} {name}")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(f"{STATE_DIR}/{sid}.json", "w") as f:
+        json.dump(dict(session_id=sid, title=title, host=args.host, name=name, remote_cwd=rcwd, local_cwd=cwd,
+                       local_transcript=tpath, pane=pane["id"], moved_at=time.strftime("%Y-%m-%dT%H:%M:%S%z")), f, indent=1)
+    print(f"moved: {title} now runs on {args.host} (tmux -L {SOCK} {name}), attached in {pane['loc']}")
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def wait_ready(host: str, name: str, timeout: int = 120) -> bool:
+    prev, t0 = None, time.time()
+    while time.time() - t0 < timeout:
+        cap = ssh(host, f"tmux -L {SOCK} capture-pane -p -t ={name}: 2>/dev/null; true", check=False)
+        if "❯" in cap and cap == prev:
+            return True
+        prev = cap
+        time.sleep(3)
+    return False
+
+
+def wait_reply(host: str, rt: str, before: int, timeout: int = 600) -> str | None:
+    t0 = time.time()
+    script = f"""tail -n +{before + 1} {shlex.quote(rt)} | python3 -c '
+import json, sys
+text = None
+for line in sys.stdin:
+    try: e = json.loads(line)
+    except ValueError: continue
+    if e.get("type") == "assistant":
+        for c in e.get("message", {{}}).get("content") or []:
+            if isinstance(c, dict) and c.get("type") == "text" and c["text"].strip(): text = c["text"]
+print(text or "")'"""
+    while time.time() - t0 < timeout:
+        out = ssh(host, script, check=False).strip()
+        if out:
+            return out
+        time.sleep(5)
+    return None
+
+
+# ---- attach loop and listing ---------------------------------------------------------------------
+
+def attach(host: str, name: str) -> None:
+    remote = f"tmux -L {SOCK} has-session -t ={name} 2>/dev/null || exit 42; exec tmux -L {SOCK} attach -t ={name}"
+    print(f"\033]2;{name}\033\\", end="", flush=True)
+    # The pane's command is this wrapper (tmux reports its shell), not ssh: tell vtabs where it
+    # points so it shows the remote session as a subtree under this window, like an ssh attach.
+    # Our pid rides along: vtabs ignores the tag once we are gone (respawn-pane -k, a crash).
+    pane = os.environ.get("TMUX_PANE", "")
+    if pane:
+        tm("set-option", "-p", "-t", pane, "@vtabs-remote", f"{host}|{SOCK}|{name}|{os.getpid()}")
+
+        def untag_and_exit(signum, _frame):
+            tm("set-option", "-pu", "-t", pane, "@vtabs-remote")
+            sys.exit(128 + signum)
+
+        signal.signal(signal.SIGHUP, untag_and_exit)
+        signal.signal(signal.SIGTERM, untag_and_exit)
+    while True:
+        try:
+            rc = subprocess.call(["ssh", "-t", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                                  host, remote])
+        except KeyboardInterrupt:  # Ctrl-C while ssh is still connecting: stop, untag, drop to a shell
+            break
+        if rc in (0, 42):
+            print(f"\n[session-move] {name} on {host} has ended. This pane is a local shell now.")
+            break
+        print(f"\n[session-move] connection to {host} lost (rc {rc}); reconnecting in 3s, Ctrl-C to stop")
+        try:
+            time.sleep(3)
+        except KeyboardInterrupt:
+            break
+    if pane:
+        tm("set-option", "-pu", "-t", pane, "@vtabs-remote")
+    os.execvp(os.environ.get("SHELL", "/bin/zsh"), [os.environ.get("SHELL", "/bin/zsh"), "-l"])
+
+
+def list_moved(host: str) -> None:
+    states = {}
+    for f in glob.glob(f"{STATE_DIR}/*.json"):
+        with open(f) as fh:
+            s = json.load(fh)
+        states[s["name"]] = s
+    live = ssh(host, f"tmux -L {SOCK} ls -F '#{{session_name}}' 2>/dev/null; true", check=False).split()
+    for n in sorted(set(live) | {k for k, s in states.items() if s["host"] == host}):
+        s = states.get(n, {})
+        print(f"{'running' if n in live else 'ended  '}  {n:<34} {s.get('title', '?')}  (moved {s.get('moved_at', '?')})")
+
+
+def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] == "attach":
+        if len(sys.argv) != 4:
+            die("usage: session-move attach <host> <name>")
+        attach(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "list":
+        ap = argparse.ArgumentParser(prog="session-move list")
+        ap.add_argument("list")
+        ap.add_argument("--host", default="erb-main3")
+        list_moved(ap.parse_args().host)
+        return
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("target", help="pane id (%%123), session:win.pane, or a title substring")
+    ap.add_argument("--host", default="erb-main3")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true", help="move even with background shells or agents running")
+    ap.add_argument("--reply-timeout", type=int, default=600)
+    move(ap.parse_args())
+
+
+if __name__ == "__main__":
+    main()
