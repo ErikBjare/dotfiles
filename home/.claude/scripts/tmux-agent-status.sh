@@ -81,6 +81,7 @@ case "$1" in
             set-option -pu -t "$TMUX_PANE" @cc-cache-exp \; \
             set-option -pu -t "$TMUX_PANE" @agent-refs \; \
             set-option -pu -t "$TMUX_PANE" @agent-ask \; \
+            set-option -pu -t "$TMUX_PANE" @agent-topic \; \
             set-option -pu -t "$TMUX_PANE" @agent-session
         # ...and statusline.py's "already exported" cache for this pane, so
         # the next session in it exports even if its values are the same.

@@ -6,6 +6,10 @@
 #   vtabs-sessions.sh sessions --json --all
 #   vtabs-sessions.sh sessions --query "vtabs lag" --jump
 #   vtabs-sessions.sh jump '$0:@118' %818
+#   vtabs-sessions.sh topic codex "Parser benchmarks"    (inside that pane)
+#   vtabs-sessions.sh topic claude --clear %42           (explicit target)
+# Topics change sidebar and search labels. Native renames take precedence.
+# The original title remains searchable. No transcript or terminal title edits.
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 here=$(dirname "$(readlink -f "$0")")
 

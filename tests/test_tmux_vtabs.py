@@ -69,6 +69,52 @@ def text(rows):
     return ["".join(t for t, _ in segs).rstrip() for segs, _, _ in rows]
 
 
+class TopicTests(unittest.TestCase):
+    def apply(self, p, name, title="Cache invalidation"):
+        with patch.object(vtabs, "live_panes", return_value=[p]), patch.object(vtabs, "tmux") as run:
+            vtabs.topic(name, title, "%1")
+            p["@agent-topic"] = run.call_args.args[-1]
+
+    def test_sidebar_search_and_native_rename(self):
+        for name in ("claude", "codex", "agy"):
+            p = pane(pane_current_command=name, pane_title="✳ Brief", **{"@agent-session": "one"})
+            self.apply(p, name)
+            p["pane_title"] = "⠋ Brief"
+            self.assertEqual(vtabs.window_info([p])["label"], "Cache invalidation")
+            entries = vtabs.session_entries([p], {}, 1)
+            for word in ("brief", "invalidation"):
+                self.assertEqual(vtabs.search(entries, word)[0]["title"], "Cache invalidation")
+            p["pane_title"] = "My title"
+            self.assertEqual(vtabs.pane_label(p), "My title")
+            p.update(pane_title="Brief", **{"@agent-session": "two"})
+            self.assertEqual(vtabs.pane_label(p), "Brief")
+            p.update(pane_current_command="fish", **{"@agent-session": "one"})
+            self.assertEqual(vtabs.pane_label(p), "proj")
+
+    def test_gptme_status_remote_and_old_cache(self):
+        p = pane(pane_current_command="Python", state="working", pane_title="gptme - 🤔 generating - proj",
+                 **{"@agent-harness": "gptme"})
+        self.apply(p, "gptme")
+        for value in ("gptme - 🛠️ running shell - proj", "gptme - proj", "gptme: proj"):
+            p["pane_title"] = value
+            self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        for layout, expected in [(vtabs.FIELDS, "Cache invalidation"), (vtabs.LEGACY_FIELDS, "gptme: proj")]:
+            line = vtabs.SEP.join(p.get(f, "") for f in layout)
+            remote, _ = vtabs.parse_remote(line, "box")
+            self.assertEqual(vtabs.pane_label(remote[0]), expected)
+        p["pane_title"] = "gptme: other"
+        self.assertEqual(vtabs.pane_label(p), "gptme: other")
+
+    def test_reject_bad_input(self):
+        p = pane(pane_current_command="codex", pane_title="Brief")
+        for name, title in [("agy", "Name"), ("codex", "a\tb"), ("codex", "a" * 81)]:
+            with self.assertRaises(SystemExit):
+                self.apply(p, name, title)
+        for raw in ("oops", "{}", json.dumps(["codex", "", "Brief", "\x1b[31m"])):
+            p["@agent-topic"] = raw
+            self.assertEqual(vtabs.pane_label(p), "Brief")
+
+
 class LayoutTests(unittest.TestCase):
     def test_labels(self):
         self.assertEqual(

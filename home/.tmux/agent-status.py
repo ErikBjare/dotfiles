@@ -211,6 +211,7 @@ static void report_state(const char *state) {
             (char *)g_tmux_bin, "-S", (char *)g_socket,
             "set-option", "-pu", "-t", (char *)g_pane, "@agent-state", ";",
             "set-option", "-pu", "-t", (char *)g_pane, "@agent-state-since", ";",
+            "set-option", "-pu", "-t", (char *)g_pane, "@agent-topic", ";",
             "set-option", "-pu", "-t", (char *)g_pane, "@agent-harness",
             NULL
         };
@@ -703,6 +704,7 @@ def reporter(pane):
             tmux(
                 "set-option", "-pu", "-t", pane, "@agent-state", ";",
                 "set-option", "-pu", "-t", pane, "@agent-state-since", ";",
+                "set-option", "-pu", "-t", pane, "@agent-topic", ";",
                 "set-option", "-pu", "-t", pane, "@agent-harness",
             )  # fmt: skip
         else:

@@ -369,6 +369,7 @@ class ReporterTests(unittest.TestCase):
         unset = (
             "set-option", "-pu", "-t", "%3", "@agent-state", ";",
             "set-option", "-pu", "-t", "%3", "@agent-state-since", ";",
+            "set-option", "-pu", "-t", "%3", "@agent-topic", ";",
             "set-option", "-pu", "-t", "%3", "@agent-harness",
         )  # fmt: skip
         done = (*module.set_state("%3", "done", 1000), ";",
