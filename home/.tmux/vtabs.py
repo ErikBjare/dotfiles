@@ -521,8 +521,8 @@ def pane_label(pane):
     if record[0] != name or not topic_owner_matches(pane, record[1]):
         return label
     key, title = record[2:4]
-    # A remote poll sees the raw launch command instead of the local
-    # transcript fallback. Only accept that exact alternate key remotely.
+    # A remote poll can see a raw launch title or hostname instead of
+    # the local fallback. Only accept that exact alternate key remotely.
     if pane.get("remote") and len(record) == 5:
         key = record[4]
     if (key == topic_key(name, label) and isinstance(title, str)
@@ -550,10 +550,9 @@ def topic(name="", title="", target=""):
     if not owner:
         raise SystemExit("cannot identify the foreground agent")
     record = [name, owner, key, title]
-    if name == "claude":
-        remote_key = native_label(dict(p, remote=True))
-        if remote_key != key:
-            record.append(remote_key)
+    remote_key = topic_key(name, native_label(dict(p, remote=True)))
+    if remote_key != key:
+        record.append(remote_key)
     tmux("set-option", "-p", "-t", target, "@agent-topic", json.dumps(record), check=True)
 
 
@@ -576,7 +575,8 @@ def native_label(pane):
                 break  # the inner title may itself start with "[tag]"
     # Drop status glyphs Claude Code/gptme/agy prefix to the title ("✳ ", "✦ ", spinners).
     title = re.sub(r"^[^\w@~/(\[]+", "", title).strip()
-    if title and title not in HOSTNAMES:
+    # The observer's hostname has no bearing on another machine's title.
+    if title and (pane.get("remote") or title not in HOSTNAMES):
         return title
     return f"{cmd}:{where}"
 

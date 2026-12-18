@@ -117,6 +117,17 @@ class TopicTests(unittest.TestCase):
         p["pane_title"] = "gptme: other"
         self.assertEqual(vtabs.pane_label(p), "gptme: other")
 
+    def test_remote_default_hostname_is_a_local_placeholder(self):
+        p = pane(pane_current_command="codex", pane_title="buildbox", **{"@agent-session": "one"})
+        with patch.object(vtabs, "HOSTNAMES", {"buildbox"}):
+            self.assertEqual(vtabs.native_label(p), "codex:proj")
+            self.apply(p, "codex")
+            self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        p["remote"] = "work"
+        self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        p["pane_title"] = "Renamed"
+        self.assertEqual(vtabs.pane_label(p), "Renamed")
+
     def test_remote_claude_launch_title(self):
         p = pane(pane_current_command="claude", pane_title="claude --resume", **{"@agent-session": "one"})
         with patch.object(vtabs, "claude_transcript_title", return_value="First turn"):
