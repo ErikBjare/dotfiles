@@ -91,6 +91,18 @@ class TopicTests(unittest.TestCase):
             p.update(pane_current_command="fish", **{"@agent-session": "one"})
             self.assertEqual(vtabs.pane_label(p), "proj")
 
+    def test_gptme_console_script_without_status(self):
+        ps = "100 1 Ss pts/2 bash\n101 100 S+ pts/2 python -E /bin/gptme-tui -r"
+        agents = vtabs.pane_agents(ps, {"100": "%1"})
+        p = pane(pane_current_command="python", pane_title="gptme: proj")
+        self.assertIsNone(vtabs.harness(p))
+        vtabs.apply_agents([p], agents)
+        self.assertEqual(vtabs.harness(p), "gptme")
+        self.apply(p, "gptme")
+        self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        self.assertEqual(vtabs.harness(pane(pane_current_command="gptme-tui")), "gptme")
+        self.assertFalse(vtabs.pane_agents(ps.replace("gptme-tui", "gptme-server"), {"100": "%1"}))
+
     def test_gptme_status_remote_and_old_cache(self):
         p = pane(pane_current_command="Python", state="working", pane_title="gptme - 🤔 generating - proj",
                  **{"@agent-harness": "gptme"})

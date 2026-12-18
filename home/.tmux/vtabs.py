@@ -355,7 +355,9 @@ def apply_agents(panes, agents):
     stale-state clearing. The real command is kept as pane_shell_command."""
     for p in panes:
         agent = agents.get(p["pane_id"])
-        if agent in HARNESSES and p["pane_current_command"] in SHELLS:
+        # A Python console script can appear to tmux as just "python".
+        command = p["pane_current_command"]
+        if agent in HARNESSES and (command in SHELLS or (agent == "gptme" and GPTME_PROCESS.fullmatch(command))):
             p["pane_shell_command"] = p["pane_current_command"]
             p["pane_current_command"] = agent
 
@@ -773,6 +775,8 @@ def harness(pane):
     """The agent harness in a pane: @agent-harness (set by agent-status.py
     for gptme, which runs as a python process), else its command's name."""
     command = pane["pane_current_command"]
+    if command == "gptme-tui":
+        return "gptme"
     if command in HARNESSES:  # a running agent's own name beats a leftover tag
         return command
     if command in SHELLS:  # back at a shell: whatever ran has ended
@@ -1330,6 +1334,8 @@ def pane_agents(ps_text, panes):
             pid, ppid, st, term, args = parts
             parent[pid], tty[pid] = ppid, term
             name = proc_name(args)
+            if name == "gptme-tui":
+                name = "gptme"
             if "+" in st and name in HARNESSES and pid not in panes:
                 fg_agents.append((pid, name))
     # The agent closest to the shell: one it started (agy running `claude -p`)
