@@ -32,7 +32,8 @@ bindsym $mod+Mod1+Shift+Down move down
 bindsym $mod+Mod1+Shift+Up move up
 bindsym $mod+Mod1+Shift+Right move right
 bindsym $mod+Mod1+h split h
-bindsym $mod+Mod1+b split h  # macOS form (Karabiner eats cmd+alt+h there)
+# macOS form (Karabiner turns cmd+alt+h into alt+left there)
+bindsym $mod+Mod1+b split h
 bindsym $mod+Mod1+v split v
 bindsym $mod+Mod1+f fullscreen toggle
 bindsym $mod+Mod1+q kill
