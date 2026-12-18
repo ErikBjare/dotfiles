@@ -152,6 +152,22 @@ class TopicTests(unittest.TestCase):
                 remote, _ = vtabs.parse_remote(line + "\n" + extra, "box")
                 self.assertEqual(vtabs.pane_label(remote[0]) == "Cache invalidation", extra == evidence)
 
+    def test_remote_statusless_python_needs_the_recorded_pid(self):
+        p = pane(pane_current_command="gptme", pane_title="gptme: proj",
+                 pane_tty="/dev/ttys001", agent_pid="101")
+        self.apply(p, "gptme")
+        p["pane_current_command"] = "python3.13"
+        for pid, ok in [("101", True), ("102", False)]:
+            line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
+            remote, _ = vtabs.parse_remote(line + "\nagent\ts001\trunner\t" + pid, "box")
+            self.assertEqual(vtabs.pane_label(remote[0]) == "Cache invalidation", ok)
+            self.assertEqual(bool(vtabs.session_entries(remote, {}, 1)), ok)
+        for record in ("[]", "bad", json.dumps([[], 101, "proj", "No"])):
+            p["@agent-topic"] = record
+            line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
+            remote, _ = vtabs.parse_remote(line + "\nagent\ts001\trunner\t101", "box")
+            self.assertIsNone(vtabs.harness(remote[0]))
+
     def test_same_pane_and_title_new_process_without_shell_integration(self):
         p = pane(pane_pid="100", pane_current_command="codex", pane_tty="/dev/pts/2")
         def scan(pid):

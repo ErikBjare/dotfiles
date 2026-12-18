@@ -504,20 +504,27 @@ def topic_owner_matches(pane, owner):
         return False
 
 
+def topic_record(pane):
+    raw = pane.get("@agent-topic")
+    if raw:
+        try:
+            record = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+        if (isinstance(record, list) and len(record) in (4, 5)
+                and isinstance(record[0], str) and record[0] in HARNESSES):
+            return record
+    return None
+
+
 def pane_label(pane):
     label = native_label(pane)
-    raw = pane.get("@agent-topic")
-    if not raw:
+    record = topic_record(pane)
+    if not record:
         return label
     name = session_harness(pane, pane.get("remote"))
-    try:
-        record = json.loads(raw)
-    except (ValueError, RecursionError):
-        return label
     # Tied to this conversation AND its original name: /rename wins. Never
     # interpret the override as a tmux format or trust remote control bytes.
-    if not name or not isinstance(record, list) or len(record) not in (4, 5):
-        return label
     if record[0] != name or not topic_owner_matches(pane, record[1]):
         return label
     key, title = record[2:4]
@@ -2586,9 +2593,14 @@ def parse_remote(text, host):
         # BSD ps abbreviates /dev/ttys001 to s001. Ambiguous groups stay
         # untouched (e.g. a second harness launched by the first).
         found = agents.get(tty) or agents.get(tty.removeprefix("tty"), {})
-        # An interpreter can confirm a known pid, never identify a harness.
         p["foreground_pids"] = list(found)
         names = set(found.values()) - {"runner"}
+        if found and not names:
+            # macOS can report only the Python interpreter for gptme-tui.
+            # Trust a recorded harness only for its own foreground PID.
+            record = topic_record(p)
+            if record and type(record[1]) is int and topic_owner_matches(p, record[1]):
+                names.add(record[0])
         if tty and len(names) == 1:
             apply_agents([p], {p["pane_id"]: next(iter(names))})
     return panes, clients
