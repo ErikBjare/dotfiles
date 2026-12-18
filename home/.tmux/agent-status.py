@@ -205,7 +205,15 @@ static int run_tmux(char *const argv[], char *out, size_t out_cap) {
 
 static void report_state(const char *state) {
     if (strcmp(state, "clear") == 0) {
-        if (g_cleared) return;
+        /* A topic can be set outside OSC between two prompts. */
+        if (g_cleared) {
+            char *unset[] = {
+                (char *)g_tmux_bin, "-S", (char *)g_socket,
+                "set-option", "-pu", "-t", (char *)g_pane, "@agent-topic", NULL
+            };
+            run_tmux(unset, NULL, 0);
+            return;
+        }
         g_cleared = 1;
         char *argv[] = {
             (char *)g_tmux_bin, "-S", (char *)g_socket,
@@ -699,6 +707,8 @@ def reporter(pane):
         nonlocal cleared
         if state == "clear":
             if cleared:
+                # A statusless TUI can get a topic between shell prompts.
+                tmux("set-option", "-pu", "-t", pane, "@agent-topic")
                 return
             cleared = True
             tmux(

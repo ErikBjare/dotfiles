@@ -202,7 +202,7 @@ LEGACY_FIELDS = (
     "@agent-seen @vtabs @cc-ctx @cc-cost @cc-cache-exp @cc-model "
     "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost @agent-refs @agent-ask"
 ).split()
-FIELDS = LEGACY_FIELDS + ["@agent-session", "@agent-topic"]
+FIELDS = LEGACY_FIELDS + ["@agent-session", "@agent-topic", "pane_tty"]
 LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified", "@vtabs-remote"]
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
@@ -496,10 +496,18 @@ def pane_label(pane):
         return label
     # Tied to this conversation AND its original name: /rename wins. Never
     # interpret the override as a tmux format or trust remote control bytes.
-    if (name and isinstance(record, list) and len(record) == 4
-            and record[:3] == [name, pane.get("@agent-session", ""), topic_key(name, label)]
-            and isinstance(record[3], str) and 0 < len(record[3]) <= 80 and record[3].isprintable()):
-        return record[3]
+    if not name or not isinstance(record, list) or len(record) not in (4, 5):
+        return label
+    if record[:2] != [name, pane.get("@agent-session", "")]:
+        return label
+    key, title = record[2:4]
+    # A remote poll sees the raw launch command instead of the local
+    # transcript fallback. Only accept that exact alternate key remotely.
+    if pane.get("remote") and len(record) == 5:
+        key = record[4]
+    if (key == topic_key(name, label) and isinstance(title, str)
+            and 0 < len(title) <= 80 and title.isprintable()):
+        return title
     return label
 
 
@@ -519,6 +527,10 @@ def topic(name="", title="", target=""):
         raise SystemExit("use 1-80 printable characters")
     key = topic_key(name, native_label(p))
     record = [name, p.get("@agent-session", ""), key, title]
+    if name == "claude":
+        remote_key = native_label(dict(p, remote=True))
+        if remote_key != key:
+            record.append(remote_key)
     tmux("set-option", "-p", "-t", target, "@agent-topic", json.dumps(record), check=True)
 
 
@@ -2488,7 +2500,15 @@ POLL_COMMAND = "tmux list-panes -a -F {panes} && tmux list-clients -F {clients}"
 def poll_command():
     panes = SEP.join("#{%s}" % f for f in FIELDS)
     clients = SEP.join(["client", *("#{%s}" % f for f in CLIENT_FIELDS)])
-    return POLL_COMMAND.format(panes=shlex.quote(panes), clients=shlex.quote(clients))
+    command = POLL_COMMAND.format(panes=shlex.quote(panes), clients=shlex.quote(clients))
+    # A remote wrapper can look like bash/python, with no OSC status.
+    # Send only foreground harness names and terminals, never argv. One
+    # optional ps per poll. A missing ps/awk must not lose the tmux rows.
+    scan = r"""ps -x -o tty=,stat=,comm= 2>/dev/null | awk '
+        $2 ~ /[+]/ && $3 ~ /(^|\/)(claude|codex|agy|gptme|gptme-tui)$/ {
+            sub(/^.*\//, "", $3); print "agent\t" $1 "\t" $3
+        }' 2>/dev/null; :"""
+    return command + " && sh -c " + shlex.quote(scan)
 
 
 # Columns of caches written before window_name (e.g. kept disconnected trees).
@@ -2505,6 +2525,7 @@ LAYOUTS = {len(fields): fields for fields in (FIELDS, LEGACY_FIELDS, *OLD_LAYOUT
 def parse_remote(text, host):
     """(panes marked remote, clients) of a poll's output."""
     panes, clients = [], []
+    agents = {}
     for line in text.splitlines():
         values = line.split(SEP)
         if len(values) in LAYOUTS:
@@ -2519,6 +2540,21 @@ def parse_remote(text, host):
             session, cols, rows, activity = values[1:]
             act = int(activity) if activity.isdigit() else 0
             clients.append({"session": session, "size": f"{cols}x{rows}", "activity": act})
+        elif len(values) == 3 and values[0] == "agent":
+            _, tty, agent = values
+            if agent == "gptme-tui":
+                agent = "gptme"
+            if agent in HARNESSES:
+                agents.setdefault(tty, set()).add(agent)
+    for p in panes:
+        if not p.get("@agent-topic"):
+            continue
+        tty = p.get("pane_tty", "").removeprefix("/dev/")
+        # BSD ps abbreviates /dev/ttys001 to s001. Ambiguous groups stay
+        # untouched (e.g. a second harness launched by the first).
+        names = agents.get(tty) or agents.get(tty.removeprefix("tty"))
+        if tty and names and len(names) == 1:
+            apply_agents([p], {p["pane_id"]: next(iter(names))})
     return panes, clients
 
 

@@ -117,6 +117,29 @@ class TopicTests(unittest.TestCase):
         p["pane_title"] = "gptme: other"
         self.assertEqual(vtabs.pane_label(p), "gptme: other")
 
+    def test_remote_claude_launch_title(self):
+        p = pane(pane_current_command="claude", pane_title="claude --resume")
+        with patch.object(vtabs, "claude_transcript_title", return_value="First turn"):
+            self.apply(p, "claude")
+            self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        with patch.object(vtabs, "claude_transcript_title", return_value="Renamed"):
+            self.assertEqual(vtabs.pane_label(p), "Renamed")
+        p["remote"] = "box"
+        self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        p["pane_title"] = "✳ Renamed"
+        self.assertEqual(vtabs.pane_label(p), "Renamed")
+
+    def test_remote_wrapper_requires_foreground_harness_on_same_terminal(self):
+        for name, cmd, tty, term in [("claude", "bash", "pts/2", "pts/2"), ("gptme", "python", "ttys001", "s001")]:
+            p = pane(pane_current_command=name, pane_title="Brief", pane_tty="/dev/" + tty)
+            self.apply(p, name)
+            p["pane_current_command"] = cmd
+            line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
+            evidence = f"agent\t{term}\t{name}"
+            for extra in ("", "agent\tpts/99\tclaude", evidence + f"\nagent\t{term}\tagy", evidence):
+                remote, _ = vtabs.parse_remote(line + "\n" + extra, "box")
+                self.assertEqual(vtabs.pane_label(remote[0]) == "Cache invalidation", extra == evidence)
+
     def test_reject_bad_input(self):
         p = pane(pane_current_command="codex", pane_title="Brief")
         for name, title in [("agy", "Name"), ("codex", "a\tb"), ("codex", "a" * 81)]:
@@ -1155,7 +1178,10 @@ class MoshAndSessionTests(unittest.TestCase):
         cmd = vtabs.poll_command()
         self.assertIn("tmux list-panes -a -F", cmd)
         self.assertIn("tmux list-clients -F", cmd)
-        self.assertEqual(len(shlex.split(cmd)), 10)  # each format is one argument
+        args = shlex.split(cmd)
+        self.assertEqual(args[10:13], ["&&", "sh", "-c"])
+        self.assertEqual(len(args), 14)  # each format and the scan are single arguments
+        self.assertNotIn("args=", args[-1])
 
     def test_view_names_the_session_and_tags_it_for_after_disconnect(self):
         tmp = tempfile.mkdtemp()
