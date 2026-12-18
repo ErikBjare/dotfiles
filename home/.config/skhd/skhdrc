@@ -14,11 +14,17 @@
 #   terminal               mod+return            —
 #   focus window           mod+alt+arrows        cmd+arrows = line start/end
 #   move window            mod+alt+shift+arrows  cmd+shift+arrows = select to line end
-#   split h/v              mod+alt+h/v           cmd-h = hide, cmd-v = paste
+#   split h/v              mod+alt+b/v           cmd-h = hide, cmd-v = paste; b ("beside"), not h:
+#                                                Karabiner maps cmd+h/j/k/l/u/i to arrows/home/end
+#                                                with other modifiers passing through, so
+#                                                cmd+alt+h arrives as alt+left. Don't use those
+#                                                letters in cmd chords.
 #   fullscreen             mod+alt+f             cmd-f = find
 #   close window           mod+alt+q             cmd-q = quit app
-#   layout bsp<->stack     mod+alt+space         cmd-space = Spotlight
-#   focus display          mod+alt+a/d           cmd-a = select all
+#   layout bsp<->stack     mod+alt+space         cmd-space = Spotlight (macOS hotkey 65,
+#                                                Finder search, disabled for this)
+#   focus display          mod+alt+a/d           cmd-a = select all (macOS hotkey 52,
+#                                                Dock hiding = cmd+alt-d, disabled for this)
 #   move space to display  mod+alt+shift+a/d     —
 #   balance windows        mod+alt+shift+e       — (also `b` in resize mode)
 #   app launcher           mod+alt+r             cmd-r = reload (browsers, etc.)
@@ -101,8 +107,8 @@ cmd + alt + shift - down : yabai -m window --warp south
 cmd + alt + shift - up : yabai -m window --warp north
 cmd + alt + shift - right : yabai -m window --warp east
 
-# Split management (i3: mod+h split h, mod+v split v)
-cmd + alt - h : yabai -m window --insert east   # next window opens beside
+# Split management (i3: mod+h split h, mod+v split v; see header for why b)
+cmd + alt - b : yabai -m window --insert east   # next window opens beside
 cmd + alt - v : yabai -m window --insert south  # next window opens below
 
 # Toggle space layout bsp <-> stack (i3: mod+space layout toggle)
