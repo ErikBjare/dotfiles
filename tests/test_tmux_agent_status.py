@@ -271,7 +271,9 @@ class WatchShimTests(unittest.TestCase):
         self.assertEqual(states_set, ["working", "blocked", "done", "waiting"])
         self.assertEqual(seen_calls, 2)  # blocked + done
         self.assertEqual(expire_calls, 1)  # waiting
-        self.assertEqual(unsets, 1)  # 133;A once; duplicate 133;A and EOF clear collapsed
+        self.assertEqual(unsets, 1)  # only one full state reset
+        # The second prompt and EOF still remove independently assigned topics.
+        self.assertEqual(sum("@agent-topic" in ln for ln in lines), 3)
 
     @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
     def test_c_shim_live_tmux_install_and_transitions(self):
@@ -369,11 +371,13 @@ class ReporterTests(unittest.TestCase):
         unset = (
             "set-option", "-pu", "-t", "%3", "@agent-state", ";",
             "set-option", "-pu", "-t", "%3", "@agent-state-since", ";",
+            "set-option", "-pu", "-t", "%3", "@agent-topic", ";",
             "set-option", "-pu", "-t", "%3", "@agent-harness",
         )  # fmt: skip
         done = (*module.set_state("%3", "done", 1000), ";",
                 "set-option", "-p", "-t", "%3", "@agent-harness", "gptme")  # fmt: skip
-        self.assertEqual(sets, [unset, done, unset])
+        topic = ("set-option", "-pu", "-t", "%3", "@agent-topic")
+        self.assertEqual(sets, [unset, topic, done, unset, topic])
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")

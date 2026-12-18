@@ -194,7 +194,7 @@ BADGES = {
 # States that want the user, for `latest` (seen is a finish already looked at).
 ATTENTION = {"blocked", "error", "asks", "done"}
 PRIORITY = {state: i for i, state in enumerate(BADGES)}
-FIELDS = (
+LEGACY_FIELDS = (
     "session_id session_name session_attached window_id window_index window_name "
     "window_active window_bell_flag pane_id pane_pid pane_active "
     "pane_width pane_height pane_current_command pane_current_path "
@@ -202,8 +202,8 @@ FIELDS = (
     "@agent-seen @vtabs @cc-ctx @cc-cost @cc-cache-exp @cc-model "
     "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost @agent-refs @agent-ask"
 ).split()
-# Local panes only: remote polls (and their caches) keep FIELDS' layout.
-LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified", "@agent-session", "@vtabs-remote"]
+FIELDS = LEGACY_FIELDS + ["@agent-session", "@agent-topic", "pane_tty"]
+LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified", "@vtabs-remote"]
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
 # double-quoted. Anything looser would match e.g. "nvim vtabs.py", and
@@ -355,7 +355,9 @@ def apply_agents(panes, agents):
     stale-state clearing. The real command is kept as pane_shell_command."""
     for p in panes:
         agent = agents.get(p["pane_id"])
-        if agent in HARNESSES and p["pane_current_command"] in SHELLS:
+        # A Python console script can appear to tmux as just "python".
+        command = p["pane_current_command"]
+        if agent in HARNESSES and (command in SHELLS or (agent == "gptme" and GPTME_PROCESS.fullmatch(command))):
             p["pane_shell_command"] = p["pane_current_command"]
             p["pane_current_command"] = agent
 
@@ -462,7 +464,106 @@ REMOTE_TITLE = (
 )
 
 
+def topic_key(name, label):
+    # gptme CLI reports "gptme - STATE - NAME", the TUI "gptme: NAME".
+    # Keep the conversation name stable through status and tool changes.
+    if name == "gptme":
+        if label.startswith("gptme: "):
+            return label[7:]
+        label = label.removeprefix("gptme - ")
+        return re.sub(r"^[^\w]*(?:generating|waiting for (?:input|confirmation)|running \S+) - ", "", label)
+    return label
+
+
+def session_harness(pane, remote):
+    # Remote polls omit @agent-harness. A Python process reporting state
+    # there is gptme.
+    name = harness(pane)
+    if not name and remote and pane.get("@agent-state") and GPTME_PROCESS.fullmatch(pane["pane_current_command"]):
+        return "gptme"
+    return name
+
+
+def topic_owner_matches(pane, owner):
+    # A new agent can start in the same shell with the same default title,
+    # even with no OSC prompt or SessionEnd between the two runs.
+    sid = pane.get("@agent-session")
+    if sid:
+        return owner == sid
+    if type(owner) is not int or owner <= 0:
+        return False
+    if pane.get("remote"):
+        return str(owner) in pane.get("foreground_pids", ())
+    if "agent_pid" in pane:  # live_panes has a fresh scan
+        return str(owner) == pane["agent_pid"]
+    # The sidebar's wrapper scan can be ten seconds old. Check that the
+    # actual agent still exists in this pane's terminal session.
+    try:
+        return str(os.getsid(owner)) == pane.get("pane_pid")
+    except (OSError, OverflowError):
+        return False
+
+
+def topic_record(pane):
+    raw = pane.get("@agent-topic")
+    if raw:
+        try:
+            record = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+        if (isinstance(record, list) and len(record) in (4, 5)
+                and isinstance(record[0], str) and record[0] in HARNESSES):
+            return record
+    return None
+
+
 def pane_label(pane):
+    label = native_label(pane)
+    record = topic_record(pane)
+    if not record:
+        return label
+    name = session_harness(pane, pane.get("remote"))
+    # Tied to this conversation AND its original name: /rename wins. Never
+    # interpret the override as a tmux format or trust remote control bytes.
+    if record[0] != name or not topic_owner_matches(pane, record[1]):
+        return label
+    key, title = record[2:4]
+    # A remote poll can see a raw launch title or hostname instead of
+    # the local fallback. Only accept that exact alternate key remotely.
+    if pane.get("remote") and len(record) == 5:
+        key = record[4]
+    if (key == topic_key(name, label) and isinstance(title, str)
+            and 0 < len(title) <= 80 and title.isprintable()):
+        return title
+    return label
+
+
+def topic(name="", title="", target=""):
+    """Set a vtabs-only topic for this agent pane, or remove it with --clear."""
+    target = target or os.environ.get("TMUX_PANE", "")
+    if name not in HARNESSES or not re.fullmatch(r"%\d+", target):
+        raise SystemExit("usage: topic HARNESS 'short title'|--clear [PANE]")
+    p = next((p for p in live_panes() if p["pane_id"] == target), None)
+    if not p or harness(p) != name:
+        raise SystemExit("no matching agent in this pane")
+    if title == "--clear":
+        tmux("set-option", "-pu", "-t", target, "@agent-topic", check=True)
+        return
+    title = title.strip()
+    if not title.isprintable() or not 1 <= len(title) <= 80:
+        raise SystemExit("use 1-80 printable characters")
+    key = topic_key(name, native_label(p))
+    owner = p.get("@agent-session") or int(p.get("agent_pid") or 0)
+    if not owner:
+        raise SystemExit("cannot identify the foreground agent")
+    record = [name, owner, key, title]
+    remote_key = topic_key(name, native_label(dict(p, remote=True)))
+    if remote_key != key:
+        record.append(remote_key)
+    tmux("set-option", "-p", "-t", target, "@agent-topic", json.dumps(record), check=True)
+
+
+def native_label(pane):
     cmd = pane["pane_current_command"]
     where = os.path.basename(pane["pane_current_path"].rstrip("/")) or "/"
     tagged = not pane.get("remote") and remote_tag(pane) is not None  # a wrapper (session-move attach)
@@ -481,7 +582,8 @@ def pane_label(pane):
                 break  # the inner title may itself start with "[tag]"
     # Drop status glyphs Claude Code/gptme/agy prefix to the title ("✳ ", "✦ ", spinners).
     title = re.sub(r"^[^\w@~/(\[]+", "", title).strip()
-    if title and title not in HOSTNAMES:
+    # The observer's hostname has no bearing on another machine's title.
+    if title and (pane.get("remote") or title not in HOSTNAMES):
         return title
     return f"{cmd}:{where}"
 
@@ -715,6 +817,8 @@ def harness(pane):
     """The agent harness in a pane: @agent-harness (set by agent-status.py
     for gptme, which runs as a python process), else its command's name."""
     command = pane["pane_current_command"]
+    if command == "gptme-tui":
+        return "gptme"
     if command in HARNESSES:  # a running agent's own name beats a leftover tag
         return command
     if command in SHELLS:  # back at a shell: whatever ran has ended
@@ -1260,11 +1364,12 @@ def pane_procs(ps_text, lsof_text, panes):
 AGENTS_PS = ["ps", "-ax", "-o", "pid=,ppid=,stat=,tty=,args="]
 
 
-def pane_agents(ps_text, panes):
+def pane_agents(ps_text, panes, owners=None):
     """{pane_id: harness} for panes whose foreground process group (stat "+")
     on the pane's own terminal runs an agent harness under the pane's shell.
     ps_text: AGENTS_PS output; panes: {pane_pid: pane_id}. The tty must match
-    the shell's: a backgrounded `script ... claude` is foreground on its own pty."""
+    the shell's: a backgrounded `script ... claude` is foreground on its own pty.
+    Optionally collect the owning pids, including directly exec'd agents."""
     parent, tty, fg_agents = {}, {}, []
     for line in ps_text.splitlines():
         parts = line.split(None, 4)
@@ -1272,8 +1377,13 @@ def pane_agents(ps_text, panes):
             pid, ppid, st, term, args = parts
             parent[pid], tty[pid] = ppid, term
             name = proc_name(args)
-            if "+" in st and name in HARNESSES and pid not in panes:
-                fg_agents.append((pid, name))
+            if name == "gptme-tui":
+                name = "gptme"
+            if "+" in st and name in HARNESSES:
+                if pid not in panes:
+                    fg_agents.append((pid, name))
+                elif owners is not None:
+                    owners[panes[pid]] = (name, pid)
     # The agent closest to the shell: one it started (agy running `claude -p`)
     # is foreground too, and may have a lower pid after wraparound.
     best = {}
@@ -1283,12 +1393,15 @@ def pane_agents(ps_text, panes):
             if cur in panes:
                 same_tty = tty.get(pid) == tty.get(cur) and tty.get(pid) not in (None, "??", "-")
                 if same_tty and (panes[cur] not in best or depth < best[panes[cur]][0]):
-                    best[panes[cur]] = (depth, name)
+                    best[panes[cur]] = (depth, name, pid)
                 break
             seen.add(cur)
             cur = parent.get(cur)
             depth += 1
-    return {pane: name for pane, (_, name) in best.items()}
+    if owners is not None:
+        for pane, (_, name, pid) in best.items():
+            owners.setdefault(pane, (name, pid))
+    return {pane: name for pane, (_, name, _) in best.items()}
 
 
 def procs():
@@ -2424,23 +2537,35 @@ POLL_COMMAND = "tmux list-panes -a -F {panes} && tmux list-clients -F {clients}"
 def poll_command():
     panes = SEP.join("#{%s}" % f for f in FIELDS)
     clients = SEP.join(["client", *("#{%s}" % f for f in CLIENT_FIELDS)])
-    return POLL_COMMAND.format(panes=shlex.quote(panes), clients=shlex.quote(clients))
+    command = POLL_COMMAND.format(panes=shlex.quote(panes), clients=shlex.quote(clients))
+    # A remote wrapper can look like bash/python, with no OSC status.
+    # Send only foreground harness/runner, terminal and pid, never argv. One
+    # optional ps per poll. A missing ps/awk must not lose the tmux rows.
+    scan = r"""ps -x -o tty=,stat=,pid=,comm= 2>/dev/null | awk '
+        $2 ~ /[+]/ {
+            sub(/^.*\//, "", $4)
+            if (tolower($4) ~ /^(python[0-9.]*|node|bun)$/) $4 = "runner"
+            if ($4 ~ /^(claude|codex|agy|gptme|gptme-tui|runner)$/)
+                print "agent\t" $1 "\t" $4 "\t" $3
+        }' 2>/dev/null; :"""
+    return command + " && sh -c " + shlex.quote(scan)
 
 
 # Columns of caches written before window_name (e.g. kept disconnected trees).
 # Cache files written by older versions: before @agent-ask, before @agent-refs,
 # and before window_name.
 OLD_LAYOUTS = (
-    [f for f in FIELDS if f != "@agent-ask"],
-    [f for f in FIELDS if f not in ("@agent-ask", "@agent-refs")],
-    [f for f in FIELDS if f not in ("@agent-ask", "@agent-refs", "window_name")],
+    [f for f in LEGACY_FIELDS if f != "@agent-ask"],
+    [f for f in LEGACY_FIELDS if f not in ("@agent-ask", "@agent-refs")],
+    [f for f in LEGACY_FIELDS if f not in ("@agent-ask", "@agent-refs", "window_name")],
 )
-LAYOUTS = {len(fields): fields for fields in (FIELDS, *OLD_LAYOUTS)}
+LAYOUTS = {len(fields): fields for fields in (FIELDS, LEGACY_FIELDS, *OLD_LAYOUTS)}
 
 
 def parse_remote(text, host):
     """(panes marked remote, clients) of a poll's output."""
     panes, clients = [], []
+    agents = {}
     for line in text.splitlines():
         values = line.split(SEP)
         if len(values) in LAYOUTS:
@@ -2455,6 +2580,29 @@ def parse_remote(text, host):
             session, cols, rows, activity = values[1:]
             act = int(activity) if activity.isdigit() else 0
             clients.append({"session": session, "size": f"{cols}x{rows}", "activity": act})
+        elif len(values) == 4 and values[0] == "agent":
+            _, tty, agent, pid = values
+            if agent == "gptme-tui":
+                agent = "gptme"
+            if (agent in HARNESSES or agent == "runner") and pid.isdecimal():
+                agents.setdefault(tty, {})[pid] = agent
+    for p in panes:
+        if not p.get("@agent-topic"):
+            continue
+        tty = p.get("pane_tty", "").removeprefix("/dev/")
+        # BSD ps abbreviates /dev/ttys001 to s001. Ambiguous groups stay
+        # untouched (e.g. a second harness launched by the first).
+        found = agents.get(tty) or agents.get(tty.removeprefix("tty"), {})
+        p["foreground_pids"] = list(found)
+        names = set(found.values()) - {"runner"}
+        if found and not names:
+            # macOS can report only the Python interpreter for gptme-tui.
+            # Trust a recorded harness only for its own foreground PID.
+            record = topic_record(p)
+            if record and type(record[1]) is int and topic_owner_matches(p, record[1]):
+                names.add(record[0])
+        if tty and len(names) == 1:
+            apply_agents([p], {p["pane_id"]: next(iter(names))})
     return panes, clients
 
 
@@ -4535,7 +4683,7 @@ STALE_AFTER = 15
 SHELL_FORMAT = "#{m/r:^(" + "|".join(sorted(SHELLS)) + ")$,#{pane_current_command}}"
 # Not @cc-*: the widget already ignores them without @agent-state, and
 # statusline.py's export cache assumes only SessionEnd unsets them.
-AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen", "@agent-harness", "@agent-ask")
+AGENT_OPTIONS = ("@agent-state", "@agent-state-since", "@agent-seen", "@agent-harness", "@agent-ask", "@agent-topic")
 
 
 def clear_stale(panes, now, at_shell, procs, procs_at):
@@ -4700,7 +4848,12 @@ def live_panes():
         ps_text = subprocess.run(AGENTS_PS, capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         ps_text = ""  # tmux's own view still finds ordinary agent panes
-    apply_agents(panes, pane_agents(ps_text, {p["pane_pid"]: p["pane_id"] for p in panes if p.get("pane_pid")}))
+    owners = {}
+    pane_map = {p["pane_pid"]: p["pane_id"] for p in panes if p.get("pane_pid")}
+    apply_agents(panes, pane_agents(ps_text, pane_map, owners))
+    for p in panes:
+        name, pid = owners.get(p["pane_id"], (None, None))
+        p["agent_pid"] = pid if name == harness(p) else None
     return panes
 
 
@@ -4768,11 +4921,7 @@ def session_entries(panes, remotes, now, windows_too=False):
     def add(p, target, host):
         # A running harness only: @agent-state outlives an agent that exited
         # without SessionEnd (agy, a crash), and the pane is a shell again.
-        name = harness(p)
-        if not name and host and p.get("@agent-state") and GPTME_PROCESS.fullmatch(p["pane_current_command"]):
-            # Remote polls carry FIELDS only, not the @agent-harness tag: a
-            # Python process that reports a state there is gptme.
-            name = "gptme"
+        name = session_harness(p, host)
         if p["sidebar"] or not name:
             return
         if not host:
@@ -4781,6 +4930,9 @@ def session_entries(panes, remotes, now, windows_too=False):
         refs = [{"ref": ref, "acted": acted, "when": when} for ref, acted, when in pane_refs(p)]
         since = p.get("@agent-state-since", "")
         keywords = [os.path.basename(path), p["session_name"], p.get("window_name", ""), name or "", host]
+        title = pane_label(p)
+        if p.get("@agent-topic") and title != (original := native_label(p)):
+            keywords.append(original)
         for r in refs:
             keywords += [r["ref"], r["ref"].split("/", 1)[-1], "#" + r["ref"].rsplit("#", 1)[-1]]
         out.append({
@@ -4789,7 +4941,7 @@ def session_entries(panes, remotes, now, windows_too=False):
             "pane": p["pane_id"],
             "host": host,
             "where": f"{host + ':' if host else ''}{p['session_name']}:{p['window_index']}",
-            "title": pane_label(p),
+            "title": title,
             "harness": name or "",
             "state": state_of(p) or "",
             "since": int(since) if since.isdigit() else 0,
@@ -5018,6 +5170,7 @@ def main(argv):
         "adopt": adopt,
         "find": find,
         "sessions": sessions,
+        "topic": topic,
         "jump": jump,
         "render": render,
         "hub": hub,
@@ -5025,7 +5178,7 @@ def main(argv):
     }
     if command not in commands:
         raise SystemExit(__doc__)
-    if command in ("render", "procs", "hub", "find", "sessions", "jump"):  # sidebar, hub, scan, and find's output
+    if command in ("render", "procs", "hub", "find", "sessions", "topic", "jump"):  # sidebar, hub, scan, and find's output
         commands[command](*args)
         return
     # Everything else runs from hooks and key bindings (run-shell -b): tmux

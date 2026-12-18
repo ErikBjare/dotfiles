@@ -69,6 +69,139 @@ def text(rows):
     return ["".join(t for t, _ in segs).rstrip() for segs, _, _ in rows]
 
 
+class TopicTests(unittest.TestCase):
+    def apply(self, p, name, title="Cache invalidation"):
+        with patch.object(vtabs, "live_panes", return_value=[p]), patch.object(vtabs, "tmux") as run:
+            vtabs.topic(name, title, "%1")
+            p["@agent-topic"] = run.call_args.args[-1]
+
+    def test_sidebar_search_and_native_rename(self):
+        for name in ("claude", "codex", "agy"):
+            p = pane(pane_current_command=name, pane_title="✳ Brief", **{"@agent-session": "one"})
+            self.apply(p, name)
+            p["pane_title"] = "⠋ Brief"
+            self.assertEqual(vtabs.window_info([p])["label"], "Cache invalidation")
+            entries = vtabs.session_entries([p], {}, 1)
+            for word in ("brief", "invalidation"):
+                self.assertEqual(vtabs.search(entries, word)[0]["title"], "Cache invalidation")
+            p["pane_title"] = "My title"
+            self.assertEqual(vtabs.pane_label(p), "My title")
+            p.update(pane_title="Brief", **{"@agent-session": "two"})
+            self.assertEqual(vtabs.pane_label(p), "Brief")
+            p.update(pane_current_command="fish", **{"@agent-session": "one"})
+            self.assertEqual(vtabs.pane_label(p), "proj")
+
+    def test_gptme_console_script_without_status(self):
+        ps = "100 1 Ss pts/2 bash\n101 100 S+ pts/2 python -E /bin/gptme-tui -r"
+        agents = vtabs.pane_agents(ps, {"100": "%1"})
+        p = pane(pane_current_command="python", pane_title="gptme: proj", agent_pid="101")
+        self.assertIsNone(vtabs.harness(p))
+        vtabs.apply_agents([p], agents)
+        self.assertEqual(vtabs.harness(p), "gptme")
+        self.apply(p, "gptme")
+        self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        self.assertEqual(vtabs.harness(pane(pane_current_command="gptme-tui")), "gptme")
+        self.assertFalse(vtabs.pane_agents(ps.replace("gptme-tui", "gptme-server"), {"100": "%1"}))
+
+    def test_gptme_status_remote_and_old_cache(self):
+        p = pane(pane_current_command="Python", state="working", pane_title="gptme - 🤔 generating - proj",
+                 **{"@agent-harness": "gptme", "@agent-session": "one"})
+        self.apply(p, "gptme")
+        for value in ("gptme - 🛠️ running shell - proj", "gptme - proj", "gptme: proj"):
+            p["pane_title"] = value
+            self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        for layout, expected in [(vtabs.FIELDS, "Cache invalidation"), (vtabs.LEGACY_FIELDS, "gptme: proj")]:
+            line = vtabs.SEP.join(p.get(f, "") for f in layout)
+            remote, _ = vtabs.parse_remote(line, "box")
+            self.assertEqual(vtabs.pane_label(remote[0]), expected)
+        p["pane_title"] = "gptme: other"
+        self.assertEqual(vtabs.pane_label(p), "gptme: other")
+
+    def test_remote_default_hostname_is_a_local_placeholder(self):
+        p = pane(pane_current_command="codex", pane_title="buildbox", **{"@agent-session": "one"})
+        with patch.object(vtabs, "HOSTNAMES", {"buildbox"}):
+            self.assertEqual(vtabs.native_label(p), "codex:proj")
+            self.apply(p, "codex")
+            self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        p["remote"] = "work"
+        self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        p["pane_title"] = "Renamed"
+        self.assertEqual(vtabs.pane_label(p), "Renamed")
+
+    def test_remote_claude_launch_title(self):
+        p = pane(pane_current_command="claude", pane_title="claude --resume", **{"@agent-session": "one"})
+        with patch.object(vtabs, "claude_transcript_title", return_value="First turn"):
+            self.apply(p, "claude")
+            self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        with patch.object(vtabs, "claude_transcript_title", return_value="Renamed"):
+            self.assertEqual(vtabs.pane_label(p), "Renamed")
+        p["remote"] = "box"
+        self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        p["pane_title"] = "✳ Renamed"
+        self.assertEqual(vtabs.pane_label(p), "Renamed")
+
+    def test_remote_wrapper_requires_foreground_harness_on_same_terminal(self):
+        for name, cmd, tty, term in [("claude", "bash", "pts/2", "pts/2"), ("gptme", "python", "ttys001", "s001")]:
+            p = pane(pane_current_command=name, pane_title="Brief", pane_tty="/dev/" + tty, agent_pid="101")
+            self.apply(p, name)
+            p["pane_current_command"] = cmd
+            line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
+            evidence = f"agent\t{term}\t{name}\t101"
+            for extra in ("", "agent\tpts/99\tclaude\t101", evidence + f"\nagent\t{term}\tagy\t102",
+                          f"agent\t{term}\t{name}\t103", evidence):
+                remote, _ = vtabs.parse_remote(line + "\n" + extra, "box")
+                self.assertEqual(vtabs.pane_label(remote[0]) == "Cache invalidation", extra == evidence)
+
+    def test_remote_statusless_python_needs_the_recorded_pid(self):
+        p = pane(pane_current_command="gptme", pane_title="gptme: proj",
+                 pane_tty="/dev/ttys001", agent_pid="101")
+        self.apply(p, "gptme")
+        p["pane_current_command"] = "python3.13"
+        for pid, ok in [("101", True), ("102", False)]:
+            line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
+            remote, _ = vtabs.parse_remote(line + "\nagent\ts001\trunner\t" + pid, "box")
+            self.assertEqual(vtabs.pane_label(remote[0]) == "Cache invalidation", ok)
+            self.assertEqual(bool(vtabs.session_entries(remote, {}, 1)), ok)
+        for record in ("[]", "bad", json.dumps([[], 101, "proj", "No"])):
+            p["@agent-topic"] = record
+            line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
+            remote, _ = vtabs.parse_remote(line + "\nagent\ts001\trunner\t101", "box")
+            self.assertIsNone(vtabs.harness(remote[0]))
+
+    def test_same_pane_and_title_new_process_without_shell_integration(self):
+        p = pane(pane_pid="100", pane_current_command="codex", pane_tty="/dev/pts/2")
+        def scan(pid):
+            ps = f"100 1 Ss pts/2 bash\n{pid} 100 S+ pts/2 codex"
+            with patch.object(vtabs, "snapshot", return_value=[dict(p)]), patch.object(
+                vtabs.subprocess, "run", return_value=types.SimpleNamespace(stdout=ps)
+            ):
+                return vtabs.live_panes()[0]
+        with self.assertRaises(SystemExit):
+            self.apply(p, "codex")
+        first = scan("101")
+        self.apply(first, "codex")
+        self.assertEqual(vtabs.pane_label(first), "Cache invalidation")
+        p["@agent-topic"] = first["@agent-topic"]
+        self.assertEqual(vtabs.pane_label(scan("102")), "codex:proj")
+        with patch.object(os, "getsid", return_value=100):
+            self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        with patch.object(os, "getsid", side_effect=ProcessLookupError):
+            self.assertEqual(vtabs.pane_label(p), "codex:proj")
+        line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
+        for pid, title in [("101", "Cache invalidation"), ("102", "codex:proj")]:
+            remote, _ = vtabs.parse_remote(line + "\nagent\tpts/2\tcodex\t" + pid, "box")
+            self.assertEqual(vtabs.pane_label(remote[0]), title)
+
+    def test_reject_bad_input(self):
+        p = pane(pane_current_command="codex", pane_title="Brief")
+        for name, title in [("agy", "Name"), ("codex", "a\tb"), ("codex", "a" * 81)]:
+            with self.assertRaises(SystemExit):
+                self.apply(p, name, title)
+        for raw in ("oops", "{}", json.dumps(["codex", "", "Brief", "\x1b[31m"])):
+            p["@agent-topic"] = raw
+            self.assertEqual(vtabs.pane_label(p), "Brief")
+
+
 class LayoutTests(unittest.TestCase):
     def test_labels(self):
         self.assertEqual(
@@ -1097,7 +1230,10 @@ class MoshAndSessionTests(unittest.TestCase):
         cmd = vtabs.poll_command()
         self.assertIn("tmux list-panes -a -F", cmd)
         self.assertIn("tmux list-clients -F", cmd)
-        self.assertEqual(len(shlex.split(cmd)), 10)  # each format is one argument
+        args = shlex.split(cmd)
+        self.assertEqual(args[10:13], ["&&", "sh", "-c"])
+        self.assertEqual(len(args), 14)  # each format and the scan are single arguments
+        self.assertNotIn("args=", args[-1])
 
     def test_view_names_the_session_and_tags_it_for_after_disconnect(self):
         tmp = tempfile.mkdtemp()
