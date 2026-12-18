@@ -40,6 +40,14 @@
 sudo yabai --load-sa
 yabai -m signal --add event=dock_did_restart action="sudo yabai --load-sa"
 
+# Refocus after a window closes, is minimized, or its app quits. macOS hands focus
+# to the app's next window (often on another space) or to nothing, which left
+# keystrokes going nowhere. ~/.bin/yabai-refocus is a no-op when something
+# already has focus.
+yabai -m signal --add label="refocus-destroyed" event=window_destroyed action="~/.bin/yabai-refocus"
+yabai -m signal --add label="refocus-minimized" event=window_minimized action="~/.bin/yabai-refocus"
+yabai -m signal --add label="refocus-terminated" event=application_terminated action="~/.bin/yabai-refocus"
+
 # Disable animations and shadows
 yabai -m config window_animation_duration 0.0
 yabai -m config window_animation_frame_rate 120
@@ -119,7 +127,19 @@ yabai -m rule --add app="^Alacritty$" title="^launcher$" manage=off
 
 # Browsers
 yabai -m rule --add app="^Safari$" space="2 🌍"
-yabai -m rule --add app="^Firefox$" space="2 🌍"
+# Firefox's profile picker ("Firefox - Choose a profile"; older builds: "Choose
+# User Profile") must open where you are. The space rule below used to catch
+# it too: the picker was moved, without follow, to space 2, so launching
+# Firefox from another space left it invisible and unfocused. Float it on top,
+# exclude it from the space rule, and focus it when it appears.
+# Other new Firefox windows still go to space 2, but focus follows them there
+# (signal below; window_created only fires for live windows, so the startup
+# `rule --apply` stays flicker-free). Without that, picking a profile or
+# clicking the Dock icon from space 1 sent the window away and looked like
+# nothing opened. Picture-in-Picture stays where you are.
+yabai -m rule --add label="ff-profile" app="^Firefox$" title="^Firefox - Choose" manage=off sub-layer=above
+yabai -m rule --add label="ff-space" app="^Firefox$" title!="^(Firefox - Choose|Picture-in-Picture)" space="2 🌍"
+yabai -m signal --add label="ff-focus-new" event=window_created app="^Firefox$" title!="^Picture-in-Picture" action='yabai -m window $YABAI_WINDOW_ID --focus'
 
 # Dev
 yabai -m rule --add app="^Code$" space="3 🛠️"
