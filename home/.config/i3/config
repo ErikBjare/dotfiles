@@ -40,6 +40,12 @@ bindsym $mod+Mod1+a focus output left
 bindsym $mod+Mod1+d focus output right
 bindsym $mod+Mod1+Shift+a move workspace to output left
 bindsym $mod+Mod1+Shift+d move workspace to output right
+# +alt forms of reload/restart/resize/pop-out (macOS needs them: cmd+shift-r is
+# browser hard reload, cmd-e/cmd-p are app shortcuts). Bare-mod forms stay below.
+bindsym $mod+Mod1+Shift+c reload
+bindsym $mod+Mod1+Shift+r restart
+bindsym $mod+Mod1+e mode "resize"
+bindsym $mod+Mod1+p fullscreen disable, floating enable, resize set 1600 900, sticky enable, move window to position 2220 1200
 
 # Workspace names
 set $ws1 "1 👨‍💻"

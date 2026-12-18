@@ -59,8 +59,11 @@ yabai -m config window_gap 0
 # Reserve space for sketchybar on all displays (bar height 24 + y_offset 8)
 yabai -m config external_bar all:32:0
 
-# Mouse: cmd-drag to move/resize windows (like i3's floating_modifier)
-yabai -m config mouse_modifier cmd
+# Mouse: alt-drag to move/resize windows (like i3's floating_modifier).
+# Not cmd, as on i3: yabai swallowed cmd+click, so cmd+click on a link (open in
+# new tab) needed a second click. alt+click loses only rarer actions
+# (Firefox: save link; terminals: move cursor).
+yabai -m config mouse_modifier alt
 yabai -m config mouse_action1 move
 yabai -m config mouse_action2 resize
 yabai -m config mouse_drop_action swap
@@ -167,6 +170,15 @@ yabai -m rule --add app="^Steam$" space="8 🌈"
 # System
 yabai -m rule --add app="^System Settings$" space="⚙️"
 yabai -m rule --add app="^Activity Monitor$" space="⚙️"
+
+# Float small and fixed-size windows instead of tiling them (i3 floats dialogs
+# on its own; yabai only floats windows that can't be resized).
+yabai -m rule --add app="^System Settings$" manage=off
+yabai -m rule --add app="^(Calculator|Archive Utility|System Information|Software Update|Installer)$" manage=off
+yabai -m rule --add app="^Finder$" title="^(.* Info|Copy|Move|Connect to Server)$" manage=off
+# Steam: only the main library window tiles; friends, login, update and
+# game-launch popups float.
+yabai -m rule --add app="^Steam$" title!="^Steam$" manage=off
 
 # Move any already-open windows to their assigned spaces (rules otherwise only
 # apply to windows created after yabai starts)

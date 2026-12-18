@@ -1,9 +1,11 @@
 #!/bin/bash
-# Give keyboard focus back to a window on the current space when nothing has it.
+# Give keyboard focus to a window on the current space when the focused window
+# isn't visible here (or nothing has focus).
 # Run from yabai signals (window_destroyed, window_minimized,
-# application_terminated): after a close or quit, macOS often focuses nothing,
-# or a window on another space.
-yabai -m query --windows --window >/dev/null 2>&1 && exit 0
+# application_terminated), where macOS often focuses nothing or a window on
+# another space, and after skhd's move-window-to-space (cmd+shift-N), where
+# focus would otherwise follow the window that just left.
+yabai -m query --windows --window 2>/dev/null | jq -e '."is-visible"' >/dev/null && exit 0
 win=$(yabai -m query --windows --space 2>/dev/null | jq -r '
   map(select(.["is-visible"] and .["is-minimized"] == false and .subrole == "AXStandardWindow"))
   | .[0].id // empty')

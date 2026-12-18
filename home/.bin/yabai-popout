@@ -1,0 +1,19 @@
+#!/bin/bash
+# Pop-out player (i3: mod+p, skhd: cmd+alt-p): float the focused window as a
+# small sticky window in the lower-right corner; run again to put it back in
+# the tiling layout. Each state is set explicitly from the window's current
+# state: the old chain of --toggle calls inverted an already-floating or
+# zoomed window instead of popping it out.
+w=$(yabai -m query --windows --window) || exit 0
+is() { [ "$(jq -r ".\"$1\"" <<<"$w")" = true ]; }
+
+if is is-sticky; then
+  yabai -m window --toggle sticky
+  is is-floating && yabai -m window --toggle float
+  exit 0
+fi
+is has-fullscreen-zoom && yabai -m window --toggle zoom-fullscreen
+is is-floating || yabai -m window --toggle float
+yabai -m window --grid 4:4:3:3:1:1
+yabai -m window --toggle sticky
+exit 0

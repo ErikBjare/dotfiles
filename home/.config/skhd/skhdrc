@@ -20,10 +20,13 @@
 #   layout bsp<->stack     mod+alt+space         cmd-space = Spotlight
 #   focus display          mod+alt+a/d           cmd-a = select all
 #   move space to display  mod+alt+shift+a/d     —
-#   balance windows        mod+alt+e             —
+#   balance windows        mod+alt+shift+e       — (also `b` in resize mode)
 #   app launcher           mod+alt+r             cmd-r = reload (browsers, etc.)
 #   float toggle           mod+shift+space       —
-#   resize mode            mod+e                 cmd-e = use selection for find (accepted)
+#   resize mode            mod+alt+e             cmd-e = use selection for find
+#   pop-out player         mod+alt+p             cmd-p = print / Quick Open
+#   reload skhd            mod+alt+shift+c       cmd+shift-c = inspect element
+#   restart yabai          mod+alt+shift+r       cmd+shift-r = hard reload
 #   fullscreen screenshot  ctrl+print (f13)      —
 #   region screenshot      mod+print (f13)       —
 #   workspace N            mod+1..0              cmd-N = app tab switching (accepted)
@@ -35,8 +38,10 @@
 #   (rofi/launcher used to live here; it is now unified on mod+alt+r, see the
 #    table above and ~/.bin/app-launcher. i3 keeps bare mod+r as an alias.)
 #   i3 mod+l = lock          macOS: ctrl+cmd-q (system default)
-#   ctrl-f zoom-fullscreen   macOS-only legacy alias for mod+alt+f
-#   cmd-p pop-out player     i3 uses mod+p (cmd-p would also shadow Print — accepted)
+#   mouse drag modifier      macOS: alt (yabai mouse_modifier); i3: mod. cmd
+#                            swallowed cmd+click on links (open in new tab).
+#   terminal                 macOS: Ghostty's own global keybind cmd+enter, see
+#                            the mod+return binding below.
 # ============================================================================
 
 # Focus workspace by LABEL, not index: moving spaces between displays
@@ -54,20 +59,26 @@ cmd - 8 : ~/.bin/yabai-focus-space "8 🌈"
 cmd - 9 : ~/.bin/yabai-focus-space "9 📔"
 cmd - 0 : ~/.bin/yabai-focus-space "⚙️"
 
-# Move window to workspace (by label, same reason)
-cmd + shift - 1 : yabai -m window --space "1 👨‍💻"
-cmd + shift - 2 : yabai -m window --space "2 🌍"
-cmd + shift - 3 : yabai -m window --space "3 🛠️"
-cmd + shift - 4 : yabai -m window --space "4 📝"
-cmd + shift - 5 : yabai -m window --space "5 🎵"
-cmd + shift - 6 : yabai -m window --space "6 💬"
-cmd + shift - 7 : yabai -m window --space "7 📺"
-cmd + shift - 8 : yabai -m window --space "8 🌈"
-cmd + shift - 9 : yabai -m window --space "9 📔"
-cmd + shift - 0 : yabai -m window --space "⚙️"
+# Move window to workspace (by label, same reason). Focus stays on the current
+# space like i3 (otherwise keystrokes go to the window that just left).
+cmd + shift - 1 : yabai -m window --space "1 👨‍💻"; ~/.bin/yabai-refocus
+cmd + shift - 2 : yabai -m window --space "2 🌍"; ~/.bin/yabai-refocus
+cmd + shift - 3 : yabai -m window --space "3 🛠️"; ~/.bin/yabai-refocus
+cmd + shift - 4 : yabai -m window --space "4 📝"; ~/.bin/yabai-refocus
+cmd + shift - 5 : yabai -m window --space "5 🎵"; ~/.bin/yabai-refocus
+cmd + shift - 6 : yabai -m window --space "6 💬"; ~/.bin/yabai-refocus
+cmd + shift - 7 : yabai -m window --space "7 📺"; ~/.bin/yabai-refocus
+cmd + shift - 8 : yabai -m window --space "8 🌈"; ~/.bin/yabai-refocus
+cmd + shift - 9 : yabai -m window --space "9 📔"; ~/.bin/yabai-refocus
+cmd + shift - 0 : yabai -m window --space "⚙️"; ~/.bin/yabai-refocus
 
 # Window management
-cmd - return : /Applications/Alacritty.app/Contents/MacOS/alacritty
+# Terminal: Ghostty has no AppleScript, and `open -na` spawns a whole extra
+# app instance, so the new window comes from Ghostty's own global keybind
+# (`keybind = global:cmd+enter=new_window` in ~/Library/Application Support/
+# com.mitchellh.ghostty/config.ghostty), which opens on the current space.
+# skhd passes the key through (->) and only launches Ghostty if it isn't running.
+cmd - return -> : pgrep -xq ghostty || open -a Ghostty
 # App launcher (i3: mod+r rofi). +alt because bare cmd-r is "reload" in every
 # browser: macOS collapses onto Cmd the two roles Linux splits between Ctrl
 # (app shortcuts) and Super (WM), so mod+r and reload are the same chord here.
@@ -75,7 +86,6 @@ cmd - return : /Applications/Alacritty.app/Contents/MacOS/alacritty
 cmd + alt - r : ~/.bin/app-launcher
 cmd + alt - q : yabai -m window --close  # i3: mod+q kill
 cmd + alt - f : yabai -m window --toggle zoom-fullscreen  # i3: mod+f
-ctrl - f : yabai -m window --toggle zoom-fullscreen  # legacy alias, kept for muscle memory
 cmd + shift - space : yabai -m window --toggle float  # Using shift+space to avoid Spotlight conflict
 
 # Focus window (cmd+alt to avoid shadowing macOS text navigation on cmd-arrows)
@@ -107,11 +117,11 @@ cmd + alt + shift - a : yabai -m space --display prev
 cmd + alt + shift - d : yabai -m space --display next
 
 # Balance window sizes on current space
-cmd + alt - e : yabai -m space --balance
+cmd + alt + shift - e : yabai -m space --balance
 
 # Reload configs (i3: mod+shift+c reload, mod+shift+r restart)
-cmd + shift - c : pkill -USR1 skhd  # hot-reload this config (skhd isn't a brew service, so --reload can't find a pid-file)
-cmd + shift - r : yabai --restart-service
+cmd + alt + shift - c : pkill -USR1 skhd  # hot-reload this config (skhd isn't a brew service, so --reload can't find a pid-file)
+cmd + alt + shift - r : yabai --restart-service  # was cmd+shift-r = browser hard reload
 
 # Screenshots (i3: Ctrl+Print fullscreen-to-folder, mod+Print region-to-clipboard)
 # PC keyboard "Print Screen" arrives as F13 on macOS, WITH the fn ("secondary
@@ -122,16 +132,22 @@ fn + ctrl - f13 : bash ~/.bin/screenshot.sh --fullscreen
 cmd - f13       : bash ~/.bin/screenshot.sh --region
 fn + cmd - f13  : bash ~/.bin/screenshot.sh --region
 
-# Pop-out player mode (like i3)
-cmd - p : yabai -m window --toggle zoom-fullscreen; \
-         yabai -m window --toggle float; \
-         yabai -m window --grid 4:4:3:3:1:1; \
-         yabai -m window --toggle sticky
+# Pop-out player (i3: mod+p): small sticky float in the lower-right corner;
+# press again to put it back. Sets each state explicitly (see the script).
+cmd + alt - p : ~/.bin/yabai-popout
+
+# Contextual drafting: direct inserts into unchanged focused field, never sends.
+# Preview is a separate inspect/debug action; both capture before opening any UI.
+cmd + alt - g : ~/.local/bin/contextual-draft direct
+cmd + alt + shift - g : ~/.local/bin/contextual-draft preview
 
 # Resize mode (:: creates a new mode in skhd)
-# (yabai 6+ removed window borders, so no border-color feedback; use JankyBorders if you want a visual indicator)
-:: resize @
-cmd - e ; resize
+# Indicator: the sketchybar background turns red while the mode is active
+# (yabai 6+ removed window borders). Leave with escape/return.
+:: default : sketchybar --bar color=0x00000000
+:: resize @ : sketchybar --bar color=0xaa900000
+cmd + alt - e ; resize
+resize < b : yabai -m space --balance
 resize < escape ; default
 resize < return ; default
 
