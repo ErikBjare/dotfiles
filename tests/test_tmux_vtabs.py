@@ -94,7 +94,7 @@ class TopicTests(unittest.TestCase):
     def test_gptme_console_script_without_status(self):
         ps = "100 1 Ss pts/2 bash\n101 100 S+ pts/2 python -E /bin/gptme-tui -r"
         agents = vtabs.pane_agents(ps, {"100": "%1"})
-        p = pane(pane_current_command="python", pane_title="gptme: proj")
+        p = pane(pane_current_command="python", pane_title="gptme: proj", agent_pid="101")
         self.assertIsNone(vtabs.harness(p))
         vtabs.apply_agents([p], agents)
         self.assertEqual(vtabs.harness(p), "gptme")
@@ -105,7 +105,7 @@ class TopicTests(unittest.TestCase):
 
     def test_gptme_status_remote_and_old_cache(self):
         p = pane(pane_current_command="Python", state="working", pane_title="gptme - 🤔 generating - proj",
-                 **{"@agent-harness": "gptme"})
+                 **{"@agent-harness": "gptme", "@agent-session": "one"})
         self.apply(p, "gptme")
         for value in ("gptme - 🛠️ running shell - proj", "gptme - proj", "gptme: proj"):
             p["pane_title"] = value
@@ -118,7 +118,7 @@ class TopicTests(unittest.TestCase):
         self.assertEqual(vtabs.pane_label(p), "gptme: other")
 
     def test_remote_claude_launch_title(self):
-        p = pane(pane_current_command="claude", pane_title="claude --resume")
+        p = pane(pane_current_command="claude", pane_title="claude --resume", **{"@agent-session": "one"})
         with patch.object(vtabs, "claude_transcript_title", return_value="First turn"):
             self.apply(p, "claude")
             self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
@@ -131,14 +131,39 @@ class TopicTests(unittest.TestCase):
 
     def test_remote_wrapper_requires_foreground_harness_on_same_terminal(self):
         for name, cmd, tty, term in [("claude", "bash", "pts/2", "pts/2"), ("gptme", "python", "ttys001", "s001")]:
-            p = pane(pane_current_command=name, pane_title="Brief", pane_tty="/dev/" + tty)
+            p = pane(pane_current_command=name, pane_title="Brief", pane_tty="/dev/" + tty, agent_pid="101")
             self.apply(p, name)
             p["pane_current_command"] = cmd
             line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
-            evidence = f"agent\t{term}\t{name}"
-            for extra in ("", "agent\tpts/99\tclaude", evidence + f"\nagent\t{term}\tagy", evidence):
+            evidence = f"agent\t{term}\t{name}\t101"
+            for extra in ("", "agent\tpts/99\tclaude\t101", evidence + f"\nagent\t{term}\tagy\t102",
+                          f"agent\t{term}\t{name}\t103", evidence):
                 remote, _ = vtabs.parse_remote(line + "\n" + extra, "box")
                 self.assertEqual(vtabs.pane_label(remote[0]) == "Cache invalidation", extra == evidence)
+
+    def test_same_pane_and_title_new_process_without_shell_integration(self):
+        p = pane(pane_pid="100", pane_current_command="codex", pane_tty="/dev/pts/2")
+        def scan(pid):
+            ps = f"100 1 Ss pts/2 bash\n{pid} 100 S+ pts/2 codex"
+            with patch.object(vtabs, "snapshot", return_value=[dict(p)]), patch.object(
+                vtabs.subprocess, "run", return_value=types.SimpleNamespace(stdout=ps)
+            ):
+                return vtabs.live_panes()[0]
+        with self.assertRaises(SystemExit):
+            self.apply(p, "codex")
+        first = scan("101")
+        self.apply(first, "codex")
+        self.assertEqual(vtabs.pane_label(first), "Cache invalidation")
+        p["@agent-topic"] = first["@agent-topic"]
+        self.assertEqual(vtabs.pane_label(scan("102")), "codex:proj")
+        with patch.object(os, "getsid", return_value=100):
+            self.assertEqual(vtabs.pane_label(p), "Cache invalidation")
+        with patch.object(os, "getsid", side_effect=ProcessLookupError):
+            self.assertEqual(vtabs.pane_label(p), "codex:proj")
+        line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
+        for pid, title in [("101", "Cache invalidation"), ("102", "codex:proj")]:
+            remote, _ = vtabs.parse_remote(line + "\nagent\tpts/2\tcodex\t" + pid, "box")
+            self.assertEqual(vtabs.pane_label(remote[0]), title)
 
     def test_reject_bad_input(self):
         p = pane(pane_current_command="codex", pane_title="Brief")
