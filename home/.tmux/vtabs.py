@@ -1636,9 +1636,10 @@ def paint(rows, cols, focused):
         else:
             parts.append(f"\x1b[0;{base}m")
         lines.append("".join(parts))
-    # \x1b[r first: a scroll region left over from an earlier, shorter pane
-    # (tmux keeps it across resizes) made each frame scroll the tree off the
-    # top, leaving only the footer visible. Resetting it every frame self-heals.
+    # \x1b[r first: a stale scroll region shorter than the pane made each frame
+    # scroll the tree off the top, leaving only the footer visible (2026-12-19).
+    # Origin unknown (a plain resize resets it in tmux 3.8), so reset defensively
+    # on every frame: a pane in that state self-heals on its next frame.
     return "\x1b[r\x1b[H" + "\x1b[0m\r\n".join(lines) + "\x1b[0m\x1b[J"
 
 
