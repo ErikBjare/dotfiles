@@ -1636,7 +1636,11 @@ def paint(rows, cols, focused):
         else:
             parts.append(f"\x1b[0;{base}m")
         lines.append("".join(parts))
-    return "\x1b[H" + "\x1b[0m\r\n".join(lines) + "\x1b[0m\x1b[J"
+    # \x1b[r first: a stale scroll region shorter than the pane made each frame
+    # scroll the tree off the top, leaving only the footer visible (2026-12-19).
+    # Origin unknown (a plain resize resets it in tmux 3.8), so reset defensively
+    # on every frame: a pane in that state self-heals on its next frame.
+    return "\x1b[r\x1b[H" + "\x1b[0m\r\n".join(lines) + "\x1b[0m\x1b[J"
 
 
 # ---------------------------------------------------------------- render
@@ -3521,7 +3525,7 @@ int main(int argc, char **argv) {
     sigaction(SIGWINCH, &sa, NULL);
 
     static const char init_seq[] =
-        "\x1b]2;vtabs\x1b\\\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[2J";
+        "\x1b]2;vtabs\x1b\\\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[r\x1b[2J";
     write_all(1, init_seq, sizeof(init_seq) - 1);
 
     struct termios attrs;
@@ -4377,7 +4381,7 @@ def hub():
 def _pane_client_py(pane):
     """Pure-Python fallback thin pane client when no C compiler is available."""
     out = sys.stdout.buffer
-    out.write(b"\x1b]2;vtabs\x1b\\\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[2J")
+    out.write(b"\x1b]2;vtabs\x1b\\\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[r\x1b[2J")
     out.flush()
     try:
         attrs = termios.tcgetattr(0)

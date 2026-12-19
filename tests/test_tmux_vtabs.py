@@ -885,6 +885,12 @@ class RemoteTests(unittest.TestCase):
         rows = vtabs.build([local], local, 40, 20, remotes=remotes)
         self.assertIs(rows[1][2], True)
 
+    def test_paint_resets_scroll_region_before_homing(self):
+        # A stale scroll region shorter than the pane scrolled every frame's
+        # tree into history, leaving only the footer (2026-12-19).
+        frame = vtabs.paint([([("x", "")], None, False)] * 3, 10, False)
+        self.assertTrue(frame.startswith("\x1b[r\x1b[H"))
+
     def test_click_marks_remote_window_current_at_once(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
