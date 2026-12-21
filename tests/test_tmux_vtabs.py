@@ -342,6 +342,36 @@ class LayoutTests(unittest.TestCase):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_version_named_program_is_identified_by_its_argv(self):
+        # Under a shell (pid 101 below 100), or the pane's own process.
+        for ps in ("100 1 Ss ttys001 -fish\n101 100 S+ ttys001 {} --resume", "100 1 Ss+ ttys001 {} --resume"):
+            for argv0, name in [
+                ("claude", "claude"), ("/x/bin/codex", "codex"), ("othertool", None),
+                ("/u/share/claude/versions/2.1.354", "claude"), ("/u/share/other/versions/2.1.354", None),
+            ]:
+                p = pane(pane_current_command="2.1.354", state="working")
+                vtabs.apply_agents([p], vtabs.pane_agents(ps.format(argv0), {"100": "%1"}))
+                self.assertEqual(vtabs.harness(p), name)
+                self.assertEqual(p["pane_current_command"], name or "2.1.354")
+        # Remote: the poll's scan, run on what ps prints there...
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, out in [
+                ("ps", "s001 S+ 101 claude\ns002 S+ 102 /u/share/claude/versions/2.1.354\n"
+                       "s003 S+ 103 /u/share/other/versions/2.1.354\ns004 S 104 claude"),
+                ("tmux", ""),
+            ]:
+                Path(tmp, name).write_text(f"#!/bin/sh\ncat <<'E'\n{out}\nE\n")
+                Path(tmp, name).chmod(0o755)
+            got = subprocess.run(["sh", "-c", vtabs.poll_command()], capture_output=True, text=True,
+                                 env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}).stdout
+        self.assertEqual([r for r in got.splitlines() if r], ["agent\ts001\tclaude\t101", "agent\ts002\tclaude\t102"])
+        # ...is matched to the pane by its terminal.
+        p = pane(pane_current_command="2.1.354", pane_tty="/dev/ttys001")
+        line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
+        for extra, name in [("agent\ts001\tclaude\t101", "claude"), ("agent\ts002\tclaude\t101", None), ("", None)]:
+            remote, _ = vtabs.parse_remote(line + "\n" + extra, "box")
+            self.assertEqual(vtabs.harness(remote[0]), name)
+
     def test_each_harness_has_its_mark(self):
         def row(**kw):
             p = pane(pane_title="✳ Task", state="working", since="990", **kw)
@@ -1392,7 +1422,7 @@ class WrappedAgentTests(unittest.TestCase):
 
     def test_scan_finds_foreground_agents_under_the_shell(self):
         panes = {"100": "%1", "200": "%2", "300": "%3", "400": "%4"}
-        self.assertEqual(vtabs.pane_agents(self.PS, panes), {"%1": "agy"})
+        self.assertEqual(vtabs.pane_agents(self.PS, panes), {"%1": "agy", "%4": "claude"})
 
     def test_the_agent_closest_to_the_shell_wins(self):
         # agy runs `claude -p` (also foreground); after pid wraparound the child sorts first.

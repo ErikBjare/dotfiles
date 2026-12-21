@@ -347,17 +347,29 @@ def foreground_agents():
         return {}
 
 
+# A program installed as .../versions/2.1.354 behind a symlink (Claude Code's
+# native install): macOS names the process after the file, so tmux reports the
+# version. That says nothing about which program it is; its argv does.
+VERSION_NAME = re.compile(r"\d+\.\d+\.\d+")
+VERSIONED_PATH = re.compile(r"(?<=[^/])/versions/\d+\.\d+\.\d+$")
+
+
 def apply_agents(panes, agents):
     """A pane tmux reports as its shell but whose foreground runs an agent
     (started as `tmux new-window "zsh script"`: no job control, so the agent
     stays in the shell's process group and tmux names the group leader) is
     treated as that agent: title label, harness mark, refs, find, and no
-    stale-state clearing. The real command is kept as pane_shell_command."""
+    stale-state clearing. The real command is kept as pane_shell_command.
+    So is an agent tmux knows only by its version (VERSION_NAME)."""
     for p in panes:
         agent = agents.get(p["pane_id"])
         # A Python console script can appear to tmux as just "python".
         command = p["pane_current_command"]
-        if agent in HARNESSES and (command in SHELLS or (agent == "gptme" and GPTME_PROCESS.fullmatch(command))):
+        if agent in HARNESSES and (
+            command in SHELLS
+            or VERSION_NAME.fullmatch(command)
+            or (agent == "gptme" and GPTME_PROCESS.fullmatch(command))
+        ):
             p["pane_shell_command"] = p["pane_current_command"]
             p["pane_current_command"] = agent
 
@@ -1298,11 +1310,13 @@ INTERPRETER = re.compile(r"(node|bun|deno|python[\d.]*|ruby|php|perl|java|npx|np
 
 def proc_name(args):
     """A short name for a command line; under an interpreter, its script or
-    module (node …/.bin/vite → vite, python -m http.server → http.server)."""
+    module (node …/.bin/vite → vite, python -m http.server → http.server).
+    A versioned install started by its path is named by its directory
+    (…/claude/versions/2.1.354 → claude: Claude Code's teammate panes)."""
     argv = args.split()
     if not argv:
         return "?"
-    base = os.path.basename(argv[0])
+    base = os.path.basename(VERSIONED_PATH.sub("", argv[0]))
     if not INTERPRETER.fullmatch(base.lower()):
         return base
     rest = argv[1:]
@@ -1366,11 +1380,12 @@ AGENTS_PS = ["ps", "-ax", "-o", "pid=,ppid=,stat=,tty=,args="]
 
 def pane_agents(ps_text, panes, owners=None):
     """{pane_id: harness} for panes whose foreground process group (stat "+")
-    on the pane's own terminal runs an agent harness under the pane's shell.
+    on the pane's own terminal runs an agent harness under the pane's shell,
+    or whose own process is one (`tmux new-window claude`).
     ps_text: AGENTS_PS output; panes: {pane_pid: pane_id}. The tty must match
     the shell's: a backgrounded `script ... claude` is foreground on its own pty.
     Optionally collect the owning pids, including directly exec'd agents."""
-    parent, tty, fg_agents = {}, {}, []
+    parent, tty, fg_agents, own = {}, {}, [], {}
     for line in ps_text.splitlines():
         parts = line.split(None, 4)
         if len(parts) == 5:
@@ -1382,8 +1397,10 @@ def pane_agents(ps_text, panes, owners=None):
             if "+" in st and name in HARNESSES:
                 if pid not in panes:
                     fg_agents.append((pid, name))
-                elif owners is not None:
-                    owners[panes[pid]] = (name, pid)
+                else:
+                    own[panes[pid]] = name
+                    if owners is not None:
+                        owners[panes[pid]] = (name, pid)
     # The agent closest to the shell: one it started (agy running `claude -p`)
     # is foreground too, and may have a lower pid after wraparound.
     best = {}
@@ -1401,7 +1418,7 @@ def pane_agents(ps_text, panes, owners=None):
     if owners is not None:
         for pane, (_, name, pid) in best.items():
             owners.setdefault(pane, (name, pid))
-    return {pane: name for pane, (_, name, _) in best.items()}
+    return {pane: name for pane, (_, name, _) in best.items()} | own
 
 
 def procs():
@@ -2547,6 +2564,7 @@ def poll_command():
     # optional ps per poll. A missing ps/awk must not lose the tmux rows.
     scan = r"""ps -x -o tty=,stat=,pid=,comm= 2>/dev/null | awk '
         $2 ~ /[+]/ {
+            sub(/\/versions\/[0-9]+[.][0-9]+[.][0-9]+$/, "", $4)
             sub(/^.*\//, "", $4)
             if (tolower($4) ~ /^(python[0-9.]*|node|bun)$/) $4 = "runner"
             if ($4 ~ /^(claude|codex|agy|gptme|gptme-tui|runner)$/)
@@ -2591,7 +2609,7 @@ def parse_remote(text, host):
             if (agent in HARNESSES or agent == "runner") and pid.isdecimal():
                 agents.setdefault(tty, {})[pid] = agent
     for p in panes:
-        if not p.get("@agent-topic"):
+        if not p.get("@agent-topic") and not VERSION_NAME.fullmatch(p["pane_current_command"]):
             continue
         tty = p.get("pane_tty", "").removeprefix("/dev/")
         # BSD ps abbreviates /dev/ttys001 to s001. Ambiguous groups stay
