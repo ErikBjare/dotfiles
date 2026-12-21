@@ -314,17 +314,6 @@ def save_width(cols):
         pass
 
 
-# Claude Code's native install runs ~/.local/share/claude/versions/2.1.354, and
-# macOS names a process after the file, not the `claude` symlink to it.
-CLAUDE_VERSION = re.compile(r"\d+\.\d+\.\d+")
-
-
-def name_claude(pane):
-    """Name a pane running a native-install Claude Code "claude"."""
-    if CLAUDE_VERSION.fullmatch(pane["pane_current_command"]):
-        pane["pane_current_command"] = "claude"
-
-
 def snapshot(overlay=True):
     """All panes, in tmux order (sessions by name, windows/panes by index),
     except that sessions named in @vtabs-session-order come first. overlay:
@@ -336,7 +325,6 @@ def snapshot(overlay=True):
         values = line.split(SEP)
         if len(values) == len(LOCAL_FIELDS):
             pane = dict(zip(LOCAL_FIELDS, values))
-            name_claude(pane)
             pane["sidebar"] = is_sidebar(pane)
             panes.append(pane)
     if overlay:
@@ -359,17 +347,28 @@ def foreground_agents():
         return {}
 
 
+# A program installed as .../versions/2.1.354 behind a symlink (Claude Code's
+# native install): macOS names the process after the file, so tmux reports the
+# version. That says nothing about which program it is; its argv does.
+VERSION_NAME = re.compile(r"\d+\.\d+\.\d+")
+
+
 def apply_agents(panes, agents):
     """A pane tmux reports as its shell but whose foreground runs an agent
     (started as `tmux new-window "zsh script"`: no job control, so the agent
     stays in the shell's process group and tmux names the group leader) is
     treated as that agent: title label, harness mark, refs, find, and no
-    stale-state clearing. The real command is kept as pane_shell_command."""
+    stale-state clearing. The real command is kept as pane_shell_command.
+    So is an agent tmux knows only by its version (VERSION_NAME)."""
     for p in panes:
         agent = agents.get(p["pane_id"])
         # A Python console script can appear to tmux as just "python".
         command = p["pane_current_command"]
-        if agent in HARNESSES and (command in SHELLS or (agent == "gptme" and GPTME_PROCESS.fullmatch(command))):
+        if agent in HARNESSES and (
+            command in SHELLS
+            or VERSION_NAME.fullmatch(command)
+            or (agent == "gptme" and GPTME_PROCESS.fullmatch(command))
+        ):
             p["pane_shell_command"] = p["pane_current_command"]
             p["pane_current_command"] = agent
 
@@ -1378,11 +1377,12 @@ AGENTS_PS = ["ps", "-ax", "-o", "pid=,ppid=,stat=,tty=,args="]
 
 def pane_agents(ps_text, panes, owners=None):
     """{pane_id: harness} for panes whose foreground process group (stat "+")
-    on the pane's own terminal runs an agent harness under the pane's shell.
+    on the pane's own terminal runs an agent harness under the pane's shell,
+    or whose own process is one (`tmux new-window claude`).
     ps_text: AGENTS_PS output; panes: {pane_pid: pane_id}. The tty must match
     the shell's: a backgrounded `script ... claude` is foreground on its own pty.
     Optionally collect the owning pids, including directly exec'd agents."""
-    parent, tty, fg_agents = {}, {}, []
+    parent, tty, fg_agents, own = {}, {}, [], {}
     for line in ps_text.splitlines():
         parts = line.split(None, 4)
         if len(parts) == 5:
@@ -1394,8 +1394,10 @@ def pane_agents(ps_text, panes, owners=None):
             if "+" in st and name in HARNESSES:
                 if pid not in panes:
                     fg_agents.append((pid, name))
-                elif owners is not None:
-                    owners[panes[pid]] = (name, pid)
+                else:
+                    own[panes[pid]] = name
+                    if owners is not None:
+                        owners[panes[pid]] = (name, pid)
     # The agent closest to the shell: one it started (agy running `claude -p`)
     # is foreground too, and may have a lower pid after wraparound.
     best = {}
@@ -1413,7 +1415,7 @@ def pane_agents(ps_text, panes, owners=None):
     if owners is not None:
         for pane, (_, name, pid) in best.items():
             owners.setdefault(pane, (name, pid))
-    return {pane: name for pane, (_, name, _) in best.items()}
+    return {pane: name for pane, (_, name, _) in best.items()} | own
 
 
 def procs():
@@ -2589,7 +2591,6 @@ def parse_remote(text, host):
             pane.setdefault("window_name", "")
             pane.setdefault("@agent-refs", "")
             pane.setdefault("@agent-ask", "")
-            name_claude(pane)
             pane["sidebar"] = is_sidebar(pane)
             pane["remote"] = host
             panes.append(pane)
@@ -2604,7 +2605,7 @@ def parse_remote(text, host):
             if (agent in HARNESSES or agent == "runner") and pid.isdecimal():
                 agents.setdefault(tty, {})[pid] = agent
     for p in panes:
-        if not p.get("@agent-topic"):
+        if not p.get("@agent-topic") and not VERSION_NAME.fullmatch(p["pane_current_command"]):
             continue
         tty = p.get("pane_tty", "").removeprefix("/dev/")
         # BSD ps abbreviates /dev/ttys001 to s001. Ambiguous groups stay
