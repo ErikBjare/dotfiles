@@ -345,12 +345,27 @@ class HarnessTests(unittest.TestCase):
     def test_version_named_program_is_identified_by_its_argv(self):
         # Under a shell (pid 101 below 100), or the pane's own process.
         for ps in ("100 1 Ss ttys001 -fish\n101 100 S+ ttys001 {} --resume", "100 1 Ss+ ttys001 {} --resume"):
-            for argv0, name in [("claude", "claude"), ("/x/bin/codex", "codex"), ("othertool", None)]:
+            for argv0, name in [
+                ("claude", "claude"), ("/x/bin/codex", "codex"), ("othertool", None),
+                ("/u/share/claude/versions/2.1.354", "claude"), ("/u/share/other/versions/2.1.354", None),
+            ]:
                 p = pane(pane_current_command="2.1.354", state="working")
                 vtabs.apply_agents([p], vtabs.pane_agents(ps.format(argv0), {"100": "%1"}))
                 self.assertEqual(vtabs.harness(p), name)
                 self.assertEqual(p["pane_current_command"], name or "2.1.354")
-        # Remote: the poll's own foreground evidence, on the pane's terminal.
+        # Remote: the poll's scan, run on what ps prints there...
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, out in [
+                ("ps", "s001 S+ 101 claude\ns002 S+ 102 /u/share/claude/versions/2.1.354\n"
+                       "s003 S+ 103 /u/share/other/versions/2.1.354\ns004 S 104 claude"),
+                ("tmux", ""),
+            ]:
+                Path(tmp, name).write_text(f"#!/bin/sh\ncat <<'E'\n{out}\nE\n")
+                Path(tmp, name).chmod(0o755)
+            got = subprocess.run(["sh", "-c", vtabs.poll_command()], capture_output=True, text=True,
+                                 env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}).stdout
+        self.assertEqual([r for r in got.splitlines() if r], ["agent\ts001\tclaude\t101", "agent\ts002\tclaude\t102"])
+        # ...is matched to the pane by its terminal.
         p = pane(pane_current_command="2.1.354", pane_tty="/dev/ttys001")
         line = vtabs.SEP.join(p.get(f, "") for f in vtabs.FIELDS)
         for extra, name in [("agent\ts001\tclaude\t101", "claude"), ("agent\ts002\tclaude\t101", None), ("", None)]:

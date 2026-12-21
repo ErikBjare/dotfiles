@@ -351,6 +351,7 @@ def foreground_agents():
 # native install): macOS names the process after the file, so tmux reports the
 # version. That says nothing about which program it is; its argv does.
 VERSION_NAME = re.compile(r"\d+\.\d+\.\d+")
+VERSIONED_PATH = re.compile(r"(?<=[^/])/versions/\d+\.\d+\.\d+$")
 
 
 def apply_agents(panes, agents):
@@ -1309,11 +1310,13 @@ INTERPRETER = re.compile(r"(node|bun|deno|python[\d.]*|ruby|php|perl|java|npx|np
 
 def proc_name(args):
     """A short name for a command line; under an interpreter, its script or
-    module (node …/.bin/vite → vite, python -m http.server → http.server)."""
+    module (node …/.bin/vite → vite, python -m http.server → http.server).
+    A versioned install started by its path is named by its directory
+    (…/claude/versions/2.1.354 → claude: Claude Code's teammate panes)."""
     argv = args.split()
     if not argv:
         return "?"
-    base = os.path.basename(argv[0])
+    base = os.path.basename(VERSIONED_PATH.sub("", argv[0]))
     if not INTERPRETER.fullmatch(base.lower()):
         return base
     rest = argv[1:]
@@ -2561,6 +2564,7 @@ def poll_command():
     # optional ps per poll. A missing ps/awk must not lose the tmux rows.
     scan = r"""ps -x -o tty=,stat=,pid=,comm= 2>/dev/null | awk '
         $2 ~ /[+]/ {
+            sub(/\/versions\/[0-9]+[.][0-9]+[.][0-9]+$/, "", $4)
             sub(/^.*\//, "", $4)
             if (tolower($4) ~ /^(python[0-9.]*|node|bun)$/) $4 = "runner"
             if ($4 ~ /^(claude|codex|agy|gptme|gptme-tui|runner)$/)
