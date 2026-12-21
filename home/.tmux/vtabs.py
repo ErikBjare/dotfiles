@@ -314,6 +314,17 @@ def save_width(cols):
         pass
 
 
+# Claude Code's native install runs ~/.local/share/claude/versions/2.1.354, and
+# macOS names a process after the file, not the `claude` symlink to it.
+CLAUDE_VERSION = re.compile(r"\d+\.\d+\.\d+")
+
+
+def name_claude(pane):
+    """Name a pane running a native-install Claude Code "claude"."""
+    if CLAUDE_VERSION.fullmatch(pane["pane_current_command"]):
+        pane["pane_current_command"] = "claude"
+
+
 def snapshot(overlay=True):
     """All panes, in tmux order (sessions by name, windows/panes by index),
     except that sessions named in @vtabs-session-order come first. overlay:
@@ -325,6 +336,7 @@ def snapshot(overlay=True):
         values = line.split(SEP)
         if len(values) == len(LOCAL_FIELDS):
             pane = dict(zip(LOCAL_FIELDS, values))
+            name_claude(pane)
             pane["sidebar"] = is_sidebar(pane)
             panes.append(pane)
     if overlay:
@@ -2577,6 +2589,7 @@ def parse_remote(text, host):
             pane.setdefault("window_name", "")
             pane.setdefault("@agent-refs", "")
             pane.setdefault("@agent-ask", "")
+            name_claude(pane)
             pane["sidebar"] = is_sidebar(pane)
             pane["remote"] = host
             panes.append(pane)

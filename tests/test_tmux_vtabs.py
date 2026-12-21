@@ -342,6 +342,20 @@ class LayoutTests(unittest.TestCase):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_native_install_claude_is_named_by_its_version(self):
+        def line(fields, command):
+            p = pane(pane_current_command=command, pane_title="✳ Task")
+            return vtabs.SEP.join(str(p.get(f, "")) for f in fields)
+
+        for command, name in [("2.1.354", "claude"), ("claude", "claude"), ("python3.13", "python3.13")]:
+            out = types.SimpleNamespace(stdout=line(vtabs.LOCAL_FIELDS, command) + "\n", returncode=0)
+            with patch.object(vtabs, "tmux", return_value=out):
+                local = vtabs.snapshot(overlay=False)
+            remote, _ = vtabs.parse_remote(line(vtabs.FIELDS, command), "host")
+            for (p,) in (local, remote):
+                self.assertEqual(p["pane_current_command"], name)
+                self.assertEqual(vtabs.harness(p), "claude" if name == "claude" else None)
+
     def test_each_harness_has_its_mark(self):
         def row(**kw):
             p = pane(pane_title="✳ Task", state="working", since="990", **kw)
