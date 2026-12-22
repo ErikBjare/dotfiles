@@ -6,7 +6,10 @@ stable when switching windows (a single pane that follows you around would
 resize every TUI on each switch). Window labels use the pane title (e.g. a
 Claude Code session name) on one line, cut with … before a "+N" pane count,
 with the OSC 7501 agent state rolled up per window (see agent-status.py). A
-window running ssh is labelled "⇄ host · session" in its own colour; once ssh
+window at a shell shows where: "$ ~/annex", or "$ attention/" deeper down. A
+window running ssh is labelled "⇄ host · session" in its own colour (beside a
+local agent, which keeps the window's row, that is a line of its own under it,
+and the highlight is on whichever of the two has focus); once ssh
 exits, the host's last tree stays, dimmed, under "disconnected" until the pane
 is used again.
 A pane serving a port below 49152 or holding a stopped job gets a row under
@@ -203,7 +206,7 @@ LEGACY_FIELDS = (
     "history_size history_bytes cursor_x cursor_y @vtabs-ssh @vtabs-ssh-lost @agent-refs @agent-ask"
 ).split()
 FIELDS = LEGACY_FIELDS + ["@agent-session", "@agent-topic", "pane_tty"]
-LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified", "@vtabs-remote"]
+LOCAL_FIELDS = FIELDS + ["@agent-harness", "@vtabs-ssh-verified", "@vtabs-remote", "pane_last"]
 # Any sidebar in the window, or zoomed (splitting would unzoom it).
 # The exact command ensure() starts a sidebar with; tmux 3.5 reports it
 # double-quoted. Anything looser would match e.g. "nvim vtabs.py", and
@@ -529,8 +532,35 @@ def topic_record(pane):
     return None
 
 
+def at_shell(pane):
+    """Whether the pane sits at a shell: no agent under it, no remote behind it."""
+    return (pane["pane_current_command"] in SHELLS and not agent_under_shell(pane)
+            and (bool(pane.get("remote")) or remote_tag(pane) is None))
+
+
+# Another machine's home is not known here, only what homes look like.
+REMOTE_HOME = re.compile(r"/(?:home|Users)/[^/]+|/root")
+
+
+def shell_dir(pane):
+    """Where a shell is: "~", "~/annex" and "/etc" in full, deeper just "attention/"."""
+    path = pane["pane_current_path"].rstrip("/") or "/"
+    if pane.get("remote"):
+        m = REMOTE_HOME.match(path)
+        home = m.group() if m else ""
+    else:
+        home = os.path.expanduser("~").rstrip("/")
+    if home and path == home:
+        return "~"
+    parent, name = os.path.split(path)
+    if home and parent == home:
+        return f"~/{name}"
+    return path if parent == "/" else f"{name}/"
+
+
 def pane_label(pane):
-    label = native_label(pane)
+    native = native_label(pane)  # what topics are keyed on, also on other hosts
+    label = shell_dir(pane) if at_shell(pane) else native
     record = topic_record(pane)
     if not record:
         return label
@@ -544,7 +574,7 @@ def pane_label(pane):
     # the local fallback. Only accept that exact alternate key remotely.
     if pane.get("remote") and len(record) == 5:
         key = record[4]
-    if (key == topic_key(name, label) and isinstance(title, str)
+    if (key == topic_key(name, native) and isinstance(title, str)
             and 0 < len(title) <= 80 and title.isprintable()):
         return title
     return label
@@ -579,7 +609,7 @@ def native_label(pane):
     cmd = pane["pane_current_command"]
     where = os.path.basename(pane["pane_current_path"].rstrip("/")) or "/"
     tagged = not pane.get("remote") and remote_tag(pane) is not None  # a wrapper (session-move attach)
-    if cmd in SHELLS and not tagged and not agent_under_shell(pane):
+    if at_shell(pane):
         return where  # a shell's title is usually stale (last command)
     title = pane["pane_title"].strip()
     if cmd == "claude" and not pane.get("remote") and LAUNCH_TITLE.match(re.sub(r"^[^\w@~/(\[]+", "", title)):
@@ -822,6 +852,9 @@ HARNESSES = {
 }
 
 
+SHELL_MARK = ("$", 245)  # a window at a shell prompt: "$ ~/annex"
+
+
 GPTME_PROCESS = re.compile(r"(?i)python[\d.]*|gptme")
 
 
@@ -892,6 +925,7 @@ def _window_info(panes):
         "since": rep.get("@agent-state-since", "") if state_of(rep) else "",
         "extra": len(real) - 1,
         "harness": harness(rep),
+        "shell": at_shell(rep),
         "ref": shown_ref(rep),
     }
 
@@ -971,13 +1005,21 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                     for p in wpanes if not p["sidebar"] and p["pane_id"] in procs
                 ), None),
             )  # fmt: skip
-            if wid in remotes and not info["state"]:
+            if wid in remotes and info["state"]:
+                # A local agent beside the ssh pane keeps the window's row; the
+                # host gets its own line below (host_row), which stands for the
+                # ssh pane, so that pane is not counted in +N as well.
+                remote = remotes[wid]
+                info.update(mixed=True, extra=max(info["extra"] - 1, 0))
+                if not remote.get("lost"):
+                    info.update(inner=remote_state(remote)["state"])
+            elif wid in remotes:
                 # An ssh window is labelled by where it is connected; while
                 # connected it shows the remote session's state, also in its
                 # session's header (rolled up below).
                 remote = remotes[wid]
                 session = f" · {remote['session']}" if remote["session"] else ""
-                info.update(label=f"⇄ {remote['host']}{session}")
+                info.update(label=f"⇄ {remote['host']}{session}", shell=False)
                 if remote.get("lost"):
                     info.update(remote="lost")
                 else:
@@ -995,7 +1037,7 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
             head.append((first["session_name"], "1" if current else "38;5;250"))
             if folded:
                 head.append((f"  {len(wins)}w", "38;5;242"))
-            state = rollup(w["state"] for w in wins)
+            state = rollup(st for w in wins for st in (w["state"], w.get("inner", "")))
             out.append((badge_right(head, state, cols), sid, False))
             if not folded:
                 idx_w = max(len(w["index"]) for w in wins)
@@ -1004,11 +1046,18 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                     remote = remotes.get(win["id"])
                     # Inside an ssh window, the remote window shown is the
                     # selection; its local parent gets a softer highlight.
+                    # Beside a local agent, whichever pane has focus is the
+                    # selection, and the other gets the softer highlight.
                     inner = sel and remote and remote_active(remote)
-                    out.extend(window_rows(win, "parent" if inner else sel, idx_w, cols, now))
+                    here = sel and win.get("mixed") and not ssh_focused(panes, remote)
+                    out.extend(window_rows(win, "parent" if inner and not here else sel, idx_w, cols, now))
                     out.extend(proc_rows(win, idx_w))
-                    if win["id"] in remotes:
-                        out.extend(remote_rows(remotes[win["id"]], sel, idx_w, cols, now, win["id"]))
+                    if remote:
+                        if win.get("mixed") and remote["panes"] and not remote.get("lost"):
+                            shade = "parent" if inner and not here else False
+                            out.append(host_row(remote, idx_w, cols, win["id"], shade))
+                        shade = ("parent" if inner else False) if here else sel
+                        out.extend(remote_rows(remote, shade, idx_w, cols, now, win["id"]))
         # Remote sessions seen on a host but shown by no ssh window here: one
         # group per host, after the local sessions (not clickable).
         for host, found in elsewhere.items():
@@ -1094,15 +1143,15 @@ def recent_strip(sessions, remotes, me, cols, now, budget):
                 done.add(remote_id(target, active))
     for _, wins in sessions.values():
         for win in wins:
-            if win.get("remote") == "live":  # its remote windows, one by one
-                info = remotes[win["id"]]
+            info = remotes.get(win["id"])
+            if info and not info.get("lost"):  # its remote windows, one by one
                 for rpanes in windows(info["panes"] or [], per_session=True).values():
                     rinfo = window_info(rpanes)
                     first = rpanes[0]
                     if rinfo and first["session_name"] == info["session"]:
                         rinfo.update(id=remote_target(info["host"], first, win["id"]))
                         add(rinfo, remote_id(win["id"], first["window_id"]))
-            else:
+            if win.get("remote") != "live":  # a local window, or a local agent beside ssh
                 add(win, win["id"].rsplit(":", 1)[-1])
     if not found:
         return []
@@ -1175,9 +1224,31 @@ def parse_remote_target(target):
     return host, session, wid, local
 
 
+def ssh_focused(panes, info):
+    """Whether the ssh pane behind `info` has its window's focus; while the
+    sidebar has it, whether it goes back there."""
+    pane = next((p for p in panes if p["pane_id"] == info.get("pane")), None)
+    if pane is None:
+        return False
+    if pane["pane_active"] == "1":
+        return True
+    return pane.get("pane_last") == "1" and any(
+        p["sidebar"] and p["pane_active"] == "1" for p in panes if p["window_id"] == pane["window_id"]
+    )
+
+
+def host_row(info, idx_w, cols, target, selected=False):
+    """Where a mixed window's ssh pane is connected, above its remote rows: the
+    window's own row names the local agent, not the host."""
+    session = f" · {info['session']}" if info["session"] else ""
+    segs = [(" " * idx_w + f"⇄ {info['host']}{session}", REMOTE_SGR["live"])]
+    return badge_right(segs, "", cols), target, selected
+
+
 def remote_rows(info, selected, idx_w, cols, now, local=""):
     """Rows nested under a local ssh window: the remote session it shows.
-    The host's other sessions are listed once, at the bottom."""
+    The host's other sessions are listed once, at the bottom. `selected` is
+    how the remote window shown is highlighted (see window_rows)."""
     host, session, panes = info["host"], info["session"], info["panes"]
     if info.get("lost"):  # ssh exited: the last tree seen, dimmed, unclickable
         live = remote_rows({**info, "lost": False}, False, idx_w, cols, now, local) if panes else []
@@ -1198,7 +1269,7 @@ def remote_rows(info, selected, idx_w, cols, now, local=""):
         if first["session_name"] != session:
             continue  # listed once, at the bottom (remote_elsewhere)
         win.update(id=remote_target(host, first, local), index="↳" + first["window_index"], bell=False)
-        hit = bool(selected) and wid.rsplit(":", 1)[-1] == remote_active(info)
+        hit = selected if selected and wid.rsplit(":", 1)[-1] == remote_active(info) else False
         for segs, _, _ in window_rows(win, hit, idx_w + 2, cols, now):
             if not hit:
                 segs[1] = (segs[1][0], "38;5;242")  # dim nested index
@@ -1583,8 +1654,9 @@ def remote_active(info):
 
 def window_rows(win, selected, idx_w, cols, now=0):
     """One row per window: titles never wrap; a cut title keeps its +N.
-    `selected` is True, False or "parent" (an ssh window whose remote window
-    is the selection: a softer highlight, see paint)."""
+    `selected` is True, False or "parent" (a softer highlight, see paint: an ssh
+    window whose remote window is the selection, or the remote window shown
+    beside a focused local agent)."""
     idx_sgr = "38;5;203" if win["bell"] else "38;5;245"
     text_sgr = REMOTE_SGR.get(win.get("remote"), "38;5;255" if selected else "38;5;252")
     if selected:
@@ -1595,7 +1667,7 @@ def window_rows(win, selected, idx_w, cols, now=0):
     when_w = max(AGE_W, cells(when)) + 1 if when else 0
     # "▌NN " + [harness " "] + label + extra + " " + [age + " "] + glyph + " "
     text_w = max(cols - idx_w - 5 - when_w, 4)
-    mark = HARNESSES.get(win.get("harness"))
+    mark = HARNESSES.get(win.get("harness")) or (SHELL_MARK if win.get("shell") else None)
     if mark and text_w - 2 >= 4:  # too narrow: the state glyph comes first
         text_w -= 2
     else:
@@ -3295,6 +3367,14 @@ class Shared:
             self.sig = sig
 
 
+def own_signature(panes, me, remotes, cols, rows, visible, focused):
+    """What one sidebar shows on top of shown_signature(): its own row, and in
+    a window with an ssh pane which side has the highlight."""
+    remote = remotes.get(key(me))
+    return (me["session_id"], me["window_id"], cols, rows, visible, focused,
+            bool(remote) and ssh_focused(panes, remote))
+
+
 def shown_signature(panes, remotes, widget, procs, now):
     """Everything a sidebar shows apart from which row is its own: changes
     to this are what hidden sidebars must repaint for."""
@@ -3306,7 +3386,7 @@ def shown_signature(panes, remotes, widget, procs, now):
             first = wpanes[0]
             wins.append((
                 wid, first["session_name"], first["window_index"], first["window_bell_flag"],
-                info["label"], info["state"], info["extra"], info["harness"], info["ref"],
+                info["label"], info["state"], info["extra"], info["harness"], info["shell"], info["ref"],
                 age(info["since"], now) if info["state"] else "",
                 recent_key(info["state"], info["since"], now, fresh),
             ))  # fmt: skip
@@ -4281,7 +4361,7 @@ def hub():
                             c.bar.widget = wlines
                             vis = c.bar.visible()
                             foc = c.bar.focused()
-                            me_key = (me["session_id"], me["window_id"], cols, rows_h, vis, foc)
+                            me_key = own_signature(panes, me, remotes_view, cols, rows_h, vis, foc)
                             if c.last_frame is not None and not sig_changed and me_key == c.last_me_key:
                                 continue
                             rows = build(

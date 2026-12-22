@@ -89,7 +89,7 @@ class TopicTests(unittest.TestCase):
             p.update(pane_title="Brief", **{"@agent-session": "two"})
             self.assertEqual(vtabs.pane_label(p), "Brief")
             p.update(pane_current_command="fish", **{"@agent-session": "one"})
-            self.assertEqual(vtabs.pane_label(p), "proj")
+            self.assertEqual(vtabs.pane_label(p), "proj/")
 
     def test_gptme_console_script_without_status(self):
         ps = "100 1 Ss pts/2 bash\n101 100 S+ pts/2 python -E /bin/gptme-tui -r"
@@ -211,7 +211,7 @@ class LayoutTests(unittest.TestCase):
         # A shell's title is stale (last command): show the directory.
         self.assertEqual(
             vtabs.pane_label(pane(pane_current_command="fish", pane_title="git pull")),
-            "proj",
+            "proj/",
         )
         host = next(iter(vtabs.HOSTNAMES))
         self.assertEqual(vtabs.pane_label(pane(pane_title=host, pane_current_command="claude")), "claude:proj")
@@ -229,7 +229,7 @@ class LayoutTests(unittest.TestCase):
             ]
         )
         self.assertEqual(
-            info, {"label": "agent", "state": "blocked", "since": "", "extra": 1, "harness": None, "ref": ""}
+            info, {"label": "agent", "state": "blocked", "since": "", "extra": 1, "harness": None, "shell": False, "ref": ""}
         )
         self.assertIsNone(vtabs.window_info([pane(sidebar=True)]))
 
@@ -914,6 +914,85 @@ class RemoteTests(unittest.TestCase):
         remotes[key(local)]["panes"] = None
         rows = vtabs.build([local], local, 40, 20, remotes=remotes)
         self.assertIs(rows[1][2], True)
+
+    def mixed(self, focus):
+        """A window with a local agent (%1), an ssh pane (%2) and a sidebar."""
+        side = pane(pane_id="%0", sidebar=True, pane_active="0")
+        agent = pane(pane_id="%1", pane_current_command="claude", pane_title="✳ Local task",
+                     state="done", since="940", pane_active="0")
+        ssh = pane(pane_id="%2", pane_current_command="ssh", pane_title="[work:2] x", pane_active="0")
+        {"side": side, "agent": agent, "ssh": ssh}[focus]["pane_active"] = "1"
+        rpanes = [
+            remote_pane(session_name="work", window_id="@5", window_index="1", window_active="0",
+                        pane_title="✳ One", state="blocked", since="980"),
+            remote_pane(session_name="work", window_id="@6", window_index="2", pane_id="%9",
+                        window_active="1", pane_title="✳ Two"),
+        ]  # fmt: skip
+        info = {"host": "box", "session": "work", "panes": rpanes, "pane": "%2"}
+        return [side, agent, ssh], {key(side): info}
+
+    def test_local_agent_beside_ssh_keeps_its_row_and_names_the_host(self):
+        panes, remotes = self.mixed("agent")
+        rows = vtabs.build(panes, panes[0], 40, 20, now=1000, remotes=remotes)
+        lines = text(rows)
+        self.assertTrue(lines[0].endswith("!"))  # the remote agent's state counts too
+        self.assertIn("1 ✳ Local task", lines[1])
+        self.assertNotIn("+1", lines[1])  # the ssh pane is the host line below
+        self.assertEqual(lines[2], "  ⇄ box · work")
+        self.assertIn("↳1 One", lines[3])
+        # The focused local agent is the selection, the remote window beside it softer.
+        self.assertEqual([r[2] for r in rows[:5]], [False, True, False, False, "parent"])
+        # In the ssh pane it is the other way around.
+        panes, remotes = self.mixed("ssh")
+        rows = vtabs.build(panes, panes[0], 40, 20, now=1000, remotes=remotes)
+        self.assertEqual([r[2] for r in rows[:5]], [False, "parent", "parent", False, True])
+        # In the sidebar: the pane focus goes back to.
+        panes, remotes = self.mixed("side")
+        for last, want in ((1, True), (2, "parent")):
+            view = [dict(p, pane_last="1" if i == last else "0") for i, p in enumerate(panes)]
+            rows = vtabs.build(view, view[0], 40, 20, now=1000, remotes=remotes)
+            self.assertEqual(rows[1][2], want)
+
+    def test_moving_between_the_panes_of_a_mixed_window_repaints_it(self):
+        def sig(focus):
+            panes, remotes = self.mixed(focus)
+            return vtabs.own_signature(panes, panes[0], remotes, 40, 20, True, False)
+
+        self.assertNotEqual(sig("agent"), sig("ssh"))
+        self.assertEqual(sig("agent"), sig("agent"))
+
+    def test_local_agent_beside_ssh_without_a_live_remote(self):
+        for change, status in (({"panes": None}, "box: …"), ({"lost": True}, "box: disconnected")):
+            panes, remotes = self.mixed("agent")
+            remotes[key(panes[0])].update(change)
+            rows = vtabs.build(panes, panes[0], 40, 20, now=1000, remotes=remotes)
+            self.assertIn(status, text(rows)[2])  # names the host itself: no second line
+            self.assertFalse(any("⇄" in line for line in text(rows)))
+            self.assertEqual([r[2] for r in rows[1:3]], [True, False])
+
+    def test_shell_windows_show_a_prompt_and_where(self):
+        home = os.path.expanduser("~")
+        for path, want in ((home, "~"), (f"{home}/annex", "~/annex"), (f"{home}/a/attention", "attention/"),
+                           ("/etc", "/etc"), ("/", "/"), ("/var/log/", "log/")):
+            p = pane(pane_current_command="fish", pane_current_path=path, pane_title="git pull")
+            self.assertEqual(vtabs.pane_label(p), want)
+        for path, want in (("/home/u", "~"), ("/root", "~"), ("/home/u/annex", "~/annex"), ("/home", "/home")):
+            p = remote_pane(pane_current_command="bash", pane_current_path=path)
+            self.assertEqual(vtabs.pane_label(p), want)
+        shell = pane(pane_current_command="fish", pane_current_path=f"{home}/annex")
+        self.assertIn("1 $ ~/annex", text(vtabs.build([shell], shell, 40, 20))[1])
+        # A disconnected ssh window is at a shell too, but named by its host.
+        remotes = {key(shell): {"host": "box", "session": "work", "panes": None, "lost": True}}
+        self.assertIn("1 ⇄ box · work", text(vtabs.build([shell], shell, 40, 20, remotes=remotes))[1])
+
+    def test_recent_strip_lists_both_sides_of_a_mixed_window(self):
+        panes, remotes = self.mixed("agent")
+        me = pane(window_id="@8", window_index="8", pane_id="%8", sidebar=True)
+        shell = pane(window_id="@8", window_index="8", pane_id="%7")
+        lines = text(vtabs.build([*panes, me, shell], me, 40, 30, now=1000, remotes=remotes))
+        strip = lines[next(i for i, line in enumerate(lines) if line.startswith(" recent")):]
+        self.assertIn("One", strip[1])
+        self.assertIn("Local task", strip[2])
 
     def test_paint_resets_scroll_region_before_homing(self):
         # A stale scroll region shorter than the pane scrolled every frame's
@@ -3424,7 +3503,7 @@ class TaggedRemoteTests(unittest.TestCase):
         stale = pane(pane_current_command="fish", pane_title="✳ old", pane_current_path="/home/u/proj")
         stale["@vtabs-remote"] = f"{self.TAG}|{dead.pid}"
         self.assertFalse(vtabs.is_remote_pane(stale))
-        self.assertEqual(vtabs.pane_label(stale), "proj")  # a plain shell again
+        self.assertEqual(vtabs.pane_label(stale), "proj/")  # a plain shell again
         # Its own cache: the moved server is not the host's default server.
         self.assertNotEqual(vtabs.conn_key("erb-main3", info["conn"]), vtabs.conn_key("erb-main3", ("--", "erb-main3")))
 
@@ -3486,9 +3565,9 @@ class AgentUnderShellTests(unittest.TestCase):
     def test_a_title_the_agent_left_behind_does_not_count(self):
         # bash/zsh keep an exited agent's title; SessionEnd has cleared @agent-state.
         for shell in ("fish", "zsh", "bash"):
-            self.assertEqual(self.label(shell, "✳ Fix login bug", ""), "proj")
-            self.assertEqual(self.label(shell, "cd ~/Programming/activitywatch", "done"), "proj")
-            self.assertEqual(self.label(shell, "", ""), "proj")
+            self.assertEqual(self.label(shell, "✳ Fix login bug", ""), "proj/")
+            self.assertEqual(self.label(shell, "cd ~/Programming/activitywatch", "done"), "proj/")
+            self.assertEqual(self.label(shell, "", ""), "proj/")
 
 
 class TranscriptTitleTests(unittest.TestCase):
