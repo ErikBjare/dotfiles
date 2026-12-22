@@ -953,6 +953,14 @@ class RemoteTests(unittest.TestCase):
             rows = vtabs.build(view, view[0], 40, 20, now=1000, remotes=remotes)
             self.assertEqual(rows[1][2], want)
 
+    def test_moving_between_the_panes_of_a_mixed_window_repaints_it(self):
+        def sig(focus):
+            panes, remotes = self.mixed(focus)
+            return vtabs.own_signature(panes, panes[0], remotes, 40, 20, True, False)
+
+        self.assertNotEqual(sig("agent"), sig("ssh"))
+        self.assertEqual(sig("agent"), sig("agent"))
+
     def test_local_agent_beside_ssh_without_a_live_remote(self):
         for change, status in (({"panes": None}, "box: …"), ({"lost": True}, "box: disconnected")):
             panes, remotes = self.mixed("agent")

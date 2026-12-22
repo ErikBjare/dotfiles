@@ -3367,6 +3367,14 @@ class Shared:
             self.sig = sig
 
 
+def own_signature(panes, me, remotes, cols, rows, visible, focused):
+    """What one sidebar shows on top of shown_signature(): its own row, and in
+    a window with an ssh pane which side has the highlight."""
+    remote = remotes.get(key(me))
+    return (me["session_id"], me["window_id"], cols, rows, visible, focused,
+            bool(remote) and ssh_focused(panes, remote))
+
+
 def shown_signature(panes, remotes, widget, procs, now):
     """Everything a sidebar shows apart from which row is its own: changes
     to this are what hidden sidebars must repaint for."""
@@ -4353,7 +4361,7 @@ def hub():
                             c.bar.widget = wlines
                             vis = c.bar.visible()
                             foc = c.bar.focused()
-                            me_key = (me["session_id"], me["window_id"], cols, rows_h, vis, foc)
+                            me_key = own_signature(panes, me, remotes_view, cols, rows_h, vis, foc)
                             if c.last_frame is not None and not sig_changed and me_key == c.last_me_key:
                                 continue
                             rows = build(
