@@ -53,7 +53,8 @@ hosts too, with mosh's --ssh options). Which session a pane shows comes from
 its title, or, when the remote titles "win @ host" (a tmux started over ssh),
 from the remote's clients: the attached session showing that window, at the
 pane's size (pick_session). Clicking a remote row selects that window on the
-remote and shows the local window.
+remote and focuses the ssh pane showing it; where that pane sits beside a local
+agent, clicking the window's own row focuses the agent.
 
 The visible sidebar publishes its remote view and wakes the hidden ones
 whenever anything they show changed (Shared), so the frame a window switch
@@ -922,6 +923,7 @@ def _window_info(panes):
         ),
     )
     return {
+        "pane": rep["pane_id"],
         "label": pane_label(rep),
         "state": rollup(state_of(p) for p in real),
         "since": rep.get("@agent-state-since", "") if state_of(rep) else "",
@@ -1247,8 +1249,11 @@ def host_label(info):
 
 def host_row(info, idx_w, cols, target, selected=False):
     """Where a mixed window's ssh pane is connected, above its remote rows: the
-    window's own row names the local agent, not the host."""
+    window's own row names the local agent, not the host. A click goes to the
+    ssh pane."""
     segs = [(" " * idx_w + host_label(info), REMOTE_SGR["live"])]
+    if info.get("pane"):
+        target = f"pane|{info['pane']}|{target}"
     return badge_right(segs, "", cols), target, selected
 
 
@@ -1766,8 +1771,9 @@ class Sidebar:
     def window(self, wid):
         return windows(self.panes, per_session=True).get(wid, [])
 
-    def go(self, wid, stay):
-        """Show window `wid`; keep focus in its sidebar if `stay`."""
+    def go(self, wid, stay, pane=None):
+        """Show window `wid`; keep focus in its sidebar if `stay`, else give
+        it to `pane`, or without one to the pane that had it."""
         target = self.window(wid)
         side = next((p for p in target if p["sidebar"]), None)
         real = [p for p in target if not p["sidebar"]]
@@ -1778,8 +1784,27 @@ class Sidebar:
             # A prior key in this read may have focused the sidebar since
             # this snapshot. Explicitly restore the recorded real pane.
             dest = next((p for p in real if p["pane_active"] == "1"), real[0])
+            dest = next((p for p in real if p["pane_id"] == pane), dest)
             args += [";", "select-pane", "-t", dest["pane_id"]]
         tmux(*args)
+
+    def visit(self, wid, shown, pane=None):
+        """Follow a click to window `wid`, and to `pane` in it if given.
+        `shown` is the window the client is on: a prior key in the same read
+        may have switched it away from this sidebar's own."""
+        if wid != key(self.me):
+            self.go(wid, stay=False, pane=pane)
+            return
+        if wid != shown:
+            tmux("switch-client", "-t", wid)
+        if pane:
+            tmux("select-pane", "-t", pane)
+
+    def agent_beside_ssh(self, wid):
+        """The pane a mixed window's own row names: its remote rows lead to the
+        ssh pane, so this row has to lead back. None for other windows."""
+        info = window_info(self.window(wid)) if wid in self.remotes else None
+        return info["pane"] if info and info["state"] else None
 
     def back(self):
         """Return focus from the sidebar to the window's previous pane."""
@@ -1849,26 +1874,20 @@ class Sidebar:
                         self.back()  # the click focused this sidebar; undo that
                         if target.startswith("procs|"):
                             _, pane, local = target.split("|", 2)
-                            if local != key(self.me):
-                                self.go(local, stay=False)
-                            elif local != keyboard_target:
-                                tmux("switch-client", "-t", local)
+                            self.visit(local, keyboard_target)
                             process_popup(pane)
+                        elif target.startswith("pane|"):
+                            _, pane, local = target.split("|", 2)
+                            self.visit(local, keyboard_target, pane)
                         elif target.startswith("remote|"):
                             local = parse_remote_target(target)[3]
-                            if local in self.remotes:
-                                remote_select(target, self.remotes[local]["conn"])
-                            if local and local != key(self.me):
-                                self.go(local, stay=False)
-                            elif local and local != keyboard_target:
-                                tmux("switch-client", "-t", local)
+                            info = self.remotes.get(local)
+                            if info:
+                                remote_select(target, info["conn"])
+                            if local:  # and into the ssh pane that shows it
+                                self.visit(local, keyboard_target, info and info.get("pane"))
                         elif ":" in target:  # "$session:@window", else a session
-                            if target != key(self.me):
-                                self.go(target, stay=False)
-                            elif target != keyboard_target:
-                                # back() changed this window's focus, but a
-                                # prior key already switched the client away.
-                                tmux("switch-client", "-t", target)
+                            self.visit(target, keyboard_target, self.agent_beside_ssh(target))
                         else:
                             tmux("switch-client", "-t", target)
                         self.pending = b""

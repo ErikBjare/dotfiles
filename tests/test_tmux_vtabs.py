@@ -229,7 +229,7 @@ class LayoutTests(unittest.TestCase):
             ]
         )
         self.assertEqual(
-            info, {"label": "agent", "state": "blocked", "since": "", "extra": 1, "harness": None, "shell": False, "ref": ""}
+            info, {"pane": "%2", "label": "agent", "state": "blocked", "since": "", "extra": 1, "harness": None, "shell": False, "ref": ""}
         )
         self.assertIsNone(vtabs.window_info([pane(sidebar=True)]))
 
@@ -2281,6 +2281,31 @@ class InputTests(unittest.TestCase):
         calls = [c.args for c in self.tmux.call_args_list]
         self.assertEqual(calls[0], ("last-pane", "-t", "%0"))
         self.assertEqual(calls[-1][:3], ("switch-client", "-t", "$0:@2"))
+
+    def test_clicks_in_a_mixed_window_focus_the_pane_the_row_names(self):
+        # Window 1: sidebar %0, a local agent %1, ssh %5. Window 2: %2, %3.
+        self.bar.panes[1:2] = [
+            pane(pane_id="%1", pane_current_command="claude", pane_title="✳ Local task", state="done"),
+            pane(pane_id="%5", pane_current_command="ssh", pane_active="0"),
+        ]
+        info = {"host": "box", "session": "work", "conn": ("--", "box"), "pane": "%5",
+                "panes": [remote_pane(session_name="work", window_id="@5", window_active="1")]}
+        self.bar.remotes = {"$0:@1": info}
+        for side in ("%0", "%2"):  # clicked in the window's own sidebar, and in another's
+            me = next(p for p in self.bar.panes if p["pane_id"] == side)
+            self.bar.pane, self.bar.me = side, me
+            rows = vtabs.build(self.bar.panes, me, 40, 20, remotes=self.bar.remotes)
+            for line, want in (("Local task", "%1"), ("⇄ box · work", "%5"), ("↳", "%5")):
+                with self.subTest(side=side, row=line), patch.object(vtabs, "remote_select") as select:
+                    y = next(i for i, t in enumerate(text(rows)) if line in t) + 1
+                    self.tmux.reset_mock()
+                    self.bar.last_rows = rows
+                    self.bar.keys(f"\x1b[<0;5;{y}M".encode())
+                    calls = [c.args for c in self.tmux.call_args_list]
+                    self.assertEqual(calls[0], ("last-pane", "-t", side))
+                    self.assertEqual(calls[-1][-3:], ("select-pane", "-t", want))
+                    self.assertEqual("switch-client" in calls[-1], side == "%2")
+                    self.assertEqual(select.called, line == "↳")
 
     def test_split_arrow_and_mouse_sequences_are_buffered(self):
         self.bar.keys(b"\x1b[")

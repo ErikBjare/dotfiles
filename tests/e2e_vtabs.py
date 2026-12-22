@@ -309,6 +309,42 @@ class E2E(unittest.TestCase):
         self.assertIn("Task four", frame)
         self.assertIn("Renamed five", frame)
 
+    def test_5_clicks_beside_a_local_agent_focus_the_pane_the_row_names(self):
+        # Window 4 holds a local agent (test 4); put an ssh pane beside it.
+        self.rtmux("new-window", "-d", "-t", "beta", "-n", "gamma-win", "exec sleep 3600")
+        self.rtmux("select-pane", "-t", "beta:2", "-T", "✳ Gamma task")
+        self.ltmux("select-window", "-t", "main:4")
+        agent = self.real_pane(4)
+        ssh = self.ltmux("split-window", "-h", "-P", "-F", "#{pane_id}", "-t", agent).strip()
+        cmd = f"env -u TMUX TMUX_TMPDIR={shlex.quote(str(self.rdir))} tmux attach -t beta"
+        self.ltmux("send-keys", "-t", ssh, f"FAKECONN_CMD={shlex.quote(cmd)} {self.bin / 'ssh'} fakehost", "Enter")
+        self.ltmux("select-pane", "-t", agent)
+        self.wait(lambda: "↳2 Gamma task" in self.frame("4"), "the remote windows beside the local agent")
+
+        def click(window, text, after=""):
+            lines = self.frame(window).split("\n")
+            start = next(i for i, line in enumerate(lines) if after in line)
+            y = next(i for i, line in enumerate(lines) if i >= start and text in line) + 1
+            os.write(self.clients[1].fd, f"\x1b[<0;5;{y}M\x1b[<0;5;{y}m".encode())
+
+        def at(pane):
+            return lambda: self.ltmux("display", "-p", "-t", "main:", "#{pane_id}").strip() == pane
+
+        click("4", "Gamma task")
+        self.wait(at(ssh), "focus in the ssh pane after clicking a remote row")
+        self.wait(lambda: self.rtmux("display", "-p", "-t", "beta:", "#{window_index}").strip() == "2",
+                  "the clicked remote window")  # fmt: skip
+        click("4", "Task four")
+        self.wait(at(agent), "focus back in the local agent after clicking its row")
+        click("4", "⇄ fakehost · beta", after="Task four")
+        self.wait(at(ssh), "focus in the ssh pane after clicking the host line")
+        # The same from another window's sidebar.
+        for text, pane in (("Task four", agent), ("Beta task", ssh)):
+            self.ltmux("select-window", "-t", "main:1")
+            time.sleep(SETTLE)
+            click("1", text, after="Task four")
+            self.wait(at(pane), f"focus after clicking {text!r} from window 1")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
