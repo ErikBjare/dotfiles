@@ -19,7 +19,12 @@ function fish_title
         end
     end
     if set -q SSH_TTY
-        # Remote shell: "dir @ host" — becomes the outer tmux's #W and #T.
+        # Remote shell: "dir @ host", or "command @ host" while one runs —
+        # becomes the outer tmux's #W and #T, and what vtabs shows after the host.
+        if test (count $argv) -gt 0
+            echo (string sub -l 40 -- $argv[1])" @ "(hostname -s)
+            return
+        end
         set -l dir (basename $PWD)
         test "$PWD" = "$HOME"; and set dir '~'
         echo "$dir @ "(hostname -s)

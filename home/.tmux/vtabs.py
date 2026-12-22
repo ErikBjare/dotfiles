@@ -9,7 +9,9 @@ with the OSC 7501 agent state rolled up per window (see agent-status.py). A
 window at a shell shows where: "$ ~/annex", or "$ attention/" deeper down. A
 window running ssh is labelled "⇄ host · session" in its own colour (beside a
 local agent, which keeps the window's row, that is a line of its own under it,
-and the highlight is on whichever of the two has focus); once ssh
+and the highlight is on whichever of the two has focus). With no tmux there,
+what the remote shell runs, or where it is, follows the host ("⇄ host · btop",
+from its "btop @ host" title); once ssh
 exits, the host's last tree stays, dimmed, under "disconnected" until the pane
 is used again.
 A pane serving a port below 49152 or holding a stopped job gets a row under
@@ -1018,8 +1020,7 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                 # connected it shows the remote session's state, also in its
                 # session's header (rolled up below).
                 remote = remotes[wid]
-                session = f" · {remote['session']}" if remote["session"] else ""
-                info.update(label=f"⇄ {remote['host']}{session}", shell=False)
+                info.update(label=host_label(remote), shell=False)
                 if remote.get("lost"):
                     info.update(remote="lost")
                 else:
@@ -1237,11 +1238,17 @@ def ssh_focused(panes, info):
     )
 
 
+def host_label(info):
+    """Where an ssh pane is connected, and what it shows there: the remote tmux
+    session, else what the remote shell's title says it runs."""
+    shows = info["session"] or info.get("activity")
+    return f"⇄ {info['host']}" + (f" · {shows}" if shows else "")
+
+
 def host_row(info, idx_w, cols, target, selected=False):
     """Where a mixed window's ssh pane is connected, above its remote rows: the
     window's own row names the local agent, not the host."""
-    session = f" · {info['session']}" if info["session"] else ""
-    segs = [(" " * idx_w + f"⇄ {info['host']}{session}", REMOTE_SGR["live"])]
+    segs = [(" " * idx_w + host_label(info), REMOTE_SGR["live"])]
     return badge_right(segs, "", cols), target, selected
 
 
@@ -2916,6 +2923,7 @@ class Remotes:
             out[key(p)] = {
                 "host": host, "conn": conn, "session": session, "panes": remote,
                 "failed": ckey in self.failed, "pane": p["pane_id"],
+                "activity": None if session else title_window(p["pane_title"]),
             }  # fmt: skip
             # host|key|session: no tab (the snapshot separator); host and key hold no "|"
             tag = "|".join((host, ckey, session or ""))
@@ -3401,7 +3409,7 @@ def shown_signature(panes, remotes, widget, procs, now):
             for p in info.get("panes") or []
             if not p["sidebar"] and p["session_name"] == shown_sess
         ]  # fmt: skip
-        remote[wid] = (info["host"], shown_sess, info.get("lost"), info.get("failed"), rows)
+        remote[wid] = (info["host"], shown_sess, info.get("activity"), info.get("lost"), info.get("failed"), rows)
     elsewhere = remote_elsewhere(remotes)
     return json.dumps([wins, remote, elsewhere, widget, procs], sort_keys=True, default=str)
 
