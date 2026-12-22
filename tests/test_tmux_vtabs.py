@@ -953,6 +953,38 @@ class RemoteTests(unittest.TestCase):
             rows = vtabs.build(view, view[0], 40, 20, now=1000, remotes=remotes)
             self.assertEqual(rows[1][2], want)
 
+    def test_ssh_without_tmux_shows_what_the_remote_shell_runs(self):
+        def view(title):
+            local = pane(pane_pid="10", pane_current_command="ssh", pane_title=title)
+            r = vtabs.Remotes()
+            r.hosts = {"10": ("box", ("--", "box"))}
+            with patch.object(vtabs, "load_remote", return_value=([], [])), patch.object(vtabs, "tmux"):
+                return local, r.view([local], 1000)
+
+        seen = set()
+        for title, want in (("btop @ box", "1 ⇄ box · btop"), ("~ @ box", "1 ⇄ box · ~"),
+                            ("[mosh] btop -p 1 @ box", "1 ⇄ box · btop -p 1"),
+                            ("@ box", "1 ⇄ box"), ("me@box: ~", "1 ⇄ box")):
+            local, remotes = view(title)
+            self.assertEqual(text(vtabs.build([local], local, 40, 20, remotes=remotes))[1].strip("▌ "), want, title)
+            seen.add(vtabs.shown_signature([dict(local, pane_title="x")], remotes, [], {}, 1000))
+        self.assertEqual(len(seen), 4)  # a new activity repaints
+        # A tmux session there is named instead.
+        info = {"host": "box", "session": "work", "activity": None}
+        self.assertEqual(vtabs.host_label(info), "⇄ box · work")
+
+    @unittest.skipUnless(shutil.which("fish"), "needs fish")
+    def test_fish_title_over_ssh_names_the_running_command(self):
+        script = ROOT / "home/.config/fish/functions/fish_title.fish"
+        def title(*argv):
+            env = dict(os.environ, SSH_TTY="/dev/pts/1")
+            out = subprocess.run(["fish", "-N", "-c", f"source '{script}'; cd /etc; fish_title $argv", *argv],
+                                 env=env, capture_output=True, text=True, timeout=20)
+            return out.stdout.strip().rpartition(" @ ")[0]
+
+        self.assertEqual(title("btop"), "btop")
+        self.assertEqual(title(), "etc")
+
     def test_moving_between_the_panes_of_a_mixed_window_repaints_it(self):
         def sig(focus):
             panes, remotes = self.mixed(focus)
