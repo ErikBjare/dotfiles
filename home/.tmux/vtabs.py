@@ -2545,7 +2545,7 @@ def match_status_line(lines, candidates, window=None):
 def pick_session(
     title, panes, clients, size, previous=None,
     argv_session=None, claimed=None, status_probe=None, pane_id=None, strict=False,
-    previous_verified=False,
+    previous_verified=False, claimed_here=None,
 ):
     """The remote session a local ssh/mosh pane shows.
 
@@ -2554,7 +2554,10 @@ def pick_session(
     client attached whose current window has that name, at the local pane's
     size (the remote client is that pane), disambiguated when needed via the
     pane's remote status line, ssh/mosh argv, unclaimed sibling sessions, the
-    one seen before if it still fits, else the most recently active one."""
+    one seen before if it still fits, else the most recently active one.
+
+    `claimed` counts the sibling panes showing each session, `claimed_here`
+    those of them at this pane's size (default: all of them)."""
     named = remote_session(title)
     if not panes:  # no poll yet (or failing): nothing to check a name against
         # In a "win @ host" title, "[wip] notes" is likely a window's name.
@@ -2573,8 +2576,10 @@ def pick_session(
         return named
     # Per session, all its clients' sizes, count, and latest activity among them
     # (a session can have several clients, e.g. a phone and this pane).
-    sizes, active, client_counts = {}, {}, {}
+    sizes, active, client_counts, here_counts = {}, {}, {}, {}
     for c in clients:
+        if c["size"] == size:
+            here_counts[c["session"]] = here_counts.get(c["session"], 0) + 1
         sizes.setdefault(c["session"], set()).add(c["size"])
         active[c["session"]] = max(active.get(c["session"], 0), c["activity"])
         client_counts[c["session"]] = client_counts.get(c["session"], 0) + 1
@@ -2589,6 +2594,8 @@ def pick_session(
         dict(claimed) if isinstance(claimed, dict)
         else {s: 1 for s in (claimed or ())}
     )
+    if claimed_here is None:
+        claimed_here = claimed_counts
 
     matched = False  # did any hint point at a session (else: no guessing)
     win_matched = False
@@ -2615,9 +2622,14 @@ def pick_session(
     # When no window title matched (e.g. a plain `user@box: ~` shell at the same
     # WxH as a sibling tmux pane), a remote session whose attached clients are
     # already accounted for by sibling panes has no unclaimed client left here.
+    # Nor has one whose clients at this size are: the spare one is elsewhere
+    # (a phone on the same session), and the size is the sibling's.
     if not win_matched and client_counts and claimed_counts:
-        unclaimed_pool = [s for s in candidates if client_counts.get(s, 0) > claimed_counts.get(s, 0)]
-        candidates = unclaimed_pool
+        candidates = [
+            s for s in candidates
+            if client_counts.get(s, 0) > claimed_counts.get(s, 0)
+            and not 0 < here_counts.get(s, 0) <= claimed_here.get(s, 0)
+        ]  # fmt: skip
         if not candidates:
             if argv_session and any(p["session_name"] == argv_session for p in panes):
                 return argv_session
@@ -2909,6 +2921,7 @@ class Remotes:
                 if lost := self.lost(p, now):
                     out.setdefault(key(p), lost)
         claimed, resolved = {}, {}
+        pane_sizes = {p["pane_id"]: f"{p['pane_width']}x{p['pane_height']}" for p, *_ in live}
         for p, host, conn, ckey, remote, clients in live:
             if p["pane_id"] in resolved:
                 continue  # linked window: same pane listed in multiple sessions
@@ -2925,14 +2938,15 @@ class Remotes:
             session = resolved.get(p["pane_id"])
             if session is None and p["pane_id"] not in resolved:
                 old = (p.get("@vtabs-ssh", "").split("|", 2) + ["", ""])[:3]
-                counts = {s: len(pids) for s, pids in claimed.get(ckey, {}).items()}
+                size = f"{p['pane_width']}x{p['pane_height']}"
+                claims = claimed.get(ckey, {})
                 session = pick_session(
-                    p["pane_title"], remote, clients,
-                    f"{p['pane_width']}x{p['pane_height']}",
+                    p["pane_title"], remote, clients, size,
                     previous=old[2] if old[1] == ckey and old[2] else None,
                     previous_verified=p.get("@vtabs-ssh-verified") == p.get("@vtabs-ssh"),
                     argv_session=self.argv_sessions.get(p["pane_pid"]),
-                    claimed=counts,
+                    claimed={s: len(pids) for s, pids in claims.items()},
+                    claimed_here={s: sum(pane_sizes[i] == size for i in pids) for s, pids in claims.items()},
                     status_probe=self._probe_status,
                     pane_id=p["pane_id"],
                 )  # fmt: skip

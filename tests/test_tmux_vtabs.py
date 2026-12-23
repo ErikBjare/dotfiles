@@ -3170,6 +3170,29 @@ class StabilityAndPerfTests(unittest.TestCase):
                 previous="work", claimed={"work": 1},
             )
         )
+        # The same for a shell titled like a nested tmux ("btop @ box", which
+        # fish_title sets over ssh), also if it was tagged with work before,
+        # and when work is the only session attached.
+        for clients, claims in (
+            (work_phone_and_ops, {"work": 1, "ops": 1}),
+            (work_phone_and_ops[:2], {"work": 1}),
+        ):
+            for title in ("btop @ box", "~ @ box", "user@box: ~"):
+                self.assertIsNone(
+                    vtabs.pick_session(
+                        title, rp_two, clients, "229x81",
+                        previous="work", previous_verified=True, claimed=claims,
+                    ),
+                    title,
+                )
+        # A sibling at the phone's size leaves the 229x81 client to this pane.
+        self.assertEqual(
+            vtabs.pick_session(
+                "~ @ box", rp_two, work_phone_and_ops[:2], "229x81",
+                claimed={"work": 1}, claimed_here={"work": 0},
+            ),
+            "work",
+        )
         # If work actually has TWO attached clients at 87x30, a second pane can claim it.
         two_work = one_work + [{"session": "work", "size": "87x30", "activity": 150}]
         self.assertEqual(
