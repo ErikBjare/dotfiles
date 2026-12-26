@@ -289,11 +289,21 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
                 if isinstance(inp.get(k), str) and inp[k].startswith(("/", "~")):
                     add(inp[k])
     tokens = {t for c in calls for t in re.findall(r"(?<![\w/~.-])[\w.-][\w./-]*", c.replace("\\n", " "))}
+    # Relative cd targets (cd pkg): only these move the base for later relative paths. Globs (sed -i *.py) are not
+    # expanded: matching them against every dirty file blocked on other sessions' work; the briefing covers the gap.
+    cds = {m for c in calls for m in re.findall(r"(?:^|[;&|(]\s*|\\n|\")\s*cd\s+([\w.-][\w./-]*)", c)}
     problems, notes = [], []
     for repo in sorted(set(touched) & own):
         top = f"{HOME}/Programming/{repo}"
         g = lambda *a: subprocess.run(["git", "--no-optional-locks", "-C", top, *a], capture_output=True, text=True)
         bases = {""} | {p for p in touched[repo] if p and os.path.isdir(f"{top}/{p}")}
+        # Relative cds chain (cd ~/Programming/x, then cd pkg): a cd target under a base is a base too.
+        for _ in range(4):
+            more = {q for b in bases for t in cds
+                    if not (q := os.path.normpath(os.path.join(b, t))).startswith("..") and os.path.isdir(f"{top}/{q}")}
+            if more <= bases:
+                break
+            bases |= more
         cands = {p for p in touched[repo] if p}
         cands |= {os.path.normpath(os.path.join(b, t)) for b in bases for t in tokens}
         r = g("status", "--porcelain", "-z", "--untracked-files=all")
@@ -367,7 +377,8 @@ def note(rcwd: str, host: str, worktrees: list[str] = (), scratch: str = "", rsc
                   f"{host}'s clone. Don't commit or push those repos here until Erik has synced that work.")
     if clones:
         extra += (" You worked in " + "; ".join(clones) + f", which {host} keeps as its own git clone (not synced): "
-                  "it may be behind, so check the branch and pull before continuing.")
+                  "it may be behind, so check the branch and pull before continuing. If edits you made there seem "
+                  "missing, they are still uncommitted on erb-m2: say so instead of redoing them.")
     if rscratch:
         extra += f" Your scratchpad {scratch} was copied to {rscratch}; use that path for scratch files from now on."
     if worktrees:
@@ -434,7 +445,9 @@ def move(args) -> None:
     own = sorted(ssh(args.host, 'for m in "$HOME"/Programming/*/.git/not-syncthing-shared; do '
                      '[ -e "$m" ] && basename "$(dirname "$(dirname "$m")")"; done; true').split())
     # The whole session, not the recent window: an edit early in a long session must still block.
-    clone_problems, clones = own_clone_checks(recent_tool_use(tpath, n=None, tail=None, cap=None), cwd, set(own))
+    all_calls = [c for t in [tpath, *sorted(glob.glob(f"{tpath[:-6]}/subagents/*.jsonl"))]
+                 for c in recent_tool_use(t, n=None, tail=None, cap=None)]  # subagents edit the same trees
+    clone_problems, clones = own_clone_checks(all_calls, cwd, set(own))
     if clone_problems and not args.force:
         problems.append("it has work in repos that don't sync to " + args.host + ": " + ", ".join(clone_problems)
                         + " (commit and push first, or --force)")

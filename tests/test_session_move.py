@@ -132,6 +132,16 @@ class OwnCloneChecks(unittest.TestCase):
         call = "Write " + json.dumps({"file_path": "/Users/erb/Programming/demo/my notes.md", "content": "new"})
         self.assertBlocks(self.check([call]), "my notes.md")
 
+    def test_relative_cd_chain(self):
+        calls = ['Bash {"command": "cd /Users/erb/Programming/demo"}', 'Bash {"command": "cd pkg"}',
+                 'Bash {"command": "echo >> a.py"}']
+        self.assertBlocks(self.check(calls), "pkg/a.py")
+
+    def test_glob_and_folder_names_do_not_block_on_others_work(self):
+        # Globs aren't expanded, and naming a folder isn't a cd into it: other.py is someone else's edit.
+        problems, _ = self.check(['Bash {"command": "find . -name \'*.py\'; ls pkg; cat a.py"}'], cwd=self.repo)
+        self.assertEqual(problems, [])
+
     def test_long_tool_input_is_read_whole(self):
         import json
         tpath = f"{self.home}/t.jsonl"
