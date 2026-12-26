@@ -343,9 +343,15 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
                     dirty.append(paths[0])
         branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"
-        if dirty or unchecked or ahead != "0":
+        # Other local branches the session named (git checkout -b wip ... git switch master) with commits on no remote.
+        # Not every branch: gptme on erb-m2 has hundreds of old local-only ones.
+        heads = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split())
+        stray = [b for b in sorted((tokens & heads) - {branch})
+                 if g("rev-list", "--count", b, "--not", "--remotes").stdout.strip() != "0"]
+        if dirty or unchecked or ahead != "0" or stray:
             what = (f"git status failed: {r.stderr.strip()[:80]}" if unchecked
-                    else f"uncommitted: {', '.join(sorted(dirty)[:4])}" if dirty else "commits not pushed")
+                    else f"uncommitted: {', '.join(sorted(dirty)[:4])}" if dirty
+                    else "commits not pushed" + (f" on {', '.join(stray[:4])}" if stray else ""))
             problems.append(f"~/Programming/{repo} ({what}; the target has its own clone, so they would not follow)")
         else:
             notes.append(f"~/Programming/{repo} (branch {branch})")

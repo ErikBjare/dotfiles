@@ -153,6 +153,15 @@ class OwnCloneChecks(unittest.TestCase):
             f.write("new\n")
         self.assertBlocks(self.check(['Bash {"command": "echo hi >> \\"my notes.md\\""}'], cwd=self.repo), "my notes.md")
 
+    def test_unpushed_commit_on_another_named_branch_blocks(self):
+        self.git("checkout", "-q", "-b", "wip")
+        self.git("add", "other.py")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "wip")
+        self.git("checkout", "-q", "master")
+        self.git("branch", "old-local")  # an unnamed local branch at master: never blocks
+        self.assertBlocks(self.check(['Bash {"command": "git checkout -b wip; git commit -m x; git checkout master"}'],
+                                     cwd=self.repo), "commits not pushed on wip")
+
     def test_long_tool_input_is_read_whole(self):
         import json
         tpath = f"{self.home}/t.jsonl"
