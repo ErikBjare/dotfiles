@@ -171,11 +171,11 @@ MAC_ONLY = {
 LOCAL_PATH = re.compile(r"(?:/Users/erb|~)/(worktrees|work|Downloads|Desktop|Documents|Vaults)/[^\s'\"`)\]:;,]+|/private/tmp/[^\s'\"`)\]:;,]+")
 
 
-def recent_tool_use(path: str, n: int = 200) -> list[str]:
-    """The last n tool calls, as 'name input' strings."""
+def recent_tool_use(path: str, n: int | None = 200, tail: int | None = 8_000_000) -> list[str]:
+    """The last n tool calls (all with n=None), as 'name input' strings, from the last `tail` bytes (all with None)."""
     with open(path, "rb") as f:
         f.seek(0, 2)
-        f.seek(max(0, f.tell() - 8_000_000))
+        f.seek(max(0, f.tell() - tail) if tail else 0)
         lines = f.read().decode("utf-8", "replace").splitlines()
     calls: list[str] = []
     for line in lines:
@@ -188,7 +188,7 @@ def recent_tool_use(path: str, n: int = 200) -> list[str]:
         for c in (e.get("message") or {}).get("content") or []:
             if isinstance(c, dict) and c.get("type") == "tool_use":
                 calls.append(f"{c.get('name', '')} {json.dumps(c.get('input', ''))[:4000]}")
-    return calls[-n:]
+    return calls[-n:] if n else calls
 
 
 def mac_only_use(calls: list[str]) -> dict[str, int]:
@@ -412,7 +412,8 @@ def move(args) -> None:
                             + " (--force to move anyway)")
     own = sorted(ssh(args.host, 'for m in "$HOME"/Programming/*/.git/not-syncthing-shared; do '
                      '[ -e "$m" ] && basename "$(dirname "$(dirname "$m")")"; done; true').split())
-    clone_problems, clones = own_clone_checks(calls, cwd, set(own))
+    # The whole session, not the recent window: an edit early in a long session must still block.
+    clone_problems, clones = own_clone_checks(recent_tool_use(tpath, n=None, tail=None), cwd, set(own))
     if clone_problems and not args.force:
         problems.append("it has work in repos that don't sync to " + args.host + ": " + ", ".join(clone_problems)
                         + " (commit and push first, or --force)")

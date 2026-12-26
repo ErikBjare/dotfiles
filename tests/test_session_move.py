@@ -111,6 +111,19 @@ class OwnCloneChecks(unittest.TestCase):
         self.assertBlocks(self.check(['Edit {"file_path": "/Users/erb/Programming/demo/pkg/missing.py"}']),
                           "git could not check: pkg/missing.py")
 
+    def test_early_edit_in_long_session_blocks(self):
+        # The check must read the whole transcript, not the 200-call window used for the platform warnings.
+        import json
+        tpath = f"{self.home}/t.jsonl"
+        def call(inp):
+            return json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": inp}]}})
+        with open(tpath, "w") as f:
+            f.write(call({"file_path": "/Users/erb/Programming/demo/pkg/a.py"}) + "\n")
+            for _ in range(300):
+                f.write(call({"command": "ls"}) + "\n")
+        self.assertEqual(self.sm.own_clone_checks(self.sm.recent_tool_use(tpath), self.home, {"demo"})[0], [])
+        self.assertBlocks(self.check(self.sm.recent_tool_use(tpath, n=None, tail=None)), "pkg/a.py")
+
     def test_unpushed_commit_blocks(self):
         self.git("add", "other.py")
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "wip")
