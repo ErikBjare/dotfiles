@@ -955,14 +955,16 @@ class LinuxSampler(threading.Thread):
                 except (OSError, ValueError, IndexError):
                     pass
             p = prev_map.get(key)
+            comm = raw[raw.find(b"(") + 1:r].decode("utf-8", "replace")
             if p is not None:
                 cpu = (ticks - p[1]) / clk / max(t - p[0], 1e-3) * 100
+                if p[2] != comm:  # exec'd: same pid and start time, new program (fish -c 'exec claude')
+                    new[key] = self.meta(pid, key, comm, ppid, status_raw)
             else:
                 born = btime + start / clk
                 cpu = ticks / clk / max(t - born, 0.5) * 100 if prev_t and born > prev_t else 0.0
-                comm = raw[raw.find(b"(") + 1:r].decode("utf-8", "replace")
                 new[key] = self.meta(pid, key, comm, ppid, status_raw)
-            prev[key] = (t, ticks)
+            prev[key] = (t, ticks, comm)
             procs[key] = (cpu, run, dd, rss, swap)
             pids[pid] = (key, ppid)
         warmup = prev_t is None
@@ -1387,6 +1389,15 @@ class Store:
             self._summary_cache.clear()
 
     def add(self, tick):
+        self.add_meta(tick)
+        self.sys = tick["sys"]
+        if tick["warmup"]:
+            return False
+        return self._add_stats(tick)
+
+    def add_meta(self, tick):
+        """Record new-process metadata. Samplers send it once per process, so it must be kept even when
+        the stats of a tick are discarded (TUI paused)."""
         if tick["new"]:
             self.meta.update(tick["new"])
             for k, m in tick["new"].items():
@@ -1396,9 +1407,8 @@ class Store:
                     self._next_sid += 1
                     self._key_sid[k] = sid
                 self._sid_meta[sid] = m
-        self.sys = tick["sys"]
-        if tick["warmup"]:
-            return False
+
+    def _add_stats(self, tick):
         t = tick["t"]
         self.n_added += 1
         self.reg.refresh(t)
@@ -2079,7 +2089,10 @@ def metrics_text(store, top, spikes):
             out.append(f"{name}{{{lab}}} {v}" if lab else f"{name} {v}")
 
     groups = sorted(pick.values(), key=lambda r: r["name"])
-    lab = lambda r: {"group": r["name"], "ours": "1" if r["ours"] else "0"}
+    # qualify() names generic scripts (main.py) after their project, which may come from the working directory
+    # (~/annex/Taxes/main.py -> Taxes/main). Keep that only for our own software.
+    export_name = lambda r: r["name"] if r["ours"] or "/" not in r["name"] else r["name"].rsplit("/", 1)[1]
+    lab = lambda r: {"group": export_name(r), "ours": "1" if r["ours"] else "0"}
     metric("hogs_group_load", "Runnable plus uninterruptible threads of the app group, averaged over the window.",
            "gauge", [(lab(r), round(r["load_avg"], 3)) for r in groups])
     metric("hogs_group_cpu_cores", "CPU used by the app group, in cores, averaged over the window.",
@@ -2138,7 +2151,8 @@ def serve(args):
 
     host, _, port = args.serve.rpartition(":")
     spike_dir = os.path.expanduser(args.spike_dir)
-    os.makedirs(spike_dir, exist_ok=True)
+    os.makedirs(spike_dir, mode=0o700, exist_ok=True)
+    os.chmod(spike_dir, 0o700)  # snapshots hold session titles and command lines
     ncpu = os.cpu_count() or 1
     threshold = args.spike_load if args.spike_load else 3.0 * ncpu
     state = {"text": "", "spikes": len([f for f in os.listdir(spike_dir) if f.endswith(".json")])}
@@ -2215,10 +2229,18 @@ def serve(args):
                         "session": to_json(store, "session", 40), "proc": to_json(store, "proc", 40),
                         "ps": ps_census()}
                 path = os.path.join(spike_dir, time.strftime("%Y%m%d-%H%M%S") + ".json")
-                with open(path + ".tmp", "w", encoding="utf-8") as f:
-                    json.dump(dump, f, ensure_ascii=False, separators=(",", ":"))
-                os.replace(path + ".tmp", path)
-                state["spikes"] += 1
+                try:
+                    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(dump, f, ensure_ascii=False, separators=(",", ":"))
+                    os.replace(path + ".tmp", path)
+                    state["spikes"] += 1
+                except OSError as e:  # disk full etc.: keep serving metrics
+                    print(f"hogs: spike snapshot failed: {e}", file=sys.stderr, flush=True)
+                    try:
+                        os.unlink(path + ".tmp")
+                    except OSError:
+                        pass
             text = metrics_text(store, top_n, state["spikes"])
             with lock:
                 state["text"] = text
@@ -2253,6 +2275,8 @@ def tui(args):
                 if not paused:
                     store.add(tk)
                     dirty = True
+                else:
+                    store.add_meta(tk)
             if dirty:
                 cols, rows = shutil.get_terminal_size((120, 40))
                 if not store.ticks:
