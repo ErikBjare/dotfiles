@@ -302,7 +302,12 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
     tokens = {t for c in shell for t in re.findall(r"(?<![\w/~.-])[\w.-][\w./-]*", c)}
     for c in shell:  # quoted names with spaces ("my notes.md") survive only shell-style splitting
         try:
-            tokens |= {t for t in shlex.split(c) if " " in t and "\n" not in t and not t.startswith(("/", "~", "-"))}
+            for t in shlex.split(c):
+                if " " in t and "\n" not in t:
+                    if t.startswith(("/", "~")):
+                        add(t)
+                    elif not t.startswith("-"):
+                        tokens.add(t)
         except ValueError:
             pass
     # Relative cd targets (cd pkg): only these move the base for later relative paths. Globs (sed -i *.py) are not

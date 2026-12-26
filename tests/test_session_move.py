@@ -162,6 +162,12 @@ class OwnCloneChecks(unittest.TestCase):
         self.assertBlocks(self.check(['Bash {"command": "git checkout -b wip; git commit -m x; git checkout master"}'],
                                      cwd=self.repo), "commits not pushed on wip")
 
+    def test_quoted_absolute_path_with_spaces(self):
+        with open(f"{self.repo}/my notes.md", "w") as f:
+            f.write("new\n")
+        self.assertBlocks(self.check(['Bash {"command": "echo hi >> \\"/Users/erb/Programming/demo/my notes.md\\""}']),
+                          "my notes.md")
+
     def test_long_tool_input_is_read_whole(self):
         import json
         tpath = f"{self.home}/t.jsonl"
