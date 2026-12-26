@@ -171,11 +171,12 @@ MAC_ONLY = {
 LOCAL_PATH = re.compile(r"(?:/Users/erb|~)/(worktrees|work|Downloads|Desktop|Documents|Vaults)/[^\s'\"`)\]:;,]+|/private/tmp/[^\s'\"`)\]:;,]+")
 
 
-def recent_tool_use(path: str, n: int = 200) -> list[str]:
-    """The last n tool calls, as 'name input' strings."""
+def recent_tool_use(path: str, n: int | None = 200, tail: int | None = 8_000_000, cap: int | None = 4000) -> list[str]:
+    """The last n tool calls (all with n=None), as 'name input' strings, from the last `tail` bytes (all with None),
+    each input cut to `cap` characters (whole with None)."""
     with open(path, "rb") as f:
         f.seek(0, 2)
-        f.seek(max(0, f.tell() - 8_000_000))
+        f.seek(max(0, f.tell() - tail) if tail else 0)
         lines = f.read().decode("utf-8", "replace").splitlines()
     calls: list[str] = []
     for line in lines:
@@ -187,8 +188,8 @@ def recent_tool_use(path: str, n: int = 200) -> list[str]:
             continue
         for c in (e.get("message") or {}).get("content") or []:
             if isinstance(c, dict) and c.get("type") == "tool_use":
-                calls.append(f"{c.get('name', '')} {json.dumps(c.get('input', ''))[:4000]}")
-    return calls[-n:]
+                calls.append(f"{c.get('name', '')} {json.dumps(c.get('input', ''))[:cap]}")
+    return calls[-n:] if n else calls
 
 
 def mac_only_use(calls: list[str]) -> dict[str, int]:
@@ -249,6 +250,128 @@ def classify_paths(paths: list[str], scratch: str) -> tuple[list[str], list[str]
     return problems, worktrees, copy
 
 
+PROGRAMMING_PATH = re.compile(r"(?:/Users/erb|~)/Programming/([^\s'\"`)\]:;,/\\]+)(/[^\s'\"`)\]:;,\\*]*)?")
+
+
+def ancestors(path: str) -> list[str]:
+    """Proper ancestor directories of a repo-relative path, excluding the repo root: a/b/c -> [a/b, a]."""
+    parts = path.split("/")[:-1]
+    return ["/".join(parts[:i]) for i in range(len(parts), 0, -1)]
+
+
+def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[str], list[str]]:
+    """Repos under ~/Programming that the target keeps out of Syncthing as its own clone (marker
+    .git/not-syncthing-shared there). Uncommitted work here would not reach it: (blocking problems, notes).
+    Only the files this session may have touched count: shared checkouts like erbot always hold other sessions' edits.
+    Each repo's dirty files come from one whole-repo `git status` (fail closed if it fails), intersected with every
+    path the session named: absolute paths, and relative tokens resolved against the repo root, every directory of
+    the repo it mentioned (a `cd` there persists across Bash calls) and its cwd."""
+    touched: dict[str, set[str]] = {}
+
+    def add(path: str) -> None:
+        # Normalize first, so ~/Programming/gptme/../erbot/x.py counts for erbot, not as gptme's "../erbot/x.py".
+        p = "/Users/erb" + path[1:] if path.startswith("~") else path.replace(HOME, "/Users/erb", 1)
+        p = os.path.normpath(p)
+        n = re.match(r"/Users/erb/Programming/([^/]+)(?:/(.*))?$", p)
+        if n:
+            touched.setdefault(n.group(1), set()).add(n.group(2) or "")
+
+    def scan(text: str) -> None:
+        for m in PROGRAMMING_PATH.finditer(text.replace(HOME, "/Users/erb")):
+            add(f"/Users/erb/Programming/{m.group(1)}{m.group(2) or ''}")
+
+    scan(cwd)
+    for c in calls:
+        name, _, rest = c.partition(" ")
+        try:
+            inp = json.loads(rest)
+        except ValueError:
+            scan(c)  # unparseable: scan it all rather than miss a path
+            continue
+        if not isinstance(inp, dict):
+            continue
+        if name == "Bash" and isinstance(inp.get("command"), str):
+            scan(inp["command"])
+        # Structured path fields whole (the regex stops at spaces). Free text in other inputs (Write contents,
+        # Edit strings) is not scanned: paths mentioned there would block on other sessions' edits.
+        for k in ("file_path", "notebook_path", "path"):
+            if isinstance(inp.get(k), str) and inp[k].startswith(("/", "~")):
+                add(inp[k])
+    # Relative names come from shell commands only: Write contents and Edit strings mention filenames in prose and
+    # code, and resolving those would block on other sessions' edits in shared checkouts like erbot.
+    shell = []
+    for c in calls:
+        name, _, rest = c.partition(" ")
+        try:
+            inp = json.loads(rest)
+        except ValueError:
+            continue
+        if name == "Bash" and isinstance(inp, dict) and isinstance(inp.get("command"), str):
+            shell.append(inp["command"])
+    tokens = {t for c in shell for t in re.findall(r"(?<![\w/~.-])[\w.-][\w./-]*", c)}
+    for c in shell:  # quoted names with spaces ("my notes.md") survive only shell-style splitting
+        try:
+            for t in shlex.split(c):
+                if " " in t and "\n" not in t:
+                    if t.startswith(("/", "~")):
+                        add(t)
+                    elif not t.startswith("-"):
+                        tokens.add(t)
+        except ValueError:
+            pass
+    # Relative cd targets (cd pkg): only these move the base for later relative paths. Globs (sed -i *.py) are not
+    # expanded: matching them against every dirty file blocked on other sessions' work; the briefing covers the gap.
+    cds = {m for c in shell for m in re.findall(r"(?:^|[;&|(\n])\s*cd\s+([\w.-][\w./-]*)", c)}
+    problems, notes = [], []
+    for repo in sorted(set(touched) & own):
+        top = f"{HOME}/Programming/{repo}"
+        g = lambda *a: subprocess.run(["git", "--no-optional-locks", "-C", top, *a], capture_output=True, text=True)
+        bases = {""} | {p for p in touched[repo] if p and os.path.isdir(f"{top}/{p}")}
+        # Relative cds chain (cd ~/Programming/x, then cd pkg): a cd target under a base is a base too.
+        for _ in range(4):
+            more = {q for b in bases for t in cds
+                    if not (q := os.path.normpath(os.path.join(b, t))).startswith("..") and os.path.isdir(f"{top}/{q}")}
+            if more <= bases:
+                break
+            bases |= more
+        cands = {p for p in touched[repo] if p}
+        cands |= {os.path.normpath(os.path.join(b, t)) for b in bases for t in tokens}
+        r = g("status", "--porcelain", "-z", "--untracked-files=all")
+        dirty, unchecked = [], r.returncode != 0
+        if not unchecked:
+            entries = r.stdout.split("\0")
+            i = 0
+            while i < len(entries):
+                e = entries[i]
+                i += 1
+                if len(e) < 4:
+                    continue
+                paths = [e[3:]]
+                if e[0] in "RC":  # rename/copy: the source path follows as its own entry
+                    paths.append(entries[i])
+                    i += 1
+                # A deleted or renamed file also counts under a directory the session named (rm -r dir, git mv dir),
+                # but not under the repo root, and not edits: those would sweep in other sessions' work.
+                gone = "D" in e[:2] or e[0] in "RC"
+                if any(p in cands or (gone and any(a in cands for a in ancestors(p))) for p in paths):
+                    dirty.append(paths[0])
+        branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"
+        # Other local branches the session named (git checkout -b wip ... git switch master) with commits on no remote.
+        # Not every branch: gptme on erb-m2 has hundreds of old local-only ones.
+        heads = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split())
+        stray = [b for b in sorted((tokens & heads) - {branch})
+                 if g("rev-list", "--count", b, "--not", "--remotes").stdout.strip() != "0"]
+        if dirty or unchecked or ahead != "0" or stray:
+            what = (f"git status failed: {r.stderr.strip()[:80]}" if unchecked
+                    else f"uncommitted: {', '.join(sorted(dirty)[:4])}" if dirty
+                    else "commits not pushed" + (f" on {', '.join(stray[:4])}" if stray else ""))
+            problems.append(f"~/Programming/{repo} ({what}; the target has its own clone, so they would not follow)")
+        else:
+            notes.append(f"~/Programming/{repo} (branch {branch})")
+    return problems, notes
+
+
 def last_role(path: str) -> str | None:
     with open(path, "rb") as f:
         f.seek(0, 2)
@@ -282,8 +405,16 @@ def claude_flags(pid: int) -> list[str]:
     return out
 
 
-def note(rcwd: str, host: str, worktrees: list[str] = (), scratch: str = "", rscratch: str = "") -> str:
+def note(rcwd: str, host: str, worktrees: list[str] = (), scratch: str = "", rscratch: str = "",
+         own: list[str] = (), clones: list[str] = (), left: list[str] = ()) -> str:
     extra = ""
+    if left:
+        extra += (" WARNING, moved with --force: work in " + "; ".join(left) + " stayed on erb-m2 and is NOT in "
+                  f"{host}'s clone. Don't commit or push those repos here until Erik has synced that work.")
+    if clones:
+        extra += (" You worked in " + "; ".join(clones) + f", which {host} keeps as its own git clone (not synced): "
+                  "it may be behind, so check the branch and pull before continuing. If edits you made there seem "
+                  "missing, they are still uncommitted on erb-m2: say so instead of redoing them.")
     if rscratch:
         extra += f" Your scratchpad {scratch} was copied to {rscratch}; use that path for scratch files from now on."
     if worktrees:
@@ -297,8 +428,9 @@ def note(rcwd: str, host: str, worktrees: list[str] = (), scratch: str = "", rsc
         f"(~/worktrees, ~/work, /private/tmp scratch files) stayed on the laptop. Not available here: the Goldfish "
         f"and Roam MCP servers, Chrome/AppleScript automation, the macOS keychain and pass, notmuch mail, launchd "
         f"and other macOS tools; if the work needs one of those, say so rather than working around it. Repos under "
-        f"~/Programming are Syncthing-shared with erb-m2: don't commit or pull there (erbot is the exception, "
-        f"it has its own clone here); for code work use a clone or worktree under ~/worktrees. Heavy builds and "
+        f"~/Programming are Syncthing-shared with erb-m2: don't commit or pull there (except "
+        f"{', '.join(own) or 'none'}: those have their own clones here, so pull/commit/push via GitHub as usual); "
+        f"for other code work use a clone or worktree under ~/worktrees. Heavy builds and "
         f"tests are fine here.{extra} Reply with one line saying where you are and what you were last doing, then wait."
     )
 
@@ -346,6 +478,15 @@ def move(args) -> None:
         if blocking and not args.force:
             problems.append(f"it used local-only paths {args.host} can't see: " + ", ".join(blocking[:8])
                             + " (--force to move anyway)")
+    own = sorted(ssh(args.host, 'for m in "$HOME"/Programming/*/.git/not-syncthing-shared; do '
+                     '[ -e "$m" ] && basename "$(dirname "$(dirname "$m")")"; done; true').split())
+    # The whole session, not the recent window: an edit early in a long session must still block.
+    all_calls = [c for t in [tpath, *sorted(glob.glob(f"{tpath[:-6]}/subagents/*.jsonl"))]
+                 for c in recent_tool_use(t, n=None, tail=None, cap=None)]  # subagents edit the same trees
+    clone_problems, clones = own_clone_checks(all_calls, cwd, set(own))
+    if clone_problems and not args.force:
+        problems.append("it has work in repos that don't sync to " + args.host + ": " + ", ".join(clone_problems)
+                        + " (commit and push first, or --force)")
     if "cwd-ok" not in probe:
         problems.append(f"{rcwd} doesn't exist on {args.host}")
     rclaude = next((l for l in probe.splitlines() if l.endswith("/claude")), "")
@@ -392,7 +533,7 @@ def move(args) -> None:
     if not wait_ready(args.host, name):
         die(f"the resumed session didn't reach its prompt on {args.host}; local session left running. "
             f"Inspect: ssh -t {args.host} tmux -L {SOCK} attach -t {name}")
-    ssh(args.host, f"tmux -L {SOCK} send-keys -t ={name}: -l {shlex.quote(note(rcwd, args.host, worktrees, scratch, rscratch))}\n"
+    ssh(args.host, f"tmux -L {SOCK} send-keys -t ={name}: -l {shlex.quote(note(rcwd, args.host, worktrees, scratch, rscratch, own, clones, clone_problems))}\n"
                    f"sleep 0.5; tmux -L {SOCK} send-keys -t ={name}: Enter")
     print("waiting for the moved session to reply (a cold resume re-reads the whole context)...")
     reply = wait_reply(args.host, rt, before, args.reply_timeout)
