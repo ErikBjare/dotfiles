@@ -259,7 +259,11 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
     touched: dict[str, set[str]] = {}
     for c in [cwd, *calls]:
         for m in PROGRAMMING_PATH.finditer(c.replace(HOME, "/Users/erb")):
-            touched.setdefault(m.group(1), set()).add((m.group(2) or "").strip("/"))
+            # Normalize first, so ~/Programming/gptme/../erbot/x.py counts for erbot, not as gptme's "../erbot/x.py".
+            p = os.path.normpath(f"/Users/erb/Programming/{m.group(1)}{m.group(2) or ''}")
+            n = re.match(r"/Users/erb/Programming/([^/]+)(?:/(.*))?$", p)
+            if n:
+                touched.setdefault(n.group(1), set()).add(n.group(2) or "")
     # Shell commands run from a cwd inside a marked repo can name its files relatively (sed -i x.py, git rm y).
     rel = re.match(rf"{re.escape(HOME)}/Programming/([^/]+)(/.*)?$", cwd)
     if rel and rel.group(1) in own:
@@ -277,11 +281,27 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
         # file is uncommitted work too, and git status ignores pathspecs that match nothing.
         files = sorted(p for p in touched[repo]
                        if p and p != "." and p != ".git" and not p.startswith(".git/") and not os.path.isdir(f"{top}/{p}"))
-        dirty = g("status", "--porcelain", "--untracked-files=normal", "--", *files).stdout.rstrip() if files else ""
+        # Fail closed: one bad pathspec makes git status exit 128 with empty stdout, which must not read as clean.
+        # Retry file by file so one bad path can't hide the others, and block on any file git can't check.
+        dirty, unchecked = "", []
+        if files:
+            r = g("status", "--porcelain", "--untracked-files=normal", "--", *files)
+            if r.returncode == 0:
+                dirty = r.stdout.rstrip()
+            else:
+                out = []
+                for f in files:
+                    r1 = g("status", "--porcelain", "--untracked-files=normal", "--", f)
+                    if r1.returncode == 0:
+                        out += r1.stdout.rstrip().splitlines()
+                    else:
+                        unchecked.append(f)
+                dirty = "\n".join(l for l in out if l)
         branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"
-        if dirty or ahead != "0":
-            what = f"uncommitted: {', '.join(l[3:] for l in dirty.splitlines()[:4])}" if dirty else "commits not pushed"
+        if dirty or unchecked or ahead != "0":
+            what = (f"uncommitted: {', '.join(l[3:] for l in dirty.splitlines()[:4])}" if dirty
+                    else f"git could not check: {', '.join(unchecked[:4])}" if unchecked else "commits not pushed")
             problems.append(f"~/Programming/{repo} ({what}; the target has its own clone, so they would not follow)")
         else:
             notes.append(f"~/Programming/{repo} (branch {branch})")

@@ -1,0 +1,121 @@
+"""Tests for session-move's check of repos the target keeps as its own clone (not Syncthing-shared)."""
+
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = os.path.join(os.path.dirname(__file__), "..", "home", ".bin", "session-move")
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("session_move", SCRIPT)
+    spec = importlib.util.spec_from_loader("session_move", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class OwnCloneChecks(unittest.TestCase):
+    """Calls are written with /Users/erb paths, as transcripts from erb-m2 hold them; HOME points at a temp dir."""
+
+    def setUp(self):
+        self.sm = load()
+        self.home = tempfile.mkdtemp()
+        self.sm.HOME = self.home
+        self.repo = f"{self.home}/Programming/demo"
+        os.makedirs(f"{self.repo}/pkg")
+        os.makedirs(f"{self.repo}/.github/workflows")
+        for p in ("pkg/a.py", "gone.py", "other.py", ".gitignore", ".github/workflows/ci.yml"):
+            with open(f"{self.repo}/{p}", "w") as f:
+                f.write("x\n")
+        self.git("init", "-q", "-b", "master")
+        self.git("add", ".")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+        self.git("update-ref", "refs/remotes/origin/master", "HEAD")
+        # Dirty state shared by all tests; each test touches a different subset.
+        self.append("pkg/a.py")
+        self.append("other.py")
+        self.append(".gitignore")
+        self.append(".github/workflows/ci.yml")
+        os.remove(f"{self.repo}/gone.py")
+
+    def tearDown(self):
+        shutil.rmtree(self.home)
+
+    def git(self, *a):
+        subprocess.run(["git", "-C", self.repo, *a], check=True, capture_output=True)
+
+    def append(self, p):
+        with open(f"{self.repo}/{p}", "a") as f:
+            f.write("y\n")
+
+    def check(self, calls, cwd=None):
+        return self.sm.own_clone_checks(calls, cwd or self.home, {"demo"})
+
+    def assertBlocks(self, result, *names):
+        problems, _ = result
+        self.assertEqual(len(problems), 1, result)
+        for n in names:
+            self.assertIn(n, problems[0])
+
+    def test_absolute_edit_blocks(self):
+        self.assertBlocks(self.check(['Edit {"file_path": "/Users/erb/Programming/demo/pkg/a.py"}']), "pkg/a.py")
+
+    def test_untouched_dirty_file_does_not_block(self):
+        problems, notes = self.check(['Bash {"command": "ls"}'], cwd=self.repo)
+        self.assertEqual(problems, [])
+        self.assertEqual(len(notes), 1)
+
+    def test_relative_paths_from_repo_root_and_subdir(self):
+        self.assertBlocks(self.check(['Bash {"command": "sed -i s/x/z/ pkg/a.py"}'], cwd=self.repo), "pkg/a.py")
+        self.assertBlocks(self.check(['Bash {"command": "sed -i s/x/z/ a.py"}'], cwd=f"{self.repo}/pkg"), "pkg/a.py")
+
+    def test_deleted_tracked_file_blocks(self):
+        self.assertBlocks(self.check(['Bash {"command": "git rm /Users/erb/Programming/demo/gone.py"}']), "gone.py")
+
+    def test_dot_github_and_gitignore_count(self):
+        calls = ['Edit {"file_path": "/Users/erb/Programming/demo/.github/workflows/ci.yml"}',
+                 'Bash {"command": "echo y >> .gitignore; cat .git/config"}']
+        self.assertBlocks(self.check(calls, cwd=self.repo), ".github/workflows/ci.yml", ".gitignore")
+
+    def test_dotdot_path_is_normalized_not_passed_to_git(self):
+        # ~/Programming/other/../demo/pkg/a.py is demo's pkg/a.py; a raw "../" pathspec would make git status fatal.
+        calls = ['Edit {"file_path": "/Users/erb/Programming/other/../demo/pkg/a.py"}',
+                 'Edit {"file_path": "/Users/erb/Programming/demo/../elsewhere/x.py"}']
+        self.assertBlocks(self.check(calls), "pkg/a.py")
+
+    def fail_status(self, bad):
+        """Make git status exit 128 with empty stdout (as for an invalid pathspec) whenever `bad` is among its paths."""
+        real = subprocess.run
+
+        def run(args, **kw):
+            if "status" in args and bad in args:
+                return subprocess.CompletedProcess(args, 128, "", f"fatal: invalid pathspec {bad}")
+            return real(args, **kw)
+        self.sm.subprocess.run = run
+        self.addCleanup(setattr, self.sm.subprocess, "run", real)
+
+    def test_failed_status_does_not_hide_dirty_files(self):
+        # One bad path must not make the other touched files read as clean (the check would fail open).
+        self.fail_status("pkg/missing.py")
+        calls = ['Edit {"file_path": "/Users/erb/Programming/demo/pkg/missing.py"}',
+                 'Edit {"file_path": "/Users/erb/Programming/demo/other.py"}']
+        self.assertBlocks(self.check(calls), "other.py")
+
+    def test_unchecked_file_blocks(self):
+        self.fail_status("pkg/missing.py")
+        self.assertBlocks(self.check(['Edit {"file_path": "/Users/erb/Programming/demo/pkg/missing.py"}']),
+                          "git could not check: pkg/missing.py")
+
+    def test_unpushed_commit_blocks(self):
+        self.git("add", "other.py")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "wip")
+        self.assertBlocks(self.check(['Bash {"command": "ls"}'], cwd=self.repo), "commits not pushed")
+
+
+if __name__ == "__main__":
+    unittest.main()
