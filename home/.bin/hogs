@@ -2097,8 +2097,9 @@ def metrics_text(store, top, spikes):
     for r in pick.values():
         k = (export_name(r), bool(r["ours"]))
         e = merged.setdefault(k, {"name": k[0], "ours": k[1], "load_avg": 0.0, "cpu_avg": 0.0, "mem_total": 0, "n": 0})
-        for f in ("load_avg", "cpu_avg", "mem_total", "n"):
+        for f in ("load_avg", "cpu_avg", "mem_total"):
             e[f] += r[f]
+        e["n"] += 0 if r["exited"] else r["n"]  # an all-exited group reports its window count as n; live = 0
     groups = sorted(merged.values(), key=lambda r: (r["name"], r["ours"]))
     lab = lambda r: {"group": r["name"], "ours": "1" if r["ours"] else "0"}
     metric("hogs_group_load", "Runnable plus uninterruptible threads of the app group, averaged over the window.",
@@ -2107,7 +2108,7 @@ def metrics_text(store, top, spikes):
            "gauge", [(lab(r), round(r["cpu_avg"] / 100, 3)) for r in groups])
     metric("hogs_group_memory_bytes", "Memory of the app group (macOS footprint incl. compressed; Linux RSS + swap).",
            "gauge", [(lab(r), int(r["mem_total"])) for r in groups])
-    metric("hogs_group_processes", "Processes in the app group.", "gauge", [(lab(r), r["n"]) for r in groups])
+    metric("hogs_group_processes", "Live processes in the app group (excludes ones that exited in the window).", "gauge", [(lab(r), r["n"]) for r in groups])
     metric("hogs_runnable", "Runnable plus uninterruptible threads, all groups, averaged over the window.",
            "gauge", [({}, round(sum(r["load_avg"] for r in rows), 3))])
     sysd = store.sys or {}
