@@ -253,6 +253,12 @@ def classify_paths(paths: list[str], scratch: str) -> tuple[list[str], list[str]
 PROGRAMMING_PATH = re.compile(r"(?:/Users/erb|~)/Programming/([^\s'\"`)\]:;,/\\]+)(/[^\s'\"`)\]:;,\\*]*)?")
 
 
+def ancestors(path: str) -> list[str]:
+    """Proper ancestor directories of a repo-relative path, excluding the repo root: a/b/c -> [a/b, a]."""
+    parts = path.split("/")[:-1]
+    return ["/".join(parts[:i]) for i in range(len(parts), 0, -1)]
+
+
 def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[str], list[str]]:
     """Repos under ~/Programming that the target keeps out of Syncthing as its own clone (marker
     .git/not-syncthing-shared there). Uncommitted work here would not reach it: (blocking problems, notes).
@@ -290,7 +296,10 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
                 if e[0] in "RC":  # rename/copy: the source path follows as its own entry
                     paths.append(entries[i])
                     i += 1
-                if any(p in cands for p in paths):
+                # A deleted or renamed file also counts under a directory the session named (rm -r dir, git mv dir),
+                # but not under the repo root, and not edits: those would sweep in other sessions' work.
+                gone = "D" in e[:2] or e[0] in "RC"
+                if any(p in cands or (gone and any(a in cands for a in ancestors(p))) for p in paths):
                     dirty.append(paths[0])
         branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"

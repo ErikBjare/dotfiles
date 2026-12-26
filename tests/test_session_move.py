@@ -111,6 +111,20 @@ class OwnCloneChecks(unittest.TestCase):
         self.git("mv", "pkg/a.py", "pkg/b.py")
         self.assertBlocks(self.check(['Bash {"command": "git mv /Users/erb/Programming/demo/pkg/a.py x"}']), "pkg/b.py")
 
+    def test_deleted_directory_blocks_but_edits_under_named_dir_do_not(self):
+        os.makedirs(f"{self.repo}/lib")
+        for f in ("x.py", "y.py"):
+            with open(f"{self.repo}/lib/{f}", "w") as fh:
+                fh.write("x\n")
+        self.git("add", "lib")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "lib")
+        self.git("update-ref", "refs/remotes/origin/master", "HEAD")
+        shutil.rmtree(f"{self.repo}/lib")
+        self.assertBlocks(self.check(['Bash {"command": "rm -r /Users/erb/Programming/demo/lib"}']), "lib/x.py")
+        # pkg/a.py is edited (not deleted) by someone else; naming pkg/ alone must not block on it.
+        problems, _ = self.check(['Bash {"command": "ls /Users/erb/Programming/demo/pkg"}'])
+        self.assertEqual(problems, [])
+
     def test_long_tool_input_is_read_whole(self):
         import json
         tpath = f"{self.home}/t.jsonl"
