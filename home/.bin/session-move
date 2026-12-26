@@ -276,7 +276,7 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
         # Files only (a directory would sweep in other sessions' edits), but keep missing paths: a deleted tracked
         # file is uncommitted work too, and git status ignores pathspecs that match nothing.
         files = sorted(p for p in touched[repo]
-                       if p and p != "." and not p.startswith(".git") and not os.path.isdir(f"{top}/{p}"))
+                       if p and p != "." and p != ".git" and not p.startswith(".git/") and not os.path.isdir(f"{top}/{p}"))
         dirty = g("status", "--porcelain", "--untracked-files=normal", "--", *files).stdout.rstrip() if files else ""
         branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"
