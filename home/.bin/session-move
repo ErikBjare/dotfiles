@@ -260,11 +260,23 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
     for c in [cwd, *calls]:
         for m in PROGRAMMING_PATH.finditer(c.replace(HOME, "/Users/erb")):
             touched.setdefault(m.group(1), set()).add((m.group(2) or "").strip("/"))
+    # Shell commands run from a cwd inside a marked repo can name its files relatively (sed -i x.py, git rm y).
+    rel = re.match(rf"{re.escape(HOME)}/Programming/([^/]+)(/.*)?$", cwd)
+    if rel and rel.group(1) in own:
+        base, sub = f"{HOME}/Programming/{rel.group(1)}", (rel.group(2) or "").strip("/")
+        for c in calls:
+            for tok in re.findall(r"(?<![\w/~.-])[\w.-][\w./-]*", c.replace("\\n", " ")):
+                p = os.path.normpath(os.path.join(sub, tok))
+                if not p.startswith(".."):
+                    touched.setdefault(rel.group(1), set()).add(p)
     problems, notes = [], []
     for repo in sorted(set(touched) & own):
         top = f"{HOME}/Programming/{repo}"
         g = lambda *a: subprocess.run(["git", "--no-optional-locks", "-C", top, *a], capture_output=True, text=True)
-        files = sorted(p for p in touched[repo] if p and not p.startswith(".git") and os.path.isfile(f"{top}/{p}"))
+        # Files only (a directory would sweep in other sessions' edits), but keep missing paths: a deleted tracked
+        # file is uncommitted work too, and git status ignores pathspecs that match nothing.
+        files = sorted(p for p in touched[repo]
+                       if p and p != "." and not p.startswith(".git") and not os.path.isdir(f"{top}/{p}"))
         dirty = g("status", "--porcelain", "--untracked-files=normal", "--", *files).stdout.rstrip() if files else ""
         branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"
