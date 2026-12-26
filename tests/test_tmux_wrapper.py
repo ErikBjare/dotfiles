@@ -70,7 +70,9 @@ class TmuxWrapperTests(unittest.TestCase):
             self.run_wrapper("-S", "/s", "list-panes", "-a", "-F", "#{pane_id} x", path=moshi),
             f"3.8|-S|/s|list-panes{FILTER}|-a|-F|#{{pane_id}} x",
         )
-        self.assertEqual(self.run_wrapper("list-panes", "-f", "1", path=moshi), "3.8|list-panes|-f|1")
+        # tmux uses the last -f, so the caller's own filter still wins.
+        self.assertEqual(self.run_wrapper("list-panes", "-f", "1", path=moshi), f"3.8|list-panes{FILTER}|-f|1")
+        self.assertEqual(self.run_wrapper("list-panes", "-F", "-foo", path=moshi), f"3.8|list-panes{FILTER}|-F|-foo")
         self.assertEqual(
             self.run_wrapper("list-windows", "-F", "#{window_active}|#{window_panes}|z", path=moshi),
             "3.8|list-windows|-F|#{window_active}|#{n:#{P:#{?@vtabs,,x}}}|z",

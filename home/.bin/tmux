@@ -42,7 +42,6 @@ cmd=
 cmd_index=0
 index=0
 start=
-filtered=
 terminal=
 for arg in "$@"; do
     index=$((index + 1))
@@ -70,7 +69,6 @@ for arg in "$@"; do
         start=
     fi
     case $arg in
-        -f*) filtered=1 ;;
         *\\\;) ;;
         *\;) start=1 ;;
     esac
@@ -108,8 +106,8 @@ case $cmd in
                 set -- "$@" "$arg"
                 case $cmd in
                     list-panes|lsp)
-                        [ "$index" -eq "$cmd_index" ] && [ -z "$filtered" ] &&
-                            set -- "$@" -f '#{?@vtabs,0,1}' ;;
+                        # A filter of the caller's own comes later, so it wins.
+                        [ "$index" -eq "$cmd_index" ] && set -- "$@" -f '#{?@vtabs,0,1}' ;;
                 esac
             done
         fi
