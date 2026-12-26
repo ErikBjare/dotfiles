@@ -2158,7 +2158,7 @@ def serve(args):
     swap-out passes --spike-swapout, or memory pressure escalates (normal -> warn -> critical; hourly while critical)."""
     import http.server
 
-    host, _, port = args.serve.rpartition(":")
+    host, port = args.serve_addr
     spike_dir = os.path.expanduser(args.spike_dir)
     os.makedirs(spike_dir, mode=0o700, exist_ok=True)
     os.chmod(spike_dir, 0o700)  # snapshots hold session titles and command lines
@@ -2183,7 +2183,10 @@ def serve(args):
         def log_message(self, *a):
             pass
 
-    httpd = http.server.ThreadingHTTPServer((host or "127.0.0.1", int(port)), Handler)
+    server_cls = http.server.ThreadingHTTPServer
+    if ":" in host:  # IPv6
+        server_cls = type("ThreadingHTTPServer6", (http.server.ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
+    httpd = server_cls((host, port), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     stopping = False
@@ -2222,12 +2225,14 @@ def serve(args):
                                     ("swapping out", swapout >= args.spike_swapout)) if hit]
             if why and now - last_dump < args.spike_every:
                 why = []
-            # A rise to critical always counts; normal <-> warn flapping shares the spike_every limit.
-            if (rose and (level >= 4 or now - last_dump >= args.spike_every)) or (
-                    level >= 4 and now - last_critical_dump >= 3600):
-                why.append(f"memory pressure {pressure}")
-                if level >= 4:
+            # Critical: on the rise, then hourly while it stays; a warn <-> critical storm can't beat spike_every.
+            # A rise to warn shares the spike_every limit with load/swap-out (normal <-> warn flapping).
+            if level >= 4:
+                if now - last_critical_dump >= (args.spike_every if rose else 3600):
+                    why.append(f"memory pressure {pressure}")
                     last_critical_dump = now
+            elif rose and now - last_dump >= args.spike_every:
+                why.append(f"memory pressure {pressure}")
             last_level = level
             if why:
                 last_dump = now
@@ -2384,6 +2389,12 @@ def main(argv=None):
         ap.error("--snapshot cannot be combined with --once or --json")
     if args.serve and (args.once or args.json or args.snapshot):
         ap.error("--serve cannot be combined with --once, --json or --snapshot")
+    if args.serve:
+        host, sep, port = args.serve.rpartition(":")
+        host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        if not sep or not port.isdigit() or not 0 < int(port) < 65536 or (":" in host and not args.serve.startswith("[")):
+            ap.error("--serve wants HOST:PORT, e.g. 127.0.0.1:9109 or [::1]:9109")
+        args.serve_addr = (host or "127.0.0.1", int(port))
     daemon = bool(args.snapshot or args.serve)
     oneshot = (not daemon) and (args.once or args.json or not sys.stdout.isatty() or not sys.stdin.isatty())
     if args.interval is None:
