@@ -184,6 +184,10 @@ def harness_of(args, name):
     argv = args.split(None, 2)
     if argv and os.path.basename(argv[0]) in HARNESSES:
         return os.path.basename(argv[0])
+    # node /opt/tools/claude.js, bun .../codex.js: the exe is the interpreter, the script is the agent
+    script = proc_name(args)
+    if script in HARNESSES:
+        return script
     # gptme runs as a python process: python .../gptme ... or a gptme console script
     if argv and re.fullmatch(r"(?i)python[\d.]*|gptme", os.path.basename(argv[0])) and re.search(
         r"(^|/)gptme( |$)", args
