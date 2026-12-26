@@ -118,6 +118,10 @@ def proc_name(args):
     for i, arg in enumerate(rest):
         if arg == "-m" and i + 1 < len(rest):
             return rest[i + 1]
+        if arg.split("=", 1)[0] in INLINE_CODE_FLAGS:  # --eval=CODE
+            return f"{base.lower()} {arg.split('=', 1)[0]}"
+        if i == 0 and arg in ("eval", "repl", "-"):  # deno eval CODE, bun eval CODE, python3 - (stdin)
+            return f"{base.lower()} {arg}"
         if arg in INLINE_CODE_FLAGS or (arg.startswith("-") and not arg.startswith("--") and arg[-1:] in "ce"
                                         and len(arg) <= 4 and arg[1:].isalpha()):
             # python3 -c CODE, node -e/--eval CODE, bash -lc CMD: never the code itself as a name (it can
@@ -129,6 +133,9 @@ def proc_name(args):
 
 
 INLINE_CODE_FLAGS = {"-c", "-e", "--eval", "-p", "--print", "--command"}
+# Group names exported to Prometheus: app/script names like "Google Chrome (renderer)", "ActivityWatch › aw-server",
+# "python3 -c", "http.server". No quotes, =, ;, $, braces or long strings (inline code, arguments, prompts).
+SAFE_EXPORT_NAME = re.compile(r"[\w .()›/+@-]{1,64}")
 
 GENERIC = {"main", "__main__", "app", "index", "server", "run", "cli", "start", "manage", "worker", "bin", "dist"}
 
@@ -2101,7 +2108,10 @@ def metrics_text(store, top, spikes):
     # qualify() names generic scripts (main.py) after their project, which may come from the working directory
     # (~/annex/Taxes/main.py -> Taxes/main). Keep that only for our own software. Groups that end up with the
     # same exported name are summed: a duplicate series would make Prometheus reject the whole scrape.
-    export_name = lambda r: r["name"] if r["ours"] or "/" not in r["name"] else r["name"].rsplit("/", 1)[1]
+    def export_name(r):
+        name = r["name"] if r["ours"] or "/" not in r["name"] else r["name"].rsplit("/", 1)[1]
+        # Backstop for whatever proc_name() misses: names that look like code or arguments stay local.
+        return name if SAFE_EXPORT_NAME.fullmatch(name) else "other"
     merged = {}
     for r in pick.values():
         k = (export_name(r), bool(r["ours"]))
@@ -2129,13 +2139,23 @@ def metrics_text(store, top, spikes):
             continue
         metric(f"hogs_system_{re.sub(r'[^a-zA-Z0-9_]', '_', k)}", f"System value {k} as sampled by hogs.", "gauge",
                [({}, round(v, 4) if isinstance(v, float) else v)])
-    level = {"normal": 1, "warn": 2, "critical": 4}.get(sysd.get("pressure"))
+    level = {"normal": 1, "warn": 2, "critical": 4}.get(sysd.get("pressure") or linux_pressure(sysd))
     if level:
-        metric("hogs_system_pressure_level", "Memory pressure: 1 normal, 2 warn, 4 critical.", "gauge", [({}, level)])
+        metric("hogs_system_pressure_level", "Memory pressure: 1 normal, 2 warn, 4 critical (Linux: from PSI memory avg10).", "gauge", [({}, level)])
     metric("hogs_spike_dumps_total", "Spike snapshots written to the local spike directory.", "counter",
            [({}, spikes)])
     metric("hogs_window_seconds", "Length of the averaging window.", "gauge", [({}, round(store.span(), 1))])
     return "\n".join(out) + "\n"
+
+
+def linux_pressure(sysd):
+    """macOS-style pressure level from Linux PSI memory avg10: full >= 5% critical, some >= 10% warn."""
+    psi = sysd.get("psi_avg10") or {}
+    if psi.get("memory_full", 0) >= 5:
+        return "critical"
+    if psi.get("memory_some", 0) >= 10:
+        return "warn"
+    return "normal"
 
 
 def ps_census():
@@ -2223,7 +2243,7 @@ def serve(args):
                 continue
             load1 = (store.sys.get("load") or [0])[0]
             runnable = sum(r["load_avg"] for r in summarize(store, "app"))
-            pressure = store.sys.get("pressure", "normal")
+            pressure = store.sys.get("pressure") or linux_pressure(store.sys)
             level = {"normal": 1, "warn": 2, "critical": 4}.get(pressure, 1)
             swapout = store.sys.get("swapout_ps") or 0
             now = time.time()
