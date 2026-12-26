@@ -276,18 +276,27 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
         if n:
             touched.setdefault(n.group(1), set()).add(n.group(2) or "")
 
-    for c in [cwd, *calls]:
-        for m in PROGRAMMING_PATH.finditer(c.replace(HOME, "/Users/erb")):
+    def scan(text: str) -> None:
+        for m in PROGRAMMING_PATH.finditer(text.replace(HOME, "/Users/erb")):
             add(f"/Users/erb/Programming/{m.group(1)}{m.group(2) or ''}")
-        # Structured path fields (Edit/Write/Read/NotebookEdit) whole, since the regex stops at spaces.
+
+    scan(cwd)
+    for c in calls:
+        name, _, rest = c.partition(" ")
         try:
-            inp = json.loads(c.split(" ", 1)[1]) if " " in c else None
+            inp = json.loads(rest)
         except ValueError:
-            inp = None
-        if isinstance(inp, dict):
-            for k in ("file_path", "notebook_path", "path"):
-                if isinstance(inp.get(k), str) and inp[k].startswith(("/", "~")):
-                    add(inp[k])
+            scan(c)  # unparseable: scan it all rather than miss a path
+            continue
+        if not isinstance(inp, dict):
+            continue
+        if name == "Bash" and isinstance(inp.get("command"), str):
+            scan(inp["command"])
+        # Structured path fields whole (the regex stops at spaces). Free text in other inputs (Write contents,
+        # Edit strings) is not scanned: paths mentioned there would block on other sessions' edits.
+        for k in ("file_path", "notebook_path", "path"):
+            if isinstance(inp.get(k), str) and inp[k].startswith(("/", "~")):
+                add(inp[k])
     # Relative names come from shell commands only: Write contents and Edit strings mention filenames in prose and
     # code, and resolving those would block on other sessions' edits in shared checkouts like erbot.
     shell = []

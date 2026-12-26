@@ -96,8 +96,10 @@ class OwnCloneChecks(unittest.TestCase):
             if "status" in args:
                 return subprocess.CompletedProcess(args, 128, "", "fatal: simulated")
             return real(args, **kw)
-        self.sm.subprocess.run = run
-        self.addCleanup(setattr, self.sm.subprocess, "run", real)
+        # Patch only session-move's reference, not the shared subprocess module other tests' threads use.
+        shim = type("Shim", (), {"__getattr__": lambda _, n: getattr(subprocess, n), "run": staticmethod(run)})()
+        self.sm.subprocess = shim
+        self.addCleanup(setattr, self.sm, "subprocess", subprocess)
         self.assertBlocks(self.check(['Edit {"file_path": "/Users/erb/Programming/demo/other.py"}']), "git status failed")
 
     def test_relative_paths_after_cd_into_repo(self):
@@ -146,6 +148,10 @@ class OwnCloneChecks(unittest.TestCase):
         import json
         call = "Write " + json.dumps({"file_path": "/Users/erb/Programming/notes/n.md", "content": "see other.py"})
         problems, _ = self.check([call, 'Bash {"command": "cd /Users/erb/Programming/demo"}'])
+        self.assertEqual(problems, [])
+        call = "Write " + json.dumps({"file_path": "/Users/erb/Programming/notes/n.md",
+                                      "content": "see /Users/erb/Programming/demo/other.py"})
+        problems, _ = self.check([call])
         self.assertEqual(problems, [])
 
     def test_quoted_relative_name_with_spaces(self):
