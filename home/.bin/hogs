@@ -2098,6 +2098,9 @@ def metrics_text(store, top, spikes):
             continue
         metric(f"hogs_system_{re.sub(r'[^a-zA-Z0-9_]', '_', k)}", f"System value {k} as sampled by hogs.", "gauge",
                [({}, round(v, 4) if isinstance(v, float) else v)])
+    level = {"normal": 1, "warn": 2, "critical": 4}.get(sysd.get("pressure"))
+    if level:
+        metric("hogs_system_pressure_level", "Memory pressure: 1 normal, 2 warn, 4 critical.", "gauge", [({}, level)])
     metric("hogs_spike_dumps_total", "Spike snapshots written to the local spike directory.", "counter",
            [({}, spikes)])
     metric("hogs_window_seconds", "Length of the averaging window.", "gauge", [({}, round(store.span(), 1))])
@@ -2129,7 +2132,8 @@ def ps_census():
 
 def serve(args):
     """Long-running: one sampler, Prometheus metrics on args.serve (host:port), and a full local snapshot
-    (sessions with titles, top processes, a ps census) whenever load crosses the spike threshold."""
+    (sessions with titles, top processes, memory growth, a ps census) whenever load crosses the spike threshold,
+    swap-out passes --spike-swapout, or memory pressure escalates (normal -> warn -> critical; hourly while critical)."""
     import http.server
 
     host, _, port = args.serve.rpartition(":")
@@ -2170,7 +2174,8 @@ def serve(args):
     sampler, q = start_sampler(args.interval)
     store = Store(args.window, include_swap_in_total=not IS_MAC)
     top_n = args.top or 15
-    last_dump = 0.0
+    last_dump = last_critical_dump = 0.0
+    last_level = None
     try:
         while not stopping:
             try:
@@ -2183,11 +2188,30 @@ def serve(args):
                 continue
             load1 = (store.sys.get("load") or [0])[0]
             runnable = sum(r["load_avg"] for r in summarize(store, "app"))
+            pressure = store.sys.get("pressure", "normal")
+            level = {"normal": 1, "warn": 2, "critical": 4}.get(pressure, 1)
+            swapout = store.sys.get("swapout_ps") or 0
             now = time.time()
-            if (load1 >= threshold or runnable >= threshold) and now - last_dump >= args.spike_every:
+            # Memory pressure is often "warn" for hours on a 16 GB laptop, so it triggers on escalation
+            # (normal -> warn -> critical), and while critical at most hourly; load and swap-out use spike_every.
+            rose = last_level is not None and level > last_level
+            why = [w for w, hit in (("load", load1 >= threshold or runnable >= threshold),
+                                    ("swapping out", swapout >= args.spike_swapout)) if hit]
+            if why and now - last_dump < args.spike_every:
+                why = []
+            # A rise to critical always counts; normal <-> warn flapping shares the spike_every limit.
+            if (rose and (level >= 4 or now - last_dump >= args.spike_every)) or (
+                    level >= 4 and now - last_critical_dump >= 3600):
+                why.append(f"memory pressure {pressure}")
+                if level >= 4:
+                    last_critical_dump = now
+            last_level = level
+            if why:
                 last_dump = now
-                dump = {"trigger": {"load1": load1, "runnable_avg": round(runnable, 2), "threshold": threshold,
-                                    "ncpu": ncpu},
+                dump = {"trigger": {"why": why, "load1": load1, "runnable_avg": round(runnable, 2),
+                                    "threshold": threshold, "ncpu": ncpu, "pressure": pressure,
+                                    "mem_free_level": store.sys.get("mem_free_level"), "swapout_ps": swapout,
+                                    "swap_used": store.sys.get("swap_used")},
                         "session": to_json(store, "session", 40), "proc": to_json(store, "proc", 40),
                         "ps": ps_census()}
                 path = os.path.join(spike_dir, time.strftime("%Y%m%d-%H%M%S") + ".json")
@@ -2315,6 +2339,8 @@ def main(argv=None):
                     help="long-running mode: Prometheus /metrics (app groups + system) and local spike snapshots")
     ap.add_argument("--spike-dir", default="~/.local/state/hogs/spikes", help="--serve: where spike snapshots go")
     ap.add_argument("--spike-load", type=float, help="--serve: load that triggers a snapshot (default 3 x cores)")
+    ap.add_argument("--spike-swapout", type=float, default=200,
+                    help="--serve: swap-outs per second that trigger a snapshot (memory pressure triggers on escalation)")
     ap.add_argument("--spike-every", type=float, default=600, help="--serve: min seconds between snapshots")
     ap.add_argument("--color", action="store_true", help="force color in --once output")
     ap.add_argument("-H", "--host", help="run on this host over ssh")
