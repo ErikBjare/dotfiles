@@ -267,13 +267,27 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
     path the session named: absolute paths, and relative tokens resolved against the repo root, every directory of
     the repo it mentioned (a `cd` there persists across Bash calls) and its cwd."""
     touched: dict[str, set[str]] = {}
+
+    def add(path: str) -> None:
+        # Normalize first, so ~/Programming/gptme/../erbot/x.py counts for erbot, not as gptme's "../erbot/x.py".
+        p = "/Users/erb" + path[1:] if path.startswith("~") else path.replace(HOME, "/Users/erb", 1)
+        p = os.path.normpath(p)
+        n = re.match(r"/Users/erb/Programming/([^/]+)(?:/(.*))?$", p)
+        if n:
+            touched.setdefault(n.group(1), set()).add(n.group(2) or "")
+
     for c in [cwd, *calls]:
         for m in PROGRAMMING_PATH.finditer(c.replace(HOME, "/Users/erb")):
-            # Normalize first, so ~/Programming/gptme/../erbot/x.py counts for erbot, not as gptme's "../erbot/x.py".
-            p = os.path.normpath(f"/Users/erb/Programming/{m.group(1)}{m.group(2) or ''}")
-            n = re.match(r"/Users/erb/Programming/([^/]+)(?:/(.*))?$", p)
-            if n:
-                touched.setdefault(n.group(1), set()).add(n.group(2) or "")
+            add(f"/Users/erb/Programming/{m.group(1)}{m.group(2) or ''}")
+        # Structured path fields (Edit/Write/Read/NotebookEdit) whole, since the regex stops at spaces.
+        try:
+            inp = json.loads(c.split(" ", 1)[1]) if " " in c else None
+        except ValueError:
+            inp = None
+        if isinstance(inp, dict):
+            for k in ("file_path", "notebook_path", "path"):
+                if isinstance(inp.get(k), str) and inp[k].startswith(("/", "~")):
+                    add(inp[k])
     tokens = {t for c in calls for t in re.findall(r"(?<![\w/~.-])[\w.-][\w./-]*", c.replace("\\n", " "))}
     problems, notes = [], []
     for repo in sorted(set(touched) & own):
