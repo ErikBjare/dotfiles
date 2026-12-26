@@ -142,6 +142,12 @@ class OwnCloneChecks(unittest.TestCase):
         problems, _ = self.check(['Bash {"command": "find . -name \'*.py\'; ls pkg; cat a.py"}'], cwd=self.repo)
         self.assertEqual(problems, [])
 
+    def test_filenames_in_written_content_do_not_count(self):
+        import json
+        call = "Write " + json.dumps({"file_path": "/Users/erb/Programming/notes/n.md", "content": "see other.py"})
+        problems, _ = self.check([call, 'Bash {"command": "cd /Users/erb/Programming/demo"}'])
+        self.assertEqual(problems, [])
+
     def test_long_tool_input_is_read_whole(self):
         import json
         tpath = f"{self.home}/t.jsonl"

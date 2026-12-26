@@ -288,10 +288,21 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
             for k in ("file_path", "notebook_path", "path"):
                 if isinstance(inp.get(k), str) and inp[k].startswith(("/", "~")):
                     add(inp[k])
-    tokens = {t for c in calls for t in re.findall(r"(?<![\w/~.-])[\w.-][\w./-]*", c.replace("\\n", " "))}
+    # Relative names come from shell commands only: Write contents and Edit strings mention filenames in prose and
+    # code, and resolving those would block on other sessions' edits in shared checkouts like erbot.
+    shell = []
+    for c in calls:
+        name, _, rest = c.partition(" ")
+        try:
+            inp = json.loads(rest)
+        except ValueError:
+            continue
+        if name == "Bash" and isinstance(inp, dict) and isinstance(inp.get("command"), str):
+            shell.append(inp["command"])
+    tokens = {t for c in shell for t in re.findall(r"(?<![\w/~.-])[\w.-][\w./-]*", c)}
     # Relative cd targets (cd pkg): only these move the base for later relative paths. Globs (sed -i *.py) are not
     # expanded: matching them against every dirty file blocked on other sessions' work; the briefing covers the gap.
-    cds = {m for c in calls for m in re.findall(r"(?:^|[;&|(]\s*|\\n|\")\s*cd\s+([\w.-][\w./-]*)", c)}
+    cds = {m for c in shell for m in re.findall(r"(?:^|[;&|(\n])\s*cd\s+([\w.-][\w./-]*)", c)}
     problems, notes = [], []
     for repo in sorted(set(touched) & own):
         top = f"{HOME}/Programming/{repo}"
