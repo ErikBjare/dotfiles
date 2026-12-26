@@ -88,28 +88,42 @@ class OwnCloneChecks(unittest.TestCase):
                  'Edit {"file_path": "/Users/erb/Programming/demo/../elsewhere/x.py"}']
         self.assertBlocks(self.check(calls), "pkg/a.py")
 
-    def fail_status(self, bad):
-        """Make git status exit 128 with empty stdout (as for an invalid pathspec) whenever `bad` is among its paths."""
+    def test_failed_status_blocks(self):
+        # git status exiting 128 with empty stdout must not read as clean (the check would fail open).
         real = subprocess.run
 
         def run(args, **kw):
-            if "status" in args and bad in args:
-                return subprocess.CompletedProcess(args, 128, "", f"fatal: invalid pathspec {bad}")
+            if "status" in args:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: simulated")
             return real(args, **kw)
         self.sm.subprocess.run = run
         self.addCleanup(setattr, self.sm.subprocess, "run", real)
+        self.assertBlocks(self.check(['Edit {"file_path": "/Users/erb/Programming/demo/other.py"}']), "git status failed")
 
-    def test_failed_status_does_not_hide_dirty_files(self):
-        # One bad path must not make the other touched files read as clean (the check would fail open).
-        self.fail_status("pkg/missing.py")
-        calls = ['Edit {"file_path": "/Users/erb/Programming/demo/pkg/missing.py"}',
-                 'Edit {"file_path": "/Users/erb/Programming/demo/other.py"}']
-        self.assertBlocks(self.check(calls), "other.py")
+    def test_relative_paths_after_cd_into_repo(self):
+        # Launched elsewhere; Claude Code's Bash keeps the cwd from a `cd` across calls.
+        calls = ['Bash {"command": "cd /Users/erb/Programming/demo"}', 'Bash {"command": "sed -i s/x/z/ pkg/a.py"}']
+        self.assertBlocks(self.check(calls), "pkg/a.py")
+        calls = ['Bash {"command": "cd /Users/erb/Programming/demo/pkg && ls"}', 'Bash {"command": "echo >> a.py"}']
+        self.assertBlocks(self.check(calls), "pkg/a.py")
 
-    def test_unchecked_file_blocks(self):
-        self.fail_status("pkg/missing.py")
-        self.assertBlocks(self.check(['Edit {"file_path": "/Users/erb/Programming/demo/pkg/missing.py"}']),
-                          "git could not check: pkg/missing.py")
+    def test_rename_counts_either_path(self):
+        self.git("mv", "pkg/a.py", "pkg/b.py")
+        self.assertBlocks(self.check(['Bash {"command": "git mv /Users/erb/Programming/demo/pkg/a.py x"}']), "pkg/b.py")
+
+    def test_long_tool_input_is_read_whole(self):
+        import json
+        tpath = f"{self.home}/t.jsonl"
+        cmd = "echo " + "x" * 5000 + " >> /Users/erb/Programming/demo/pkg/a.py"
+        with open(tpath, "w") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": cmd}}]}}) + "\n")
+        self.assertBlocks(self.check(self.sm.recent_tool_use(tpath, n=None, tail=None, cap=None)), "pkg/a.py")
+
+    def test_forced_note_names_work_left_behind(self):
+        n = self.sm.note("/home/erb", "erb-main3", own=["demo"], left=["~/Programming/demo (uncommitted: pkg/a.py)"])
+        self.assertIn("stayed on erb-m2", n)
+        self.assertIn("pkg/a.py", n)
 
     def test_early_edit_in_long_session_blocks(self):
         # The check must read the whole transcript, not the 200-call window used for the platform warnings.
