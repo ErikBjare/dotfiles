@@ -33,29 +33,80 @@ if [ -z "$real" ]; then
     exit 127
 fi
 
+# Read the global options, then every command in the chain: clients such as Moshi
+# attach with `tmux set -g ... \; attach-session -t =main`, so looking at the
+# first command alone would miss the attach.
 sockargs=
-cmd=
 want=
+cmd=
+cmd_index=0
+index=0
+start=
+filtered=
+terminal=
 for arg in "$@"; do
-    if [ -n "$want" ]; then
-        [ "$want" != skip ] && sockargs="$sockargs $want $arg"
-        want=
-        continue
+    index=$((index + 1))
+    if [ -z "$cmd" ]; then
+        if [ -n "$want" ]; then
+            [ "$want" != skip ] && sockargs="$sockargs $want $arg"
+            want=
+            continue
+        fi
+        case $arg in
+            -L|-S) want=$arg; continue ;;
+            -L?*|-S?*) sockargs="$sockargs $arg"; continue ;;
+            -c|-f|-T) want=skip; continue ;;
+            -V) exec "$real" "$@" ;;
+            -*) continue ;;
+        esac
+        cmd=$arg
+        cmd_index=$index
+        start=1
+    fi
+    if [ -n "$start" ]; then
+        case $arg in
+            a|at|att|atta|attac|attach|attach-*|new|new-s*) terminal=1 ;;
+        esac
+        start=
     fi
     case $arg in
-        -L|-S) want=$arg ;;
-        -L?*|-S?*) sockargs="$sockargs $arg" ;;
-        -c|-f|-T) want=skip ;;
-        -V) exec "$real" "$@" ;;
-        -*) ;;
-        *) cmd=$arg; break ;;
+        -f*) filtered=1 ;;
+        *\\\;) ;;
+        *\;) start=1 ;;
     esac
 done
+[ -z "$cmd" ] && terminal=1
 
+# Moshi (phone client) lists every pane, vtabs sidebars included, and names a
+# window after its first pane, which is the sidebar. Leave them out of its lists.
+# It calls tmux from its moshi-hook daemon, or over ssh with a PATH of its own.
+from_moshi() {
+    [ -n "$TMUX" ] && return 1
+    case $PATH in
+        "$HOME/.local/bin:$HOME/bin:$HOME/.linuxbrew/bin:"*) return 0 ;;
+    esac
+    case $(ps -o comm= -p "$PPID" 2>/dev/null) in
+        moshi-hook|*/moshi-hook) return 0 ;;
+    esac
+    return 1
+}
 case $cmd in
-    ""|a|at|att|atta|attac|attach|attach-*|new|new-*) ;;
-    *) exec "$real" "$@" ;;
+    list-panes|lsp)
+        if [ -z "$filtered" ] && from_moshi; then
+            count=$#
+            index=0
+            while [ "$index" -lt "$count" ]; do
+                index=$((index + 1))
+                arg=$1
+                shift
+                set -- "$@" "$arg"
+                [ "$index" -eq "$cmd_index" ] && set -- "$@" -f '#{?@vtabs,0,1}'
+            done
+        fi
+        ;;
 esac
+
+[ -z "$terminal" ] && exec "$real" "$@"
 
 # shellcheck disable=SC2086
 server_version=$("$real" $sockargs list-sessions -F '#{version}' 2>/dev/null | head -n 1)
