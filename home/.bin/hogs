@@ -1,0 +1,2360 @@
+#!/usr/bin/env python3
+"""hogs: what is behind the load and the memory pressure, over the last minute.
+
+top/htop show an instant. hogs keeps a rolling window (default 60 s) and ranks
+groups of processes by what they added up to over it, so "load is 40" turns
+into "rustc x24 under the claude session 'aw-sync perf', plus ZFS D-state":
+
+  LOAD table  per group, the window average of max(runnable threads [+ D-state
+              threads on Linux], CPU cores used): the terms the load average
+              is made of. Also CPU% (100 = one core), peak, history.
+  MEM table   resident memory plus the part RSS hides under pressure
+              (macOS: footprint incl. compressed; Linux: RSS + swap), growth
+              over the window, peak.
+
+The header shows load vs cores, memory pressure (macOS free level, Linux PSI),
+swap traffic, and which groups the load is made of right now. Two lines
+call out what we are responsible for:
+  AGENTS  load/memory per agent session (claude/agy/gptme/codex): every
+          process is attributed to its nearest agent ancestor, titled like
+          vtabs titles it (Claude session name, tmux pane).
+  OURS    our own software (ActivityWatch, gptme, scripts from ~/Programming,
+          ~/.bin, worktrees, ...) that is using a lot; marked with a star.
+          Regex: $HOGS_OURS replaces the default; $HOGS_OURS_EXTRA adds to it.
+Browser processes are split by kind (Firefox Isolated Web Content /
+WebExtensions / GPU, Chromium renderer / extension). No outside API maps a
+Firefox content process to its site, so the per-tab answer is about:processes.
+
+Processes that exited inside the window still count, so bursts of short-lived
+compilers or test workers show up. Zero dependencies (python3 stdlib). macOS
+streams one `top -l 0`, which also sees root/system processes (WindowServer,
+kernel_task) and reports real footprints; Linux reads /proc.
+
+Usage:
+  hogs                  live view (q quits, ? for keys)
+  hogs -w 300 -i 5      5 min window, 5 s samples
+  hogs -g session       group by agent session / tmux pane
+  hogs --once           sample 5 s, print, exit
+  hogs --json           sample 5 s, print JSON (for agents and scripts)
+  hogs --snapshot FILE  keep one sampler running, atomically rewrite JSON FILE
+  hogs --serve 127.0.0.1:9109  Prometheus /metrics (app groups) + local spike snapshots
+  hogs -H erb-main3     run on a remote host over ssh (python3 needed there)
+
+Keys: q quit, g cycle grouping, s sort load/cpu, m sort mem/growth,
+p pause, +/- window, ? help.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import ctypes.util
+import errno
+import json
+import os
+import pwd
+import queue
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from array import array
+from collections import deque
+from glob import glob
+
+IS_MAC = sys.platform == "darwin"
+HOME = os.path.expanduser("~")
+
+# Same harness set and icons as vtabs (~/.tmux/vtabs.py HARNESSES).
+HARNESSES = {"claude": "✳", "agy": "✦", "gptme": "◆", "codex": "◎"}
+HARNESS_SET = frozenset(HARNESSES)
+HARNESS_COLOR = {"claude": 173, "agy": 75, "gptme": 114, "codex": 252}
+INTERPRETER = re.compile(r"(node|bun|deno|python[\d.]*|ruby|php|perl|java|npx|npm|pnpm|yarn|uvx?)")
+
+_H = re.escape(HOME)
+OURS_DEFAULT = (
+    r"(?i)activitywatch|(^|[/ ])aw[-_][a-z][\w-]*|gptme|gptmail|gptodo|erbot|vtabs|hogs|goldfish"
+    rf"|{_H}/(Programming|worktrees|\.bin|dotfiles|\.tmux|\.claude/scripts)/"
+    r"|/(gptme-)?(bob|alice|gordon)/"
+)
+OURS = re.compile(os.environ.get("HOGS_OURS") or OURS_DEFAULT)
+OURS_EXTRA = re.compile(os.environ["HOGS_OURS_EXTRA"]) if os.environ.get("HOGS_OURS_EXTRA") else None
+# An own-software group is called out when it averages this much over the window.
+OURS_CPU = 25.0  # % of one core
+OURS_MEM = 1 << 30  # resident + compressed/swapped
+OURS_GROWTH = 200 << 20  # growth within the window
+
+# Linux truncates comm to 15 chars; Firefox names its children with it.
+FIREFOX_KINDS = {
+    "Isolated Web Co": "Isolated Web Content",
+    "Privileged Cont": "Privileged Content",
+    "Isolated Servic": "Isolated Service Worker",
+    "Socket Process": "Socket",
+    "RDD Process": "RDD",
+    "Utility Process": "Utility",
+    "GPU Process": "GPU",
+}
+
+
+def proc_name(args):
+    """A short name for a command line; under an interpreter, its script or
+    module (node .../.bin/vite -> vite, python -m http.server -> http.server).
+    Same rule as vtabs.py proc_name()."""
+    argv = args.split()
+    if not argv:
+        return "?"
+    base = os.path.basename(argv[0])
+    if not INTERPRETER.fullmatch(base.lower()):
+        return base
+    rest = argv[1:]
+    for i, arg in enumerate(rest):
+        if arg == "-m" and i + 1 < len(rest):
+            return rest[i + 1]
+        if not arg.startswith("-") and arg not in ("run", "exec", "x", "tool", "--script"):
+            return re.sub(r"\.(m?js|cjs|ts|py|rb)$", "", os.path.basename(arg))
+    return base.lower()
+
+
+GENERIC = {"main", "__main__", "app", "index", "server", "run", "cli", "start", "manage", "worker", "bin", "dist"}
+
+
+def qualify(name, args, cwd=None):
+    """Generic script names (python main.py) get their project: the script's
+    directory, else the venv's project, else the working directory."""
+    if name not in GENERIC:
+        return name
+    argv = args.split()
+    script = next((a for a in argv[1:6] if a.endswith((".py", ".js", ".mjs", ".ts", ".rb"))), "")
+    project = ""
+    if "/" in script:
+        project = os.path.basename(os.path.dirname(script))
+    if not project and argv:
+        m = re.search(r"([^/]+)/\.?venv/", argv[0])
+        project = m.group(1) if m else ""
+    if not project and cwd:
+        project = os.path.basename(cwd.rstrip("/"))
+    return f"{project}/{name}" if project and project not in GENERIC else name
+
+
+def is_ours(text):
+    return bool(OURS.search(text) or (OURS_EXTRA and OURS_EXTRA.search(text)))
+
+
+SCRIPT_RUNNERS = re.compile(r"(node|bun|deno|python[\d.]*|ruby|perl|uvx?|sh|bash|zsh|fish|dash)")
+
+
+def ours_text(path, args):
+    """What "is it ours" is judged on: the executable and, under an interpreter
+    or shell, its script; never the rest of the command line (an agent's
+    prompt may well mention ~/Programming)."""
+    argv = args.split()
+    parts = [path or (argv[0] if argv else "")]
+    if argv and SCRIPT_RUNNERS.fullmatch(os.path.basename(argv[0]).lower()):
+        parts.append(proc_name(args))
+        script = next((a for a in argv[1:5] if not a.startswith("-") and a not in ("run", "exec", "x", "tool")), "")
+        parts.append(script)
+    return " ".join(parts)
+
+
+def harness_of(args, name):
+    if name in HARNESSES:
+        return name
+    argv = args.split(None, 2)
+    if argv and os.path.basename(argv[0]) in HARNESSES:
+        return os.path.basename(argv[0])
+    # gptme runs as a python process: python .../gptme ... or a gptme console script
+    if argv and re.fullmatch(r"(?i)python[\d.]*|gptme", os.path.basename(argv[0])) and re.search(
+        r"(^|/)gptme( |$)", args
+    ):
+        return "gptme"
+    return None
+
+
+def browser_kind(app, args):
+    """Chromium-family helper kind from its flags (renderer / extension / GPU)."""
+    m = re.search(r" --type=([\w-]+)", args)
+    if not m:
+        return None
+    t = m.group(1)
+    if "--extension-process" in args:
+        return "extension"
+    if t == "utility":
+        sub = re.search(r"--utility-sub-type=([\w.]+)", args)
+        return sub.group(1).split(".")[0] if sub else "utility"
+    return {"gpu-process": "GPU", "renderer": "renderer", "zygote": None}.get(t, t)
+
+
+class Meta:
+    """What is known about one process (key = pid + start identity)."""
+
+    __slots__ = (
+        "key", "pid", "name", "app", "args", "user", "ours", "harness",
+        "cgroup", "agent", "agent_kind", "agent_harness", "attributed", "ppid0",
+    )
+
+    def __init__(self, key, pid, name, app, args, user, cgroup="", ours_text=""):
+        self.key, self.pid, self.name, self.app, self.args, self.user = key, pid, name, app, args, user
+        self.cgroup = cgroup
+        self.ours = is_ours(ours_text or args.split(" ", 1)[0])
+        self.harness = harness_of(args, name)
+        self.agent = None  # session/pane label, set by Store
+        self.agent_kind = None  # "agent" | "tmux" | None
+        self.agent_harness = None
+        self.attributed = 0.0
+        self.ppid0 = None
+
+
+# ---------------------------------------------------------------- samplers
+# A sampler puts dicts on a queue: {t, sys, procs: {key: (cpu%, run, d, mem,
+# swap)}, pids: {pid: (key, ppid)}, new: {key: Meta}, warmup: bool}.
+
+
+_SIZE_MULT = {"B": 1, "K": 1024, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+
+
+def parse_size(s):
+    if not s:
+        return 0
+    end = len(s)
+    while end > 0 and s[end - 1] in "+-":
+        end -= 1
+    if end == 0:
+        return 0
+    mult = _SIZE_MULT.get(s[end - 1])
+    if mult is not None:
+        end -= 1
+    else:
+        mult = 1
+    try:
+        return int(float(s[:end]) * mult)
+    except ValueError:
+        return 0
+
+
+def run_cmd(argv, timeout=10):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, errors="replace").stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+class _XswUsage(ctypes.Structure):
+    _fields_ = [
+        ("xsu_total", ctypes.c_uint64),
+        ("xsu_avail", ctypes.c_uint64),
+        ("xsu_used", ctypes.c_uint64),
+        ("xsu_pagesize", ctypes.c_uint32),
+        ("xsu_encrypted", ctypes.c_bool),
+    ]
+
+
+class _VmStat64(ctypes.Structure):
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+    ]
+
+
+class _MacSys:
+    """Direct Darwin ctypes calls replacing per-tick ps, vm_stat, and sysctl forks."""
+
+    def __init__(self):
+        self.ok = False
+        try:
+            libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+            libproc = ctypes.CDLL(ctypes.util.find_library("proc"))
+
+            self._sysctlbyname = libc.sysctlbyname
+            self._sysctlbyname.argtypes = [
+                ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p, ctypes.c_size_t,
+            ]
+            self._sysctlbyname.restype = ctypes.c_int
+
+            self._sysctl = libc.sysctl
+            self._sysctl.argtypes = [
+                ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+            ]
+            self._sysctl.restype = ctypes.c_int
+
+            self._mach_host_self = libc.mach_host_self
+            self._mach_host_self.restype = ctypes.c_uint32
+            self._host_port = self._mach_host_self()
+
+            self._host_statistics64 = libc.host_statistics64
+            self._host_statistics64.argtypes = [
+                ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+            ]
+            self._host_statistics64.restype = ctypes.c_int
+
+            self._proc_pidinfo = libproc.proc_pidinfo
+            self._proc_pidinfo.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+            ]
+            self._proc_pidinfo.restype = ctypes.c_int
+
+            # The process macOS holds responsible: an app for its XPC services
+            # (WebKit WebContent/GPU/Networking are launchd's children).
+            try:
+                self._resp = libc.responsibility_get_pid_responsible_for_pid
+                self._resp.argtypes = [ctypes.c_int]
+                self._resp.restype = ctypes.c_int
+            except AttributeError:
+                self._resp = None
+
+            self._proc_pidpath = libproc.proc_pidpath
+            self._proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            self._proc_pidpath.restype = ctypes.c_int
+
+            self.page_size = os.sysconf("SC_PAGE_SIZE") or 16384
+            self.argmax = self.sysctl_int(b"kern.argmax") or 262144
+            self._buf_bsd = ctypes.create_string_buffer(64)
+            self._buf_path = ctypes.create_string_buffer(4096)
+            self._buf_args = ctypes.create_string_buffer(min(self.argmax, 65536))
+            self._vm_stat = _VmStat64()
+            self._vm_cnt_init = ctypes.sizeof(self._vm_stat) // 4
+            self._xsw = _XswUsage()
+            self.ok = True
+        except Exception:
+            self.ok = False
+
+    def sysctl_int(self, name):
+        val = ctypes.c_int()
+        sz = ctypes.c_size_t(ctypes.sizeof(val))
+        if self._sysctlbyname(name, ctypes.byref(val), ctypes.byref(sz), None, 0) == 0:
+            return val.value
+        return None
+
+    def sysctl_uint64(self, name):
+        val = ctypes.c_uint64()
+        sz = ctypes.c_size_t(ctypes.sizeof(val))
+        if self._sysctlbyname(name, ctypes.byref(val), ctypes.byref(sz), None, 0) == 0:
+            return val.value
+        return None
+
+    def swapusage(self):
+        sz = ctypes.c_size_t(ctypes.sizeof(self._xsw))
+        if self._sysctlbyname(b"vm.swapusage", ctypes.byref(self._xsw), ctypes.byref(sz), None, 0) == 0:
+            return self._xsw.xsu_total, self._xsw.xsu_used
+        return None
+
+    def compress_counts(self):
+        cnt = ctypes.c_uint32(self._vm_cnt_init)
+        if self._host_statistics64(self._host_port, 4, ctypes.byref(self._vm_stat), ctypes.byref(cnt)) == 0:
+            return self._vm_stat.compressions, self._vm_stat.decompressions, self.page_size
+        return None
+
+    def lookup_pids(self, pids):
+        """Return {pid: [ppid, path, args, resp]} without forking ps. For a
+        launchd child that another process is responsible for (an XPC service),
+        ppid is that process and resp its pid; else resp is 0."""
+        found = {}
+        proc_pidinfo = self._proc_pidinfo
+        proc_pidpath = self._proc_pidpath
+        sysctl = self._sysctl
+        buf_bsd = self._buf_bsd
+        buf_path = self._buf_path
+        mib = (ctypes.c_int * 3)(1, 49, 0)  # CTL_KERN=1, KERN_PROCARGS2=49
+        for pid in pids:
+            if pid <= 0:
+                continue
+            # PROC_PIDT_SHORTBSDINFO = 13: pbsi_ppid is uint32 at byte offset 4
+            if proc_pidinfo(pid, 13, 0, buf_bsd, 64) < 8:
+                continue
+            ppid = struct.unpack_from("<I", buf_bsd.raw, 4)[0]
+            resp = 0
+            if ppid == 1 and self._resp is not None:
+                r = self._resp(pid)
+                if r > 1 and r != pid:
+                    resp = ppid = r
+            path = ""
+            args = ""
+            mib[2] = pid
+            sz = ctypes.c_size_t(len(self._buf_args))
+            ctypes.set_errno(0)
+            rc = sysctl(mib, 3, self._buf_args, ctypes.byref(sz), None, 0)
+            if rc != 0 and ctypes.get_errno() == errno.ENOMEM and len(self._buf_args) < self.argmax:
+                self._buf_args = ctypes.create_string_buffer(self.argmax)
+                sz = ctypes.c_size_t(len(self._buf_args))
+                rc = sysctl(mib, 3, self._buf_args, ctypes.byref(sz), None, 0)
+            if rc == 0 and sz.value >= 4:
+                raw = self._buf_args.raw[:sz.value]
+                argc = struct.unpack_from("<i", raw, 0)[0]
+                idx = raw.find(b"\x00", 4)
+                if idx != -1:
+                    path = raw[4:idx].decode("utf-8", "replace")
+                    nraw = len(raw)
+                    while idx < nraw and raw[idx] == 0:
+                        idx += 1
+                    parts = []
+                    for _ in range(argc if argc > 0 else 0):
+                        end = raw.find(b"\x00", idx)
+                        if end == -1:
+                            break
+                        parts.append(raw[idx:end].decode("utf-8", "replace"))
+                        idx = end + 1
+                    args = " ".join(parts)
+            if not path:
+                plen = proc_pidpath(pid, buf_path, 4096)
+                if plen > 0:
+                    path = buf_path.raw[:plen].decode("utf-8", "replace")
+            if path or args:
+                found[pid] = [ppid, path, args, resp]
+        return found
+
+
+class MacSampler(threading.Thread):
+    STATS = "pid,cpu,th,mem,cmprs,state,user,command"
+    _RE_PROCS_TOT = re.compile(r"Processes: (\d+) total")
+    _RE_LOAD = re.compile(r"Load Avg: ([\d.]+), ([\d.]+), ([\d.]+)")
+    _RE_CPU = re.compile(r"([\d.]+)% user, ([\d.]+)% sys, ([\d.]+)% idle")
+    _RE_PROCS = re.compile(r"Processes: \d+ total, (\d+) running(?:, (\d+) stuck)?")
+    _RE_PHYSMEM = re.compile(r"PhysMem: (\S+) used(?: \((\S+) wired(?:, (\S+) compressor)?\))?, (\S+) unused")
+    _RE_VM = re.compile(r"(\d+)\(\d+\) swapins, (\d+)\(\d+\) swapouts")
+    _RE_LSAPP_NAME = re.compile(r'\s*\d+\) "([^"]*)"')
+    _RE_LSAPP_PID = re.compile(r"\bpid = (\d+)")
+
+    def __init__(self, interval, out):
+        super().__init__(daemon=True)
+        self.interval = max(1, int(round(interval)))
+        self.out = out
+        self.info = {}  # pid -> (topcmd, key, ppid)
+        self.blocks = 0
+        self.prev_vm = None
+        self.prev_cmp = None
+        self.therm_at = 0.0
+        self.thermal = None
+        self._ff_names = {}
+        self._ff_at = 0.0
+        self._hosts = {}  # responsible pid -> (app, ours)
+        self.popen = None
+        self._mac = _MacSys()
+        if self._mac.ok:
+            self.ncpu = self._mac.sysctl_int(b"hw.ncpu") or os.cpu_count() or 1
+            self.memsize = self._mac.sysctl_uint64(b"hw.memsize") or 0
+        else:
+            self.ncpu = int(run_cmd(["sysctl", "-n", "hw.ncpu"]).strip() or os.cpu_count() or 1)
+            self.memsize = int(run_cmd(["sysctl", "-n", "hw.memsize"]).strip() or 0)
+
+    def run(self):
+        try:
+            self.popen = subprocess.Popen(
+                ["top", "-l", "0", "-s", str(self.interval), "-stats", self.STATS],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+                env=dict(os.environ, LC_ALL="C"),
+            )
+        except OSError as e:
+            self.out.put(e)
+            return
+        hdr, rows, total, in_rows = {}, [], None, False
+        for line in self.popen.stdout:
+            if line.startswith("Processes:"):
+                if rows:
+                    self.block(hdr, rows)
+                m = self._RE_PROCS_TOT.match(line)
+                hdr, rows, in_rows = {"Processes": line}, [], False
+                total = int(m.group(1)) if m else None
+            elif line.startswith("PID"):
+                in_rows = True
+            elif in_rows:
+                parts = line.split(None, 7)
+                if len(parts) == 8 and parts[0].isdigit():
+                    rows.append(parts)
+                if total and len(rows) >= total:
+                    self.block(hdr, rows)
+                    rows, in_rows = [], False
+            elif ":" in line:
+                hdr[line.split(":", 1)[0]] = line
+        self.out.put(RuntimeError("top exited"))
+
+    def stop(self):
+        if self.popen and self.popen.poll() is None:
+            self.popen.kill()
+            try:
+                self.popen.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def lookup(self, pids):
+        """pid -> (ppid, path, args) for new pids."""
+        if not pids:
+            return {}
+        if self._mac.ok:
+            return self._mac.lookup_pids(pids)
+        # Fallback if ctypes is unavailable. Avoid macOS ps -p with multiple PIDs
+        # (Darwin ps hits a ~175ms kernel slow path for multi-PID -p).
+        found = {}
+        if len(pids) == 1:
+            pstr = str(pids[0])
+            cmd_comm = ["ps", "-o", "pid=,ppid=,comm=", "-p", pstr]
+            cmd_args = ["ps", "-o", "pid=,args=", "-p", pstr]
+        else:
+            cmd_comm = ["ps", "-axo", "pid=,ppid=,comm="]
+            cmd_args = ["ps", "-axo", "pid=,args="]
+        wanted = set(pids)
+        for line in run_cmd(cmd_comm).splitlines():
+            p = line.split(None, 2)
+            if len(p) == 3 and p[0].isdigit():
+                pid = int(p[0])
+                if pid in wanted:
+                    found[pid] = [int(p[1]), p[2].strip(), ""]
+        for line in run_cmd(cmd_args).splitlines():
+            p = line.strip().split(None, 1)
+            if len(p) == 2 and p[0].isdigit():
+                pid = int(p[0])
+                if pid in found:
+                    found[pid][2] = p[1]
+        return found
+
+    def firefox_kinds(self, t):
+        if t - self._ff_at < 5.0 and self._ff_names:
+            return self._ff_names
+        self._ff_at = t
+        names, name = {}, None
+        for line in run_cmd(["lsappinfo", "list"]).splitlines():
+            m = self._RE_LSAPP_NAME.match(line)
+            if m:
+                name = m.group(1)
+                continue
+            m = self._RE_LSAPP_PID.search(line)
+            if m and name:
+                names[int(m.group(1))] = name
+        self._ff_names = names
+        return names
+
+    def host_of(self, pid, ff_names):
+        """(app, ours text) of the process responsible for an XPC service."""
+        if pid not in self._hosts:
+            ent = self.lookup([pid]).get(pid)
+            if ent:
+                path, args = ent[1], ent[2] or ent[1]
+                text = ours_text(path, args)
+                self._hosts[pid] = (self.app_of(path, args, pid, ff_names), text if is_ours(text) else "")
+            else:
+                self._hosts[pid] = None
+        return self._hosts[pid]
+
+    def app_of(self, path, args, pid, ff_names):
+        parts = path.split("/")
+        apps = [i for i, s in enumerate(parts) if s.endswith(".app")]
+        base = os.path.basename(path) or path
+        if not apps:
+            return qualify(proc_name(args), args) if args else base
+        bundle = parts[apps[0]][:-4]
+        if INTERPRETER.fullmatch(base.lower()):  # Python.app etc: name the script
+            return qualify(proc_name(args), args) if args else base
+        if "plugin-container" in base:  # Firefox child: "FirefoxCP Isolated Web Content"
+            kind = ff_names.get(pid, "").replace("FirefoxCP ", "").replace(" Process", "") or "content"
+            return f"{bundle} ({kind})"
+        kind = browser_kind(bundle, args)
+        if kind:
+            return f"{bundle} ({kind})"
+        # Own app bundles (ActivityWatch): keep the component visible.
+        if is_ours(path) and base.lower() != bundle.lower():
+            return f"{bundle} › {base}"
+        return bundle
+
+    def block(self, hdr, rows):
+        self.blocks += 1
+        t = time.time()
+        info = self.info
+        parsed = []
+        new_rows = []
+        live = set()
+        for r in rows:
+            pid = int(r[0])
+            live.add(pid)
+            topcmd = r[7].strip()
+            parsed.append((pid, r, topcmd))
+            ent = info.get(pid)
+            if ent is None or ent[0] != topcmd:
+                new_rows.append((pid, r, topcmd))
+        new = {}
+        top_pid = self.popen.pid if self.popen else -1
+        if new_rows:
+            found = self.lookup([x[0] for x in new_rows])
+            ff = self._ff_names
+            if any("plugin-container" in found[p][1] and p not in ff for p in found):
+                ff = self.firefox_kinds(t)
+            for pid, r, topcmd in new_rows:
+                ent = found.get(pid) or [0, topcmd, topcmd]
+                ppid, path, args = ent[:3]
+                resp = ent[3] if len(ent) > 3 else 0
+                args = args or path
+                key = (pid, topcmd)
+                name = proc_name(args) if not path.startswith("/") or not args.startswith("/") else os.path.basename(path)
+                if pid == 0:
+                    name, path, args = "kernel_task", "kernel_task", "kernel_task"
+                if pid == top_pid:
+                    path = args = "hogs (top sampler)"
+                app, ours_by = self.app_of(path, args, pid, ff), ours_text(path, args)
+                host = self.host_of(resp, ff) if resp and ".xpc/" in path else None
+                if host:
+                    kind = "WebKit" if "WebKit" in path else "XPC"
+                    app = f"{host[0]} ({kind})"
+                    if host[1]:
+                        ours_by = host[1]
+                m = Meta(key, pid, name, app, args, r[6], ours_text=ours_by)
+                m.ppid0 = ppid
+                new[key] = m
+                info[pid] = (topcmd, key, ppid)
+        if len(info) > len(live):
+            for pid in list(info):
+                if pid not in live:
+                    del info[pid]
+            for pid in [p for p in self._hosts if p not in live]:
+                del self._hosts[pid]
+        procs, pids = {}, {}
+        for pid, r, _topcmd in parsed:
+            _, key, ppid = info[pid]
+            try:
+                cpu = float(r[1])
+            except ValueError:
+                cpu = 0.0
+            th = r[2]
+            slash = th.find("/")
+            if slash != -1 and pid != 0 and pid != top_pid:
+                run = int(th[slash + 1:].rstrip("*"))
+            else:
+                run = 0  # kernel_task counts its per-CPU idle threads; top is us
+            procs[key] = (cpu, run, 0, parse_size(r[3]), parse_size(r[4]))
+            pids[pid] = (key, ppid)
+        tick = {"t": t, "procs": procs, "pids": pids, "new": new, "warmup": self.blocks == 1,
+                "sys": self.sysinfo(hdr, t)}
+        self.out.put(tick)
+
+    def sysinfo(self, hdr, t):
+        s = {"platform": "macos", "ncpu": self.ncpu, "mem_total": self.memsize}
+        m = self._RE_LOAD.search(hdr.get("Load Avg", ""))
+        if m:
+            s["load"] = [float(x) for x in m.groups()]
+        m = self._RE_CPU.search(hdr.get("CPU usage", ""))
+        if m:
+            s["cpu_user"], s["cpu_sys"], s["cpu_idle"] = (float(x) for x in m.groups())
+        m = self._RE_PROCS.search(hdr.get("Processes", ""))
+        if m:
+            s["procs_running"] = int(m.group(1))
+            s["procs_stuck"] = int(m.group(2) or 0)
+        pm = hdr.get("PhysMem", "")
+        m = self._RE_PHYSMEM.search(pm)
+        if m:
+            s["mem_used"] = parse_size(m.group(1))
+            s["mem_wired"] = parse_size(m.group(2) or "0")
+            s["mem_compressor"] = parse_size(m.group(3) or "0")
+            s["mem_free"] = parse_size(m.group(4))
+        m = self._RE_VM.search(hdr.get("VM", ""))
+        if m:
+            vm = (t, int(m.group(1)), int(m.group(2)))
+            if self.prev_vm:
+                dt = max(vm[0] - self.prev_vm[0], 1e-3)
+                s["swapin_ps"] = (vm[1] - self.prev_vm[1]) / dt
+                s["swapout_ps"] = (vm[2] - self.prev_vm[2]) / dt
+            self.prev_vm = vm
+        # kernel_task's usual reasons: the memory compressor and thermal throttling
+        cmp_res = self._mac.compress_counts() if self._mac.ok else None
+        if cmp_res is not None:
+            comp, decomp, page = cmp_res
+        else:
+            vm = run_cmd(["vm_stat"])
+            m = re.search(r"page size of (\d+)", vm)
+            page = int(m.group(1)) if m else 16384
+            cnt = {k: int(v) for k, v in re.findall(r"^(Compressions|Decompressions):\s+(\d+)", vm, re.M)}
+            comp, decomp = (cnt["Compressions"], cnt["Decompressions"]) if len(cnt) == 2 else (None, None)
+        if comp is not None:
+            if self.prev_cmp:
+                dt = max(t - self.prev_cmp[0], 1e-3)
+                s["compress_ps"] = (comp - self.prev_cmp[1]) / dt
+                s["decompress_ps"] = (decomp - self.prev_cmp[2]) / dt
+                s["page_size"] = page
+            self.prev_cmp = (t, comp, decomp)
+        if t - self.therm_at > 60:
+            self.therm_at = t
+            th = run_cmd(["pmset", "-g", "therm"])
+            lim = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", th)
+            warn = re.search(r"(thermal|performance) warning level.*?(\d+)", th, re.I)
+            self.thermal = None
+            if lim and int(lim.group(1)) < 100:
+                self.thermal = f"CPU speed limited to {lim.group(1)}%"
+            elif warn and "No " not in th.split(warn.group(0))[0][-5:]:
+                self.thermal = warn.group(0)
+        if self.thermal:
+            s["thermal"] = self.thermal
+        if self._mac.ok:
+            lvl = self._mac.sysctl_int(b"kern.memorystatus_level")
+            prs = self._mac.sysctl_int(b"kern.memorystatus_vm_pressure_level")
+            sw = self._mac.swapusage()
+            if lvl is not None:
+                s["mem_free_level"] = lvl
+            if prs is not None:
+                s["pressure"] = {1: "normal", 2: "warn", 4: "critical"}.get(prs, str(prs))
+            if sw is not None:
+                s["swap_total"], s["swap_used"] = sw
+        else:
+            out = run_cmd(["sysctl", "-n", "kern.memorystatus_level", "kern.memorystatus_vm_pressure_level", "vm.swapusage"])
+            lines = out.splitlines()
+            if len(lines) >= 3:
+                s["mem_free_level"] = int(lines[0])
+                s["pressure"] = {1: "normal", 2: "warn", 4: "critical"}.get(int(lines[1]), lines[1])
+                m = re.search(r"total = ([\d.]+M).*used = ([\d.]+M)", lines[2])
+                if m:
+                    s["swap_total"], s["swap_used"] = parse_size(m.group(1)), parse_size(m.group(2))
+        return s
+
+
+def _read_proc_bytes(path, max_bytes=4096):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        data = os.read(fd, max_bytes)
+        if len(data) == max_bytes:
+            chunks = [data]
+            while True:
+                more = os.read(fd, max_bytes)
+                if not more:
+                    break
+                chunks.append(more)
+            return b"".join(chunks)
+        return data
+    finally:
+        os.close(fd)
+
+
+class LinuxSampler(threading.Thread):
+    _PSI_AVG10_RE = re.compile(r"avg10=([\d.]+)")
+
+    def __init__(self, interval, out):
+        super().__init__(daemon=True)
+        self.interval, self.out = interval, out
+        self.clk = os.sysconf("SC_CLK_TCK")
+        self.page = os.sysconf("SC_PAGE_SIZE")
+        self.btime = 0
+        with open("/proc/stat") as f:
+            for line in f:
+                if line.startswith("btime"):
+                    self.btime = int(line.split()[1])
+        self.prev, self.prev_t, self.prev_sys = {}, None, None
+        self.users, self.ct_names = {}, {}
+        self.me = os.getpid()
+        self.ncpu = os.cpu_count() or 1
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+    def run(self):
+        nxt = time.time()
+        while not self.stopped:
+            try:
+                self.out.put(self.sample())
+            except Exception as e:  # keep the view alive; report what broke
+                self.out.put(e)
+                return
+            nxt += self.interval
+            time.sleep(max(0.05, nxt - time.time()))
+
+    def user(self, uid):
+        if uid not in self.users:
+            try:
+                self.users[uid] = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                self.users[uid] = str(uid)
+        return self.users[uid]
+
+    def pve_name(self, kind, vmid):
+        k = (kind, vmid)
+        if k not in self.ct_names:
+            name = ""
+            conf = f"/etc/pve/lxc/{vmid}.conf" if kind == "CT" else f"/etc/pve/qemu-server/{vmid}.conf"
+            try:
+                with open(conf) as f:
+                    for line in f:
+                        if line.startswith(("hostname:", "name:")):
+                            name = line.split(":", 1)[1].strip()
+                            break
+            except OSError:
+                pass
+            self.ct_names[k] = name
+        return self.ct_names[k]
+
+    def cgroup_label(self, pid, kthread):
+        if kthread:
+            return "[kernel]"
+        try:
+            with open(f"/proc/{pid}/cgroup") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return "?"
+        path = next((ln[3:] for ln in lines if ln.startswith("0::")), lines[-1].split(":", 2)[-1] if lines else "")
+        m = re.match(r"/lxc(?:\.payload)?[./](\d+)", path)
+        if m:
+            name = self.pve_name("CT", m.group(1))
+            return f"CT {m.group(1)}" + (f" {name}" if name else "")
+        m = re.match(r"/qemu\.slice/(\d+)\.scope", path)
+        if m:
+            name = self.pve_name("VM", m.group(1))
+            return f"VM {m.group(1)}" + (f" {name}" if name else "")
+        path = path.replace("\\x2d", "-")
+        m = re.search(r"machine-qemu-\d+-(.+?)\.scope", path)
+        if m:
+            return f"VM {m.group(1)} (libvirt)"
+        m = re.search(r"docker[-/]([0-9a-f]{12})", path)
+        if m:
+            return f"docker {m.group(1)}"
+        parts = [p for p in path.split("/") if p]
+        if not parts:
+            return "/"
+        user = next((p for p in parts if re.fullmatch(r"user-\d+\.slice", p)), None)
+        unit = next((p for p in reversed(parts) if p.endswith((".service", ".scope"))), parts[-1])
+        if user and unit.startswith("user@"):
+            unit = "user manager"
+        return f"{user[:-6]} {unit}" if user else unit
+
+    def _read_uid(self, pid, status_raw=None):
+        try:
+            raw = status_raw if status_raw is not None else _read_proc_bytes(f"/proc/{pid}/status", 4096)
+            idx = raw.find(b"\nUid:")
+            if idx != -1:
+                end = raw.find(b"\n", idx + 5)
+                return int(raw[idx + 5:end].split()[0])
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
+    def meta(self, pid, key, comm, ppid, status_raw=None):
+        uid = self._read_uid(pid, status_raw)
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            argv = []
+        kthread = not argv and (ppid == 2 or pid == 2)
+        args = " ".join(argv) if argv else f"[{comm}]"
+        if kthread:
+            base = re.split(r"[/:]", comm)[0].rstrip("0123456789-_") or comm
+            name = app = f"[{base}]"
+        else:
+            exe = os.path.basename(argv[0]) if argv else comm
+            name = proc_name(args) if argv else comm
+            if exe.startswith(comm) and len(exe) > len(name) and name == comm:
+                name = exe
+            if name in GENERIC:
+                try:
+                    cwd = os.readlink(f"/proc/{pid}/cwd")
+                except OSError:
+                    cwd = None
+                name = qualify(name, args, cwd)
+            app = name
+            if re.fullmatch(r"firefox(-bin|-esr)?", exe):
+                app = "Firefox"
+                if comm not in ("firefox", "firefox-bin", "firefox-esr", "MainThread"):
+                    app = f"Firefox ({FIREFOX_KINDS.get(comm, comm)})"
+            else:
+                kind = browser_kind(exe, args)
+                if kind:
+                    app = f"{name} ({kind})"
+        return Meta(key, pid, name, app, args, self.user(uid) if uid is not None else "?",
+                    cgroup=self.cgroup_label(pid, kthread),
+                    ours_text="" if kthread else ours_text(argv[0] if argv else comm, args))
+
+    def sample(self):
+        t = time.time()
+        sys_info = self.sysinfo(t)
+        check_swap = sys_info.get("swap_used", 0) > 0
+        procs, pids, new, prev = {}, {}, {}, {}
+        _open, _read, _close, _listdir = os.open, os.read, os.close, os.listdir
+        O_RD = os.O_RDONLY
+        prev_map = self.prev
+        prev_t = self.prev_t
+        clk = self.clk
+        page = self.page
+        btime = self.btime
+        me = self.me
+
+        for d in _listdir("/proc"):
+            if not d.isdigit():
+                continue
+            pid = int(d)
+            try:
+                raw = _read_proc_bytes(f"/proc/{d}/stat", 512)
+                r = raw.rfind(b")")
+                fl = raw[r + 2:].split()
+                state = fl[0]
+                ppid = int(fl[1])
+                ticks = int(fl[11]) + int(fl[12])
+                nth = int(fl[17])
+                start = int(fl[19])
+                vsize = int(fl[20])
+                rss = int(fl[21]) * page
+            except (OSError, ValueError, IndexError):
+                continue
+            key = (pid, start)
+            run = 1 if state == b"R" else 0
+            dd = 1 if state == b"D" else 0
+            if nth > 1:
+                try:
+                    tbase = f"/proc/{d}/task/"
+                    for tid in _listdir(tbase):
+                        if tid == d:
+                            continue
+                        try:
+                            tfd = _open(tbase + tid + "/stat", O_RD)
+                            try:
+                                ts = _read(tfd, 128)
+                            finally:
+                                _close(tfd)
+                            st = ts[ts.rfind(b")") + 2]
+                            if st == 82:  # ord('R')
+                                run += 1
+                            elif st == 68:  # ord('D')
+                                dd += 1
+                        except (OSError, IndexError):
+                            pass
+                except OSError:
+                    pass
+            if pid == me:
+                run = 0  # our own sampling thread
+            swap = 0
+            status_raw = None
+            if check_swap and vsize > 0:
+                try:
+                    status_raw = _read_proc_bytes(f"/proc/{d}/status", 4096)
+                    idx = status_raw.find(b"\nVmSwap:")
+                    if idx != -1:
+                        end = status_raw.find(b"\n", idx + 8)
+                        swap = int(status_raw[idx + 8:end].split()[0]) * 1024
+                except (OSError, ValueError, IndexError):
+                    pass
+            p = prev_map.get(key)
+            if p is not None:
+                cpu = (ticks - p[1]) / clk / max(t - p[0], 1e-3) * 100
+            else:
+                born = btime + start / clk
+                cpu = ticks / clk / max(t - born, 0.5) * 100 if prev_t and born > prev_t else 0.0
+                comm = raw[raw.find(b"(") + 1:r].decode("utf-8", "replace")
+                new[key] = self.meta(pid, key, comm, ppid, status_raw)
+            prev[key] = (t, ticks)
+            procs[key] = (cpu, run, dd, rss, swap)
+            pids[pid] = (key, ppid)
+        warmup = prev_t is None
+        self.prev, self.prev_t = prev, t
+        return {"t": t, "procs": procs, "pids": pids, "new": new, "warmup": warmup, "sys": sys_info}
+
+    def sysinfo(self, t):
+        s = {"platform": "linux", "ncpu": self.ncpu}
+        with open("/proc/loadavg") as f:
+            la = f.read().split()
+        s["load"] = [float(x) for x in la[:3]]
+        cur = {"t": t}
+        with open("/proc/stat") as f:
+            for line in f:
+                if line.startswith("cpu "):
+                    cur["cpu"] = [int(x) for x in line.split()[1:]]
+                elif line.startswith("processes "):
+                    cur["forks"] = int(line.split()[1])
+                elif line.startswith("procs_running "):
+                    s["procs_running"] = int(line.split()[1])
+                elif line.startswith("procs_blocked "):
+                    s["procs_blocked"] = int(line.split()[1])
+        mi = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mi[k] = int(v.split()[0]) * 1024
+        s["mem_total"] = mi.get("MemTotal", 0)
+        s["mem_available"] = mi.get("MemAvailable", 0)
+        s["mem_used"] = s["mem_total"] - s["mem_available"]
+        s["swap_total"] = mi.get("SwapTotal", 0)
+        s["swap_used"] = mi.get("SwapTotal", 0) - mi.get("SwapFree", 0)
+        try:
+            with open("/proc/vmstat") as f:
+                for line in f:
+                    if line.startswith(("pswpin ", "pswpout ")):
+                        k, v = line.split()
+                        cur[k] = int(v)
+        except OSError:
+            pass
+        psi = {}
+        psi_re = self._PSI_AVG10_RE
+        for res in ("cpu", "memory", "io"):
+            try:
+                with open(f"/proc/pressure/{res}") as f:
+                    for line in f:
+                        kind = line.split()[0]
+                        m = psi_re.search(line)
+                        if m:
+                            psi[f"{res}_{kind}"] = float(m.group(1))
+            except OSError:
+                pass
+        if psi:
+            s["psi_avg10"] = psi
+        try:  # ZFS ARC: arc_evict/arc_prune busy means the ARC is over its target
+            arc = {}
+            with open("/proc/spl/kstat/zfs/arcstats") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) == 3:
+                        arc[parts[0]] = parts[2]
+            s["zfs_arc"] = {"size": int(arc["size"]), "target": int(arc["c"]), "max": int(arc["c_max"])}
+        except (OSError, KeyError, ValueError):
+            pass
+        p = self.prev_sys
+        if p:
+            dt = max(t - p["t"], 1e-3)
+            a, b = p["cpu"], cur["cpu"]
+            d = [y - x for x, y in zip(a, b)]
+            tot = sum(d[:8]) or 1
+            s["cpu_idle"] = 100 * d[3] / tot
+            s["cpu_iowait"] = 100 * d[4] / tot
+            s["cpu_user"] = 100 * (d[0] + d[1]) / tot
+            s["cpu_sys"] = 100 * (d[2] + d[5] + d[6]) / tot
+            s["cpu_steal"] = 100 * d[7] / tot if len(d) > 7 else 0.0
+            s["forks_ps"] = (cur["forks"] - p["forks"]) / dt
+            if "pswpin" in cur and "pswpin" in p:
+                s["swapin_ps"] = (cur["pswpin"] - p["pswpin"]) / dt
+                s["swapout_ps"] = (cur["pswpout"] - p["pswpout"]) / dt
+        self.prev_sys = cur
+        return s
+
+
+# ------------------------------------------------------- agent attribution
+
+
+class Registry:
+    """Agent sessions and tmux panes, refreshed every few seconds."""
+
+    _PANE_TITLE_STRIP = re.compile(r"^[^\w\[(]+")
+    _PANE_ID_RE = re.compile(r"(%\d+)")
+
+    def __init__(self):
+        self.sessions, self.panes, self.panes_by_id, self.at = {}, {}, {}, 0.0
+        self._sess_cache = {}  # path -> (mtime_ns, size, pid, data)
+        self._has_tmux = bool(shutil.which("tmux"))
+        self._tmux_env = None
+
+    def refresh(self, now):
+        if now - self.at < 10:
+            return
+        self.at = now
+        sessions = {}
+        new_cache = {}
+        for path in glob(os.path.join(HOME, ".claude", "sessions", "*.json")):
+            try:
+                st = os.stat(path)
+                sig = (st.st_mtime_ns, st.st_size)
+                cached = self._sess_cache.get(path)
+                if cached is not None and cached[0] == sig:
+                    pid, d = cached[1], cached[2]
+                else:
+                    with open(path) as f:
+                        d = json.load(f)
+                    pid = int(d["pid"])
+                new_cache[path] = (sig, pid, d)
+                sessions[pid] = d
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        self._sess_cache = new_cache
+        self.sessions = sessions
+        panes, panes_by_id = {}, {}
+        if self._has_tmux:
+            fmt = "#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{window_name}\t#{pane_title}"
+            if self._tmux_env is None:
+                self._tmux_env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+            try:
+                listing = subprocess.run(["tmux", "list-panes", "-a", "-F", fmt], capture_output=True, text=True,
+                                         timeout=3, env=self._tmux_env, errors="replace").stdout
+            except (OSError, subprocess.TimeoutExpired):
+                listing = ""
+            for line in listing.splitlines():
+                p = line.split("\t")
+                if len(p) == 5 and p[0].isdigit():
+                    # Agents put the conversation title in the pane title (what vtabs shows),
+                    # behind a status glyph or spinner.
+                    title = self._PANE_TITLE_STRIP.sub("", p[4]).strip()
+                    info = {"target": p[1], "id": p[2], "window": p[3], "title": title}
+                    panes[int(p[0])] = info
+                    panes_by_id[p[2]] = info
+        self.panes = panes
+        self.panes_by_id = panes_by_id
+
+    def pane_label(self, pane):
+        return f"{pane['target']} {pane['window']}".strip()
+
+    def pane_by_id(self, tm):
+        # Claude's session file stores "session:@window.%pane"
+        if not tm:
+            return None
+        m = self._PANE_ID_RE.search(tm)
+        return self.panes_by_id.get(m.group(1)) if m else None
+
+    def titled(self, harness, title, pane):
+        where = f" [{pane['target']}]" if pane else ""
+        return f"{HARNESSES[harness]} {harness} · {title}{where}" if title else f"{HARNESSES[harness]} {harness}{where}"
+
+    def attribute(self, pid, live, meta, memo=None):
+        """(kind, label, harness): the nearest agent ancestor, else the tmux pane."""
+        if memo is not None and pid in memo:
+            return memo[pid]
+        cur, seen, found = pid, set(), None
+        path = []
+        res = None
+        while cur and cur not in seen and len(seen) < 64:
+            if found is None and memo is not None and cur in memo:
+                res = memo[cur]
+                break
+            seen.add(cur)
+            if cur in self.sessions and found is None:
+                d = self.sessions[cur]
+                pane = self.pane_by_id(d.get("tmux"))
+                title = (pane or {}).get("title") or d.get("name") or d.get("sessionId", "")[:8]
+                res = ("agent", self.titled("claude", title, pane), "claude")
+                if memo is not None:
+                    memo[cur] = res
+                break
+            ent = live.get(cur)
+            m = meta.get(ent[0]) if ent else None
+            if found is None and m is not None and m.harness:
+                found = (cur, m)
+            if cur in self.panes:
+                pane = self.panes[cur]
+                if found:
+                    h = found[1].harness
+                    res = ("agent", self.titled(h, pane["title"] if pane["title"] != h else "", pane), h)
+                else:
+                    res = ("tmux", f"tmux {self.pane_label(pane)}", None)
+                    if memo is not None:
+                        memo[cur] = res
+                break
+            if found is None:
+                path.append(cur)
+            if ent is None:
+                break
+            cur = ent[1]
+        if res is None:
+            if found:
+                fpid, m = found
+                argv = m.args.split()
+                sub = argv[1] if len(argv) > 1 and not argv[1].startswith("-") else f"pid {fpid}"
+                res = ("agent", f"{HARNESSES[m.harness]} {m.harness} {sub}", m.harness)
+            else:
+                res = (None, None, None)
+        if memo is not None:
+            for p in path:
+                memo[p] = res
+        return res
+
+
+# ----------------------------------------------------------------- store
+
+
+class _GroupState:
+    __slots__ = (
+        "name", "hist", "key_counts", "live_sids", "sub_load", "sub_mem",
+        "last_tid", "last_cpu", "last_run", "last_d", "last_mem", "last_swap",
+    )
+
+    def __init__(self, name):
+        self.name = name
+        self.hist = deque()  # (tick_id, cpu, load, mem_total)
+        self.key_counts = {}  # sid -> count of ticks in window
+        self.live_sids = ()
+        self.sub_load = {}  # app -> [load_sum, tick_count]
+        self.sub_mem = {}  # app -> mem_now (latest tick)
+        self.last_tid = -1
+        self.last_cpu = 0.0
+        self.last_run = 0
+        self.last_d = 0
+        self.last_mem = 0
+        self.last_swap = 0
+
+
+class _ModeAgg:
+    """Incremental rolling-window aggregation for one grouping mode."""
+
+    __slots__ = ("mode", "breakdown", "groups", "last_tid")
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.breakdown = mode in ("session", "cgroup", "user")
+        self.groups = {}
+        self.last_tid = -1
+
+    def add_tick(self, tk, sid_meta, swap_in, user_me):
+        tid, _t, ids, cpus, runs, dds, mems, swaps = tk
+        mode = self.mode
+        breakdown = self.breakdown
+        per_g = {}  # gk -> [label, cpu, run, d, mem, swap, sids, sub_load, sub_mem]
+        for idx in range(len(ids)):
+            sid = ids[idx]
+            m = sid_meta.get(sid)
+            if m is None:
+                continue
+            if mode == "app":
+                gk = label = m.app
+            elif mode == "session":
+                gk = label = m.agent or m.app
+            elif mode == "user":
+                gk = label = m.user
+            elif mode == "cgroup":
+                gk = label = m.cgroup or "?"
+            else:
+                gk = sid
+                label = None
+            cpu = cpus[idx]
+            run = runs[idx]
+            dd = dds[idx]
+            mem = mems[idx]
+            swap = swaps[idx]
+            ent = per_g.get(gk)
+            if ent is None:
+                if label is None:
+                    u = "" if m.user == user_me else f"{m.user}: "
+                    label = f"{m.pid} {u}{m.args}"
+                ent = per_g[gk] = [
+                    label, cpu, run, dd, mem, swap, [sid],
+                    {} if breakdown else None,
+                    {} if breakdown else None,
+                ]
+            else:
+                ent[1] += cpu
+                ent[2] += run
+                ent[3] += dd
+                ent[4] += mem
+                ent[5] += swap
+                ent[6].append(sid)
+            if breakdown:
+                sl = ent[7]
+                sm = ent[8]
+                app = m.app
+                ld = run + dd
+                c100 = cpu / 100.0
+                if c100 > ld:
+                    ld = c100
+                pair = sl.get(app)
+                if pair is None:
+                    sl[app] = [ld, 1]
+                else:
+                    pair[0] += ld
+                    pair[1] += 1
+                sm[app] = sm.get(app, 0) + mem + (swap if swap_in else 0)
+        groups = self.groups
+        for gk, ent in per_g.items():
+            label, cpu, run, dd, mem, swap, sids, sl, sm = ent
+            ld = run + dd
+            c100 = cpu / 100.0
+            if c100 > ld:
+                ld = c100
+            tm = mem + (swap if swap_in else 0)
+            gs = groups.get(gk)
+            if gs is None:
+                gs = groups[gk] = _GroupState(label)
+            gs.hist.append((tid, cpu, ld, tm))
+            gs.last_tid = tid
+            gs.last_cpu = cpu
+            gs.last_run = run
+            gs.last_d = dd
+            gs.last_mem = mem
+            gs.last_swap = swap
+            gs.live_sids = sids
+            kc = gs.key_counts
+            for sid in sids:
+                kc[sid] = kc.get(sid, 0) + 1
+            if breakdown:
+                gs.sub_mem = sm
+                gsl = gs.sub_load
+                for app, (lv, cnt) in sl.items():
+                    pair = gsl.get(app)
+                    if pair is None:
+                        gsl[app] = [lv, cnt]
+                    else:
+                        pair[0] += lv
+                        pair[1] += cnt
+        self.last_tid = tid
+
+    def pop_tick(self, old_tk, sid_meta):
+        expired_tid, _t, ids, cpus, runs, dds, _mems, _swaps = old_tk
+        mode = self.mode
+        breakdown = self.breakdown
+        groups = self.groups
+        touched = set()
+        for idx in range(len(ids)):
+            sid = ids[idx]
+            m = sid_meta.get(sid)
+            if m is None:
+                continue
+            if mode == "app":
+                gk = m.app
+            elif mode == "session":
+                gk = m.agent or m.app
+            elif mode == "user":
+                gk = m.user
+            elif mode == "cgroup":
+                gk = m.cgroup or "?"
+            else:
+                gk = sid
+            gs = groups.get(gk)
+            if gs is None:
+                continue
+            touched.add(gk)
+            kc = gs.key_counts
+            c = kc.get(sid, 0) - 1
+            if c <= 0:
+                kc.pop(sid, None)
+            else:
+                kc[sid] = c
+            if breakdown:
+                app = m.app
+                pair = gs.sub_load.get(app)
+                if pair is not None:
+                    pair[1] -= 1
+                    if pair[1] <= 0:
+                        del gs.sub_load[app]
+                    else:
+                        ld = runs[idx] + dds[idx]
+                        c100 = cpus[idx] / 100.0
+                        if c100 > ld:
+                            ld = c100
+                        v = pair[0] - ld
+                        pair[0] = v if v > 0.0 else 0.0
+        for gk in touched:
+            gs = groups.get(gk)
+            if gs is None:
+                continue
+            if gs.hist and gs.hist[0][0] == expired_tid:
+                gs.hist.popleft()
+            if not gs.hist:
+                del groups[gk]
+
+
+class Store:
+    def __init__(self, window, include_swap_in_total):
+        self.window = window
+        self.ticks = deque()  # (tick_id, t, ids, cpus, runs, dds, mems, swaps)
+        self.meta = {}
+        self._key_sid = {}
+        self._sid_meta = {}
+        self._next_sid = 1
+        self._next_tid = 1
+        self.sys = {}
+        self.reg = Registry()
+        self.swap_in_total = include_swap_in_total  # Linux: RSS excludes swap; macOS MEM includes compressed
+        self.n_added = 0
+        self._aggs = {}  # mode -> _ModeAgg
+        self._summary_cache = {}  # mode -> list[dict]
+        self._user_me = os.environ.get("USER")
+
+    def _pop_expired(self, cutoff):
+        popped = False
+        while len(self.ticks) > 1 and self.ticks[0][1] < cutoff:
+            old = self.ticks.popleft()
+            for agg in self._aggs.values():
+                agg.pop_tick(old, self._sid_meta)
+            popped = True
+        return popped
+
+    def set_window(self, window):
+        self.window = window
+        if self.ticks and self._pop_expired(self.ticks[-1][1] - self.window):
+            self._summary_cache.clear()
+
+    def add(self, tick):
+        if tick["new"]:
+            self.meta.update(tick["new"])
+            for k, m in tick["new"].items():
+                sid = self._key_sid.get(k)
+                if sid is None:
+                    sid = self._next_sid
+                    self._next_sid += 1
+                    self._key_sid[k] = sid
+                self._sid_meta[sid] = m
+        self.sys = tick["sys"]
+        if tick["warmup"]:
+            return False
+        t = tick["t"]
+        self.n_added += 1
+        self.reg.refresh(t)
+        live = tick["pids"]
+        memo = {}
+        session_changed = False
+        for pid, (key, _ppid) in live.items():
+            m = self.meta.get(key)
+            if m is not None and (m.attributed == 0.0 or t - m.attributed > 30):
+                was_attr = m.attributed > 0.0
+                old_agent, old_harness = m.agent, m.agent_harness
+                m.agent_kind, m.agent, m.agent_harness = self.reg.attribute(pid, live, self.meta, memo)
+                m.attributed = t
+                if was_attr and (m.agent != old_agent or m.agent_harness != old_harness):
+                    session_changed = True
+        if session_changed:
+            self._aggs.pop("session", None)
+
+        # Pack per-process stats into compact typed arrays (32 B/proc instead of ~295 B dict/tuple)
+        procs = tick["procs"]
+        key_sid = self._key_sid
+        ids = array("I")
+        cpus = array("d")
+        runs = array("H")
+        dds = array("H")
+        mems = array("Q")
+        swaps = array("Q")
+        for key, (cpu, run, dd, mem, swap) in procs.items():
+            sid = key_sid.get(key)
+            if sid is None:
+                continue
+            ids.append(sid)
+            cpus.append(cpu)
+            runs.append(run if run < 65535 else 65535)
+            dds.append(dd if dd < 65535 else 65535)
+            mems.append(mem if mem > 0 else 0)
+            swaps.append(swap if swap > 0 else 0)
+        tid = self._next_tid
+        self._next_tid += 1
+        ctk = (tid, t, ids, cpus, runs, dds, mems, swaps)
+        self.ticks.append(ctk)
+        for agg in self._aggs.values():
+            agg.add_tick(ctk, self._sid_meta, self.swap_in_total, self._user_me)
+        self._pop_expired(t - self.window)
+        self._summary_cache.clear()
+
+        if self.n_added % 30 == 0:  # forget processes that left the window
+            keep_sids = set()
+            for tk in self.ticks:
+                keep_sids.update(tk[2])
+            if tick["new"]:
+                for k in tick["new"]:
+                    sid = key_sid.get(k)
+                    if sid is not None:
+                        keep_sids.add(sid)
+            if len(keep_sids) < len(self._sid_meta):
+                drop_sids = [s for s in self._sid_meta if s not in keep_sids]
+                for s in drop_sids:
+                    m = self._sid_meta.pop(s)
+                    self._key_sid.pop(m.key, None)
+                    self.meta.pop(m.key, None)
+        return True
+
+    def span(self):
+        if len(self.ticks) < 2:
+            return 0.0
+        return self.ticks[-1][1] - self.ticks[0][1]
+
+    def _get_agg(self, mode):
+        agg = self._aggs.get(mode)
+        if agg is None:
+            agg = _ModeAgg(mode)
+            for tk in self.ticks:
+                agg.add_tick(tk, self._sid_meta, self.swap_in_total, self._user_me)
+            self._aggs[mode] = agg
+        return agg
+
+
+# --------------------------------------------------------------- metrics
+
+
+def summarize(store, mode):
+    """Groups with their window metrics, as plain dicts (shared by TUI and JSON)."""
+    cached = store._summary_cache.get(mode)
+    if cached is not None:
+        return cached
+    out = []
+    n = len(store.ticks)
+    if not n:
+        store._summary_cache[mode] = out
+        return out
+    agg = store._get_agg(mode)
+    sid_meta = store._sid_meta
+    last_tid = agg.last_tid
+    inv_n = 1.0 / n
+    # Only the last 16 samples are ever drawn in sparklines (width 8 or 16).
+    tail_n = 16 if n > 16 else n
+    tail_start = n - tail_n
+    tail_map = {store.ticks[tail_start + i][0]: i for i in range(tail_n)}
+    min_tail_tid = store.ticks[tail_start][0]
+    breakdown = agg.breakdown
+
+    for gs in agg.groups.values():
+        hist = gs.hist
+        is_live = gs.last_tid == last_tid
+        live_sids = gs.live_sids if is_live else ()
+        load_sum = 0.0
+        cpu_sum = 0.0
+        cpu_peak = 0.0
+        mem_peak = 0
+        first_nz = 0
+        for _tid, cv, lv, mv in hist:
+            cpu_sum += cv
+            load_sum += lv
+            if cv > cpu_peak:
+                cpu_peak = cv
+            if mv > mem_peak:
+                mem_peak = mv
+            if first_nz == 0 and mv:
+                first_nz = mv
+        tm_last = hist[-1][3] if is_live else 0
+        l_hist = [0.0] * tail_n
+        m_hist = [0] * tail_n
+        for h_tid, _cv, lv, mv in reversed(hist):
+            if h_tid < min_tail_tid:
+                break
+            idx = tail_map.get(h_tid)
+            if idx is not None:
+                l_hist[idx] = lv
+                m_hist[idx] = mv
+
+        kc = gs.key_counts
+        ms = [sid_meta[s] for s in kc if s in sid_meta]
+        ours = any(m.ours for m in ms)
+        if mode == "session":
+            hs = {m.agent_harness for m in ms if m.agent_harness and m.agent == gs.name}
+        else:
+            hs = {m.harness for m in ms if m.harness}
+        harness = next(iter(hs)) if len(hs) == 1 and hs <= HARNESS_SET else None
+        if mode == "session" and harness:
+            ours = False
+
+        pid_src = live_sids if live_sids else kc
+        pids = sorted(sid_meta[s].pid for s in pid_src if s in sid_meta)[:20]
+        if breakdown:
+            sub_mem = gs.sub_mem if is_live else {}
+            gsl = gs.sub_load
+            top = sorted(
+                ((a, v[0] * inv_n, sub_mem.get(a, 0)) for a, v in gsl.items()),
+                key=lambda x: -(x[1] + x[2] / (4 << 30)),
+            )[:6]
+        else:
+            top = []
+
+        out.append({
+            "name": gs.name,
+            "n": len(live_sids) or len(kc),
+            "exited": not is_live,
+            "ours": ours,
+            "harness": harness,
+            "load_avg": load_sum * inv_n,
+            "load_hist": l_hist,
+            "run_now": gs.last_run if is_live else 0,
+            "d_now": gs.last_d if is_live else 0,
+            "cpu_avg": cpu_sum * inv_n,
+            "cpu_now": gs.last_cpu if is_live else 0.0,
+            "cpu_peak": cpu_peak,
+            "mem": gs.last_mem if is_live else 0,
+            "swap": gs.last_swap if is_live else 0,
+            "mem_total": tm_last,
+            "mem_delta": tm_last - first_nz,
+            "mem_peak": mem_peak,
+            "mem_hist": m_hist,
+            "pids": pids,
+            "top": top,
+        })
+    store._summary_cache[mode] = out
+    return out
+
+
+def agent_summary(store):
+    agents = [r for r in summarize(store, "session") if r["harness"]]
+    agents.sort(key=lambda r: -(r["load_avg"] + r["mem_total"] / (4 << 30)))
+    return agents
+
+
+def ours_alerts(rows, window):
+    out = []
+    for r in rows:
+        if not r["ours"]:
+            continue
+        why = []
+        if r["cpu_avg"] >= OURS_CPU:
+            why.append(f"{r['cpu_avg']:.0f}% CPU avg")
+        if r["mem_total"] >= OURS_MEM:
+            why.append(f"{fmt_bytes(r['mem_total'])} mem")
+        if r["mem_delta"] >= OURS_GROWTH:
+            why.append(f"+{fmt_bytes(r['mem_delta'])} in {window:.0f}s")
+        if why:
+            out.append((r, why))
+    out.sort(key=lambda x: -(x[0]["cpu_avg"] / 100 + x[0]["mem_total"] / OURS_MEM))
+    return out
+
+
+def hints(rows):
+    names = " ".join(r["name"] for r in rows)
+    out = []
+    if "Firefox" in names or "firefox" in names:
+        out.append("Firefox per tab/extension: about:processes (content processes don't expose their site)")
+    if re.search(r"Chrom|Brave|Edge", names):
+        out.append("Chrome per tab/extension: Shift+Esc (Task Manager)")
+    return out
+
+
+# -------------------------------------------------------------- rendering
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def c(text, code):
+    if not COLOR or not code:
+        return text
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def fg(n):
+    return f"38;5;{n}"
+
+
+def fmt_bytes(n, sign=False):
+    neg = n < 0
+    n = abs(float(n))
+    unit = "B"
+    for unit in ("B", "K", "M", "G", "T"):
+        if n < 1024 or unit == "T":
+            break
+        n /= 1024
+    s = f"{n:.0f}{unit}" if unit in "BK" or n >= 100 else f"{n:.1f}{unit}"
+    if neg:
+        return "-" + s
+    return ("+" + s) if sign else s
+
+
+def spark(values, width, floor):
+    vals = values[-width:]
+    top = max(max(vals, default=0), floor)
+    s = "".join(SPARK[min(len(SPARK) - 1, int(v / top * (len(SPARK) - 1) + 0.5))] if v > 0 else " " for v in vals)
+    return s.rjust(width)
+
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def vclip(text, width):
+    """Clip a line with color codes to `width` visible columns."""
+    if len(ANSI.sub("", text)) <= width:
+        return text
+    out, seen, i = [], 0, 0
+    while i < len(text) and seen < width - 1:
+        m = ANSI.match(text, i)
+        if m:
+            out.append(m.group())
+            i = m.end()
+            continue
+        out.append(text[i])
+        seen += 1
+        i += 1
+    return "".join(out) + "…" + ("\x1b[0m" if COLOR else "")
+
+
+def clip(text, width):
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text.ljust(width)
+    return text[: width - 1] + "…"
+
+
+def heat(value, warn, crit):
+    if value >= crit:
+        return fg(203)
+    if value >= warn:
+        return fg(221)
+    return ""
+
+
+def name_cell(r, width):
+    mark = ""
+    style = ""
+    if r["ours"]:
+        mark = "★ "
+        style = fg(220)
+    elif r.get("harness"):
+        style = fg(HARNESS_COLOR.get(r["harness"], 0))
+    text = clip(mark + r["name"], width)
+    if r["exited"]:
+        return c(text, "2")
+    return c(text, style)
+
+
+def table_load(rows, width, height, sort, sys_):
+    ncpu = sys_.get("ncpu", 1)
+    key = (lambda r: (-r["load_avg"], -r["cpu_avg"])) if sort == "load" else (lambda r: (-r["cpu_avg"], -r["load_avg"]))
+    rows = sorted(rows, key=key)
+    rows = [r for r in rows if r["load_avg"] >= 0.005 or r["cpu_avg"] >= 0.5][:height]
+    hist_w = 16 if width >= 100 else 8
+    fixed = 4 + 7 + 7 + 7 + 7 + 2 + hist_w + 7
+    nw = max(12, width - fixed)
+    hdr = f"{'LOAD' if sort == 'load' else 'CPU'} by {{mode}}".ljust(nw) + "   #" + "   LOAD" + "   CPU%" + "    NOW" + "   PEAK" + "  " + "history".ljust(hist_w) + "    RUN"
+    lines = [c(clip(hdr, width), "1;4")]
+    for r in rows:
+        run = f"{r['run_now']}r" + (f" {r['d_now']}d" if r["d_now"] else "")
+        lines.append(
+            name_cell(r, nw)
+            + f"{r['n']:>4}"
+            + c(f"{r['load_avg']:>7.2f}", heat(r["load_avg"], 1, max(2, ncpu / 2)))
+            + c(f"{r['cpu_avg']:>6.0f}%", heat(r["cpu_avg"], 50, 150))
+            + f"{r['cpu_now']:>6.0f}%"
+            + f"{r['cpu_peak']:>6.0f}%"
+            + "  " + c(spark(r["load_hist"], hist_w, 1.0), fg(110))
+            + f"{run:>7}"
+        )
+    return lines, rows
+
+
+def table_mem(rows, width, height, sort, sys_, window, swap_label):
+    memtot = sys_.get("mem_total") or 1
+    key = (lambda r: -r["mem_total"]) if sort == "mem" else (lambda r: -r["mem_delta"])
+    rows = [r for r in sorted(rows, key=key) if r["mem_total"] > 0][:height]
+    hist_w = 16 if width >= 100 else 8
+    fixed = 4 + 8 + 8 + 9 + 8 + 2 + hist_w
+    nw = max(12, width - fixed)
+    delta_h = f"Δ{window:.0f}s"
+    hdr = ("MEM" if sort == "mem" else "GROWTH") + " by {mode}"
+    hdr = hdr.ljust(nw) + "   #" + "     MEM" + f"{swap_label:>8}" + f"{delta_h:>9}" + "    PEAK" + "  " + "history"
+    lines = [c(clip(hdr, width), "1;4")]
+    for r in rows:
+        d = r["mem_delta"]
+        dstyle = fg(203) if d >= 100 << 20 else (fg(114) if d <= -(100 << 20) else "")
+        lines.append(
+            name_cell(r, nw)
+            + f"{r['n']:>4}"
+            + c(f"{fmt_bytes(r['mem_total']):>8}", heat(r["mem_total"] / memtot, 0.1, 0.25))
+            + c(f"{fmt_bytes(r['swap']):>8}", "2" if not r["swap"] else heat(r["swap"], 256 << 20, 1 << 30))
+            + c(f"{(fmt_bytes(d, sign=True) if d else '0'):>9}", dstyle)
+            + f"{fmt_bytes(r['mem_peak']):>8}"
+            + "  " + c(spark(r["mem_hist"], hist_w, 1), fg(139))
+        )
+    return lines, rows
+
+
+def table_sessions(agents, width, height, window):
+    hist_w = 0
+    nw = max(24, min(60, int(width * 0.42)))
+    fixed = 4 + 7 + 7 + 8 + 9 + 2
+    tw = max(0, width - nw - fixed)
+    hdr = "SESSIONS (agent: its own process + everything it started)".ljust(nw)[:nw] + "   #   LOAD   CPU%     MEM" + f"{'Δ' + format(window, '.0f') + 's':>9}" + "  made of"
+    lines = [c(clip(hdr, width), "1;4")]
+    for a in agents[:height]:
+        h = a.get("harness")
+        d = a["mem_delta"]
+        parts = []
+        for app, ld, mem in a.get("top", [])[:4]:
+            if ld >= 0.05 or mem >= 64 << 20:
+                parts.append(f"{app} {ld:.1f}/{fmt_bytes(mem)}")
+        lines.append(
+            c(clip(a["name"], nw), fg(HARNESS_COLOR.get(h, 252)))
+            + f"{a['n']:>4}"
+            + c(f"{a['load_avg']:>7.2f}", heat(a["load_avg"], 1, 3))
+            + c(f"{a['cpu_avg']:>6.0f}%", heat(a["cpu_avg"], 50, 150))
+            + c(f"{fmt_bytes(a['mem_total']):>8}", heat(a["mem_total"], 1 << 30, 3 << 30))
+            + c(f"{(fmt_bytes(d, sign=True) if d else '0'):>9}", fg(203) if d >= 100 << 20 else "")
+            + "  " + c(clip(" · ".join(parts), tw).rstrip(), "2")
+        )
+    return lines
+
+
+def header_lines(store, rows, width, mode, sort, msort, paused):
+    s = store.sys
+    ncpu = s.get("ncpu", 1)
+    span = store.span()
+    host = socket.gethostname().split(".")[0]
+    title = (
+        f" hogs · {host} · {time.strftime('%H:%M:%S')} · window {store.window:.0f}s"
+        f" ({len(store.ticks)} samples, {span:.0f}s seen) · group: {mode}"
+        + (" · PAUSED" if paused else "")
+    )
+    lines = [c(clip(title, width), "7")]
+
+    load = s.get("load", [0, 0, 0])
+    lcol = heat(load[0] / ncpu, 0.8, 1.5)
+    parts = [c("LOAD", "1") + " " + c(f"{load[0]:.2f}", lcol) + f" {load[1]:.2f} {load[2]:.2f} / {ncpu} cpu"]
+    if "cpu_idle" in s:
+        parts.append(f"CPU {100 - s['cpu_idle']:.0f}% (usr {s.get('cpu_user', 0):.0f} sys {s.get('cpu_sys', 0):.0f}"
+                     + (f" iowait {s['cpu_iowait']:.0f}" if s.get("cpu_iowait", 0) >= 1 else "")
+                     + (f" steal {s['cpu_steal']:.0f}" if s.get("cpu_steal", 0) >= 1 else "") + ")")
+    if "procs_blocked" in s:
+        parts.append(f"running {s.get('procs_running', 0)} · D-state {s['procs_blocked']}")
+    elif "procs_stuck" in s:
+        parts.append(f"running {s.get('procs_running', 0)} · stuck {s['procs_stuck']}")
+    psi = s.get("psi_avg10") or {}
+    if psi:
+        parts.append("PSI cpu {:.0f}% io {:.0f}/{:.0f}%".format(
+            psi.get("cpu_some", 0), psi.get("io_some", 0), psi.get("io_full", 0)))
+    if s.get("forks_ps", 0) >= 1:
+        parts.append(c(f"forks {s['forks_ps']:.0f}/s", heat(s["forks_ps"], 50, 300)))
+    lines.append(" · ".join(parts))
+
+    parts = [c("MEM ", "1") + f" {fmt_bytes(s.get('mem_used', 0))} / {fmt_bytes(s.get('mem_total', 0))} used"]
+    if s.get("mem_compressor"):
+        parts.append(f"{fmt_bytes(s['mem_compressor'])} compressed")
+    if "mem_free" in s:
+        parts.append(f"{fmt_bytes(s['mem_free'])} free")
+    if "mem_available" in s:
+        parts.append(f"{fmt_bytes(s['mem_available'])} available")
+    if s.get("swap_total"):
+        frac = s.get("swap_used", 0) / s["swap_total"]
+        parts.append(c(f"swap {fmt_bytes(s.get('swap_used', 0))}/{fmt_bytes(s['swap_total'])}", heat(frac, 0.5, 0.85)))
+    if "pressure" in s:
+        p = s["pressure"]
+        parts.append(c(f"pressure {p} (free level {s.get('mem_free_level', '?')}%)",
+                       {"normal": fg(114), "warn": fg(221), "critical": fg(203)}.get(p, "")))
+    if psi:
+        ms, mf = psi.get("memory_some", 0), psi.get("memory_full", 0)
+        parts.append(c(f"PSI mem {ms:.0f}/{mf:.0f}%", heat(ms, 5, 20)))
+    if "swapin_ps" in s:
+        si, so = s["swapin_ps"], s["swapout_ps"]
+        parts.append(c(f"swap in/out {si:.0f}/{so:.0f} pg/s", heat(si + so, 100, 1000)))
+    lines.append(" · ".join(parts))
+
+    # WHY: which groups the run queue is made of (window average)
+    contrib = sorted(rows, key=lambda r: -r["load_avg"])
+    total = sum(r["load_avg"] for r in rows)
+    bits, shown = [], 0.0
+    for r in contrib[:6]:
+        if r["load_avg"] < 0.05:
+            break
+        bits.append(f"{clip(r['name'], 36).rstrip()} {r['load_avg']:.1f}")
+        shown += r["load_avg"]
+    if total - shown >= 0.05:
+        bits.append(c(f"rest {total - shown:.1f}", "2"))
+    lines.append(c("WHY ", "1") + f" ≈{total:.1f} runnable avg = " + (" · ".join(bits) if bits else "idle"))
+    return lines
+
+
+def kernel_explain(sys_, app_rows):
+    """Why the kernel is busy, from counters a normal user can read.
+    Returns (load, text) or None when the kernel is not a notable consumer."""
+    kern = [r for r in app_rows if r["name"] == "kernel_task" or r["name"].startswith("[")]
+    load = sum(r["load_avg"] for r in kern)
+    if load < 0.3:
+        return None
+    why = []
+    if "compress_ps" in sys_:
+        cps, dps = sys_["compress_ps"], sys_["decompress_ps"]
+        rate = (cps + dps) * sys_.get("page_size", 16384)
+        if cps + dps >= 1000:
+            why.append(f"memory compressor {dps / 1000:.0f}k decompress + {cps / 1000:.0f}k compress pages/s (~{fmt_bytes(rate)}/s)")
+    if sys_.get("swapin_ps", 0) + sys_.get("swapout_ps", 0) >= 100:
+        why.append(f"swapping {sys_['swapin_ps']:.0f} in / {sys_['swapout_ps']:.0f} out pg/s")
+    if sys_.get("thermal"):
+        why.append(f"thermal: {sys_['thermal']}")
+    arc = sys_.get("zfs_arc")
+    busy = {r["name"]: r["load_avg"] for r in kern if r["load_avg"] >= 0.2}
+    if arc and any(k.startswith("[arc_") for k in busy):
+        over = arc["size"] > arc["target"] * 1.1
+        why.append(f"ZFS ARC {fmt_bytes(arc['size'])} vs target {fmt_bytes(arc['target'])}"
+                   + (" (over target, evicting)" if over else ""))
+    if any(k.startswith("[kswapd") for k in busy):
+        why.append("kswapd reclaiming memory")
+    if any(k.startswith(("[z_rd", "[z_wr", "[txg_sync")) for k in busy):
+        why.append("ZFS I/O threads")
+    names = " · ".join(f"{k} {v:.1f}" for k, v in sorted(busy.items(), key=lambda x: -x[1])[:4])
+    if not why:
+        why.append("no compressor/swap/thermal signal: likely interrupts, I/O or filesystem work"
+                   + (" (deeper: sudo powermetrics / spindump)" if IS_MAC else ""))
+    elif "compressor" in why[0] or "swapping" in why[0]:
+        why.append("i.e. memory pressure: free memory to cool it")
+    return load, f"{names}: " + "; ".join(why)
+
+
+def side_lines(store, rows, width, app_rows=None):
+    lines = []
+    ke = kernel_explain(store.sys, app_rows or rows)
+    if ke:
+        lines.append(c("KERNL", "1") + " " + c(ke[1], heat(ke[0], 1, 2)))
+    alerts = ours_alerts(rows, store.window)
+    if alerts:
+        bits = [c("★ " + clip(r["name"], 30).rstrip(), fg(220)) + " " + ", ".join(why) for r, why in alerts[:4]]
+        lines.append(c("OURS ", "1") + " " + " · ".join(bits))
+    for h in hints(sorted(rows, key=lambda r: -(r["load_avg"] + r["mem_total"] / (2 << 30)))[:8]):
+        lines.append(c("HINT  " + h, "2"))
+    return lines
+
+
+def render(store, mode, sort, msort, width, height, paused=False, top=None):
+    rows = summarize(store, mode)
+    app_rows = rows if mode == "app" else summarize(store, "app")
+    mode_label = mode
+    out = header_lines(store, app_rows if mode == "proc" else rows, width, mode, sort, msort, paused)
+    out += side_lines(store, app_rows if mode == "proc" else rows, width, app_rows)
+    out.append("")
+    if mode != "session":  # in session mode the tables below already are per session
+        agents = [a for a in agent_summary(store) if a["load_avg"] >= 0.02 or a["cpu_avg"] >= 2 or a["mem_total"] >= 256 << 20]
+        if agents:
+            room = (height - len(out)) // 4 if top is None else top
+            out += table_sessions(agents, width, max(2, min(len(agents), room, 10)), store.window) + [""]
+    avail = max(4, height - len(out) - 3) if top is None else top * 2 + 2
+    lh = (avail + 1) // 2 - 1
+    mh = avail - lh - 2
+    swap_label = "SWAP" if store.swap_in_total else "CMPRS"
+    lt, _ = table_load(rows, width, lh, sort, store.sys)
+    mt, _ = table_mem(rows, width, mh, msort, store.sys, store.window, swap_label)
+    lt[0] = lt[0].replace("{mode}", mode_label)
+    mt[0] = mt[0].replace("{mode}", mode_label)
+    out += lt + [""] + mt
+    return [vclip(line, width) for line in out]
+
+
+def to_json(store, mode, top):
+    rows = summarize(store, mode)
+    app_rows = rows if mode != "proc" else summarize(store, "app")
+
+    def clean(r, keys):
+        d = {k: r[k] for k in keys}
+        for k, v in d.items():
+            if isinstance(v, float):
+                d[k] = round(v, 3)
+        return d
+
+    lk = ["name", "n", "exited", "ours", "harness", "load_avg", "run_now", "d_now", "cpu_avg", "cpu_now", "cpu_peak", "pids"]
+    mk = ["name", "n", "exited", "ours", "mem", "swap", "mem_total", "mem_delta", "mem_peak", "pids"]
+    load = sorted(rows, key=lambda r: (-r["load_avg"], -r["cpu_avg"]))[:top]
+    mem = sorted(rows, key=lambda r: -r["mem_total"])[:top]
+    growth = [r for r in sorted(rows, key=lambda r: -r["mem_delta"]) if r["mem_delta"] > 0][: max(5, top // 3)]
+    agents = agent_summary(store)
+    return {
+        "host": socket.gethostname().split(".")[0],
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "ts": round(time.time(), 3),
+        "window_s": round(store.span(), 1),
+        "samples": len(store.ticks),
+        "group_by": mode,
+        "mem_includes": "rss+swap" if store.swap_in_total else "footprint (swap column = compressed, included)",
+        "system": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in store.sys.items()},
+        "runnable_avg": round(sum(r["load_avg"] for r in app_rows), 2),
+        "load": [clean(r, lk) for r in load],
+        "memory": [clean(r, mk) for r in mem],
+        "growth": [clean(r, mk) for r in growth],
+        "agents": [dict(clean(r, ["name", "harness", "n", "load_avg", "cpu_avg", "mem_total", "mem_delta", "pids"]),
+                        made_of=[{"name": a, "load_avg": round(ld, 3), "mem": mem} for a, ld, mem in r["top"]])
+                   for r in agents[:top]],
+        "kernel": (lambda ke: ke and {"load_avg": round(ke[0], 3), "why": ke[1]})(kernel_explain(store.sys, app_rows)),
+        "ours_alerts": [dict(clean(r, ["name", "load_avg", "cpu_avg", "mem_total", "mem_delta", "pids"]), why=why)
+                        for r, why in ours_alerts(app_rows, store.window)],
+        "hints": hints(sorted(app_rows, key=lambda r: -(r["load_avg"] + r["mem_total"] / (2 << 30)))[:8]),
+    }
+
+
+# -------------------------------------------------------------------- main
+
+HELP = [
+    "q  quit",
+    "g  cycle grouping: app → session (agent/tmux pane) → user → cgroup (Linux) → proc",
+    "s  sort LOAD table by load / CPU%",
+    "m  sort MEM table by size / growth in window",
+    "p  pause sampling",
+    "+/-  window length",
+    "?  close this help",
+]
+WINDOWS = [15, 30, 60, 120, 300, 600, 900]
+
+
+def modes():
+    return ["app", "session", "user", "proc"] if IS_MAC else ["app", "session", "user", "cgroup", "proc"]
+
+
+def start_sampler(interval):
+    q = queue.Queue()
+    s = (MacSampler if IS_MAC else LinuxSampler)(interval, q)
+    s.start()
+    return s, q
+
+
+def collect(args):
+    """Sample for the window, then return the store (non-interactive modes)."""
+    sampler, q = start_sampler(args.interval)
+    store = Store(args.window + args.interval, include_swap_in_total=not IS_MAC)
+    deadline = None
+    try:
+        while True:
+            try:
+                tk = q.get(timeout=args.window + 30)
+            except queue.Empty:
+                raise SystemExit("hogs: no samples from the sampler") from None
+            if isinstance(tk, Exception):
+                raise SystemExit(f"hogs: sampler failed: {tk}")
+            store.add(tk)
+            if not tk["warmup"] and deadline is None:
+                deadline = tk["t"] + args.window - args.interval / 2
+            if deadline is not None and tk["t"] >= deadline and len(store.ticks) >= 2:
+                break
+    finally:
+        sampler.stop()
+    store.window = max(store.span(), args.interval)
+    return store
+
+
+def snapshot(args):
+    """Long-running poller mode: keep one sampler alive and atomically rewrite a JSON snapshot."""
+    abs_path = os.path.abspath(args.snapshot)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
+
+    stopping = False
+
+    def _handle_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    old_term = signal.signal(signal.SIGTERM, _handle_stop)
+    old_int = signal.signal(signal.SIGINT, _handle_stop)
+
+    sampler, q = start_sampler(args.interval)
+    store = Store(args.window, include_swap_in_total=not IS_MAC)
+    top_n = args.top or 25
+    pid = os.getpid()
+    try:
+        while not stopping:
+            try:
+                tk = q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if isinstance(tk, Exception):
+                raise SystemExit(f"hogs: sampler failed: {tk}")
+            if not store.add(tk):
+                continue
+            data = to_json(store, args.group, top_n)
+            data["interval_s"] = args.interval
+            data["pid"] = pid
+            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp_path, abs_path)
+    finally:
+        sampler.stop()
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGINT, old_int)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+
+# -------------------------------------------------------------------- serve (Prometheus + spike dumps)
+
+def _prom_label(v):
+    return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def metrics_text(store, top, spikes):
+    """Prometheus text for app-level groups (top by load and by memory) plus system numbers.
+    App names only: session titles and command lines stay local (they can hold prompts)."""
+    rows = summarize(store, "app")
+    pick = {r["name"]: r for r in sorted(rows, key=lambda r: (-r["load_avg"], -r["cpu_avg"]))[:top]}
+    pick.update({r["name"]: r for r in sorted(rows, key=lambda r: -r["mem_total"])[:top]})
+    out = []
+
+    def metric(name, help_, typ, samples):
+        out.append(f"# HELP {name} {help_}")
+        out.append(f"# TYPE {name} {typ}")
+        for labels, v in samples:
+            lab = ",".join(f'{k}="{_prom_label(x)}"' for k, x in labels.items())
+            out.append(f"{name}{{{lab}}} {v}" if lab else f"{name} {v}")
+
+    groups = sorted(pick.values(), key=lambda r: r["name"])
+    lab = lambda r: {"group": r["name"], "ours": "1" if r["ours"] else "0"}
+    metric("hogs_group_load", "Runnable plus uninterruptible threads of the app group, averaged over the window.",
+           "gauge", [(lab(r), round(r["load_avg"], 3)) for r in groups])
+    metric("hogs_group_cpu_cores", "CPU used by the app group, in cores, averaged over the window.",
+           "gauge", [(lab(r), round(r["cpu_avg"] / 100, 3)) for r in groups])
+    metric("hogs_group_memory_bytes", "Memory of the app group (macOS footprint incl. compressed; Linux RSS + swap).",
+           "gauge", [(lab(r), int(r["mem_total"])) for r in groups])
+    metric("hogs_group_processes", "Processes in the app group.", "gauge", [(lab(r), r["n"]) for r in groups])
+    metric("hogs_runnable", "Runnable plus uninterruptible threads, all groups, averaged over the window.",
+           "gauge", [({}, round(sum(r["load_avg"] for r in rows), 3))])
+    sysd = store.sys or {}
+    load = sysd.get("load") or []
+    metric("hogs_system_load", "OS load average.", "gauge",
+           [({"period": p}, v) for p, v in zip(("1m", "5m", "15m"), load)])
+    for k, v in sorted(sysd.items()):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or k == "load":
+            continue
+        metric(f"hogs_system_{re.sub(r'[^a-zA-Z0-9_]', '_', k)}", f"System value {k} as sampled by hogs.", "gauge",
+               [({}, round(v, 4) if isinstance(v, float) else v)])
+    metric("hogs_spike_dumps_total", "Spike snapshots written to the local spike directory.", "counter",
+           [({}, spikes)])
+    metric("hogs_window_seconds", "Length of the averaging window.", "gauge", [({}, round(store.span(), 1))])
+    return "\n".join(out) + "\n"
+
+
+def ps_census():
+    """Process counts by command and state, and the parents with the most children: what a short-lived
+    process storm leaves behind, which per-group averages can miss."""
+    try:
+        out = subprocess.run(["ps", "-Ao", "pid=,ppid=,stat=,comm="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    by_cmd, by_state, kids, names = {}, {}, {}, {}
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid, ppid, stat, comm = parts
+        name = os.path.basename(comm)
+        names[pid] = name
+        by_cmd[name] = by_cmd.get(name, 0) + 1
+        by_state[stat[0]] = by_state.get(stat[0], 0) + 1
+        kids[ppid] = kids.get(ppid, 0) + 1
+    top = lambda d, n: sorted(d.items(), key=lambda kv: -kv[1])[:n]
+    return {"total": len(names), "by_command": top(by_cmd, 25), "by_state": top(by_state, 10),
+            "top_parents": [(pid, names.get(pid, "?"), n) for pid, n in top(kids, 15)]}
+
+
+def serve(args):
+    """Long-running: one sampler, Prometheus metrics on args.serve (host:port), and a full local snapshot
+    (sessions with titles, top processes, a ps census) whenever load crosses the spike threshold."""
+    import http.server
+
+    host, _, port = args.serve.rpartition(":")
+    spike_dir = os.path.expanduser(args.spike_dir)
+    os.makedirs(spike_dir, exist_ok=True)
+    ncpu = os.cpu_count() or 1
+    threshold = args.spike_load if args.spike_load else 3.0 * ncpu
+    state = {"text": "", "spikes": len([f for f in os.listdir(spike_dir) if f.endswith(".json")])}
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.split("?")[0] != "/metrics":
+                self.send_error(404)
+                return
+            with lock:
+                body = state["text"].encode()
+            self.send_response(200 if body else 503)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer((host or "127.0.0.1", int(port)), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    stopping = False
+
+    def _handle_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    sampler, q = start_sampler(args.interval)
+    store = Store(args.window, include_swap_in_total=not IS_MAC)
+    top_n = args.top or 15
+    last_dump = 0.0
+    try:
+        while not stopping:
+            try:
+                tk = q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if isinstance(tk, Exception):
+                raise SystemExit(f"hogs: sampler failed: {tk}")
+            if not store.add(tk):
+                continue
+            load1 = (store.sys.get("load") or [0])[0]
+            runnable = sum(r["load_avg"] for r in summarize(store, "app"))
+            now = time.time()
+            if (load1 >= threshold or runnable >= threshold) and now - last_dump >= args.spike_every:
+                last_dump = now
+                dump = {"trigger": {"load1": load1, "runnable_avg": round(runnable, 2), "threshold": threshold,
+                                    "ncpu": ncpu},
+                        "session": to_json(store, "session", 40), "proc": to_json(store, "proc", 40),
+                        "ps": ps_census()}
+                path = os.path.join(spike_dir, time.strftime("%Y%m%d-%H%M%S") + ".json")
+                with open(path + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(dump, f, ensure_ascii=False, separators=(",", ":"))
+                os.replace(path + ".tmp", path)
+                state["spikes"] += 1
+            text = metrics_text(store, top_n, state["spikes"])
+            with lock:
+                state["text"] = text
+    finally:
+        sampler.stop()
+        httpd.shutdown()
+
+
+def tui(args):
+    import termios
+    import tty
+
+    sampler, q = start_sampler(args.interval)
+    store = Store(args.window, include_swap_in_total=not IS_MAC)
+    mode, sort, msort = args.group, "load", "mem"
+    paused, help_on, dirty = False, False, True
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    out = sys.stdout
+    try:
+        tty.setcbreak(fd)
+        out.write("\x1b[?1049h\x1b[?25l")
+        out.flush()
+        while True:
+            while True:
+                try:
+                    tk = q.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(tk, Exception):
+                    raise SystemExit(f"hogs: sampler failed: {tk}")
+                if not paused:
+                    store.add(tk)
+                    dirty = True
+            if dirty:
+                cols, rows = shutil.get_terminal_size((120, 40))
+                if not store.ticks:
+                    lines = [c(f" hogs · warming up ({args.interval:g}s samples)…", "7")]
+                else:
+                    lines = render(store, mode, sort, msort, cols, rows - 1, paused)
+                if help_on:
+                    lines = lines[:2] + [""] + [c("  " + h, fg(221)) for h in HELP] + [""] + lines[2:]
+                lines = lines[: rows - 1]
+                foot = c(f" q quit · g group:{mode} · s sort:{sort} · m mem:{msort} · p pause · +/- window · ? help", "2")
+                buf = "\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J"
+                buf += f"\x1b[{rows};1H" + foot + "\x1b[K"
+                out.write(buf)
+                out.flush()
+                dirty = False
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if not r:
+                continue
+            ch = os.read(fd, 1).decode(errors="ignore")
+            dirty = True
+            if ch in ("q", "\x03"):
+                break
+            if ch == "g":
+                ms = modes()
+                mode = ms[(ms.index(mode) + 1) % len(ms)] if mode in ms else ms[0]
+            elif ch == "s":
+                sort = "cpu" if sort == "load" else "load"
+            elif ch == "m":
+                msort = "growth" if msort == "mem" else "mem"
+            elif ch in ("p", " "):
+                paused = not paused
+            elif ch in ("+", "="):
+                store.window = next((w for w in WINDOWS if w > store.window), store.window)
+            elif ch in ("-", "_"):
+                store.set_window(next((w for w in reversed(WINDOWS) if w < store.window), store.window))
+            elif ch == "?":
+                help_on = not help_on
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sampler.stop()
+        out.write("\x1b[?25h\x1b[?1049l")
+        out.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def remote(args, argv):
+    """Re-run this script on args.host over ssh (no install needed there)."""
+    rest, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+            continue
+        if a in ("-H", "--host"):
+            skip = True
+            continue
+        if a.startswith("--host=") or (a.startswith("-H") and len(a) > 2):
+            continue
+        rest.append(a)
+    with open(os.path.realpath(__file__), "rb") as f:
+        payload = base64.b64encode(zlib.compress(f.read(), 9)).decode()
+    code = f"import base64,zlib;exec(compile(zlib.decompress(base64.b64decode('{payload}')),'hogs','exec'))"
+    interactive = not (args.once or args.json or args.snapshot or args.serve)
+    if args.color and not interactive:
+        rest.append("--color")
+    cmd = "python3 -c " + shlex.quote(code) + (" " + " ".join(shlex.quote(a) for a in rest) if rest else "")
+    os.execvp("ssh", ["ssh"] + (["-t"] if interactive else []) + [args.host, cmd])
+
+
+def main(argv=None):
+    global COLOR
+    argv = sys.argv[1:] if argv is None else argv
+    ap = argparse.ArgumentParser(prog="hogs", description="Top recent CPU/load and memory consumers over a rolling window.")
+    ap.add_argument("-w", "--window", type=float, help="window in seconds (default 60 live, 5 with --once/--json)")
+    ap.add_argument("-i", "--interval", type=float, help="sample interval in seconds (default 2 live, 1 with --once/--json)")
+    ap.add_argument("-g", "--group", choices=["app", "session", "user", "cgroup", "proc"], default="app",
+                    help="grouping: app (default), session (agent session / tmux pane), user, cgroup (Linux), proc")
+    ap.add_argument("-n", "--top", type=int, default=None, help="rows per table (--once/--json; default 12/25)")
+    ap.add_argument("--once", action="store_true", help="sample the window, print tables, exit")
+    ap.add_argument("--json", action="store_true", help="sample the window, print JSON, exit")
+    ap.add_argument("--snapshot", metavar="FILE",
+                    help="long-running mode: keep one sampler alive and atomically rewrite JSON FILE every interval")
+    ap.add_argument("--serve", metavar="HOST:PORT",
+                    help="long-running mode: Prometheus /metrics (app groups + system) and local spike snapshots")
+    ap.add_argument("--spike-dir", default="~/.local/state/hogs/spikes", help="--serve: where spike snapshots go")
+    ap.add_argument("--spike-load", type=float, help="--serve: load that triggers a snapshot (default 3 x cores)")
+    ap.add_argument("--spike-every", type=float, default=600, help="--serve: min seconds between snapshots")
+    ap.add_argument("--color", action="store_true", help="force color in --once output")
+    ap.add_argument("-H", "--host", help="run on this host over ssh")
+    args = ap.parse_args(argv)
+    if args.group == "cgroup" and IS_MAC and not args.host:
+        ap.error("cgroup grouping is Linux-only")
+    if args.snapshot and (args.once or args.json):
+        ap.error("--snapshot cannot be combined with --once or --json")
+    if args.serve and (args.once or args.json or args.snapshot):
+        ap.error("--serve cannot be combined with --once, --json or --snapshot")
+    daemon = bool(args.snapshot or args.serve)
+    oneshot = (not daemon) and (args.once or args.json or not sys.stdout.isatty() or not sys.stdin.isatty())
+    if args.interval is None:
+        args.interval = 1.0 if oneshot else 2.0
+    if args.window is None:
+        args.window = 5.0 if oneshot else 60.0
+    args.interval = max(0.5 if not IS_MAC else 1.0, args.interval)
+    args.window = max(args.window, args.interval * 2)
+    if args.color:
+        COLOR = True
+    if args.host:
+        return remote(args, argv)
+    if args.snapshot:
+        snapshot(args)
+        return
+    if args.serve:
+        serve(args)
+        return
+    if args.json:
+        store = collect(args)
+        print(json.dumps(to_json(store, args.group, args.top or 25), indent=1, ensure_ascii=False))
+        return
+    if oneshot:
+        store = collect(args)
+        width = shutil.get_terminal_size((140, 40)).columns
+        for line in render(store, args.group, "load", "mem", width, 0, top=args.top or 12):
+            print(line)
+        return
+    tui(args)
+
+
+if __name__ == "__main__":
+    main()
