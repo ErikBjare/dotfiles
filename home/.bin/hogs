@@ -2383,6 +2383,9 @@ def remote(args, argv):
         payload = base64.b64encode(zlib.compress(f.read(), 9)).decode()
     code = f"import base64,zlib;exec(compile(zlib.decompress(base64.b64decode('{payload}')),'hogs','exec'))"
     interactive = not (args.once or args.json or args.snapshot or args.serve)
+    if interactive and not (sys.stdout.isatty() and sys.stdin.isatty()):
+        interactive = False  # redirected or piped locally: one report, like main()'s automatic one-shot mode
+        rest.append("--once")
     if args.color and not interactive:
         rest.append("--color")
     cmd = "python3 -c " + shlex.quote(code) + (" " + " ".join(shlex.quote(a) for a in rest) if rest else "")
