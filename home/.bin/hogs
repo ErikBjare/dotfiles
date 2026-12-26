@@ -2166,7 +2166,8 @@ def ps_census():
     """Process counts by command and state, and the parents with the most children: what a short-lived
     process storm leaves behind, which per-group averages can miss."""
     try:
-        out = subprocess.run(["ps", "-Ao", "pid=,ppid=,stat=,comm="], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(["ps", "-Ao", "pid=,ppid=,stat=,comm="], capture_output=True, text=True,
+                             errors="replace", timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     by_cmd, by_state, kids, names = {}, {}, {}, {}
