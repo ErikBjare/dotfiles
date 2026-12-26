@@ -118,10 +118,17 @@ def proc_name(args):
     for i, arg in enumerate(rest):
         if arg == "-m" and i + 1 < len(rest):
             return rest[i + 1]
+        if arg in INLINE_CODE_FLAGS or (arg.startswith("-") and not arg.startswith("--") and arg[-1:] in "ce"
+                                        and len(arg) <= 4 and arg[1:].isalpha()):
+            # python3 -c CODE, node -e/--eval CODE, bash -lc CMD: never the code itself as a name (it can
+            # hold prompts or secrets, and it would leave the machine as a Prometheus label)
+            return f"{base.lower()} {arg}"
         if not arg.startswith("-") and arg not in ("run", "exec", "x", "tool", "--script"):
             return re.sub(r"\.(m?js|cjs|ts|py|rb)$", "", os.path.basename(arg))
     return base.lower()
 
+
+INLINE_CODE_FLAGS = {"-c", "-e", "--eval", "-p", "--print", "--command"}
 
 GENERIC = {"main", "__main__", "app", "index", "server", "run", "cli", "start", "manage", "worker", "bin", "dist"}
 
