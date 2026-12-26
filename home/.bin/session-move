@@ -300,6 +300,11 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
         if name == "Bash" and isinstance(inp, dict) and isinstance(inp.get("command"), str):
             shell.append(inp["command"])
     tokens = {t for c in shell for t in re.findall(r"(?<![\w/~.-])[\w.-][\w./-]*", c)}
+    for c in shell:  # quoted names with spaces ("my notes.md") survive only shell-style splitting
+        try:
+            tokens |= {t for t in shlex.split(c) if " " in t and "\n" not in t and not t.startswith(("/", "~", "-"))}
+        except ValueError:
+            pass
     # Relative cd targets (cd pkg): only these move the base for later relative paths. Globs (sed -i *.py) are not
     # expanded: matching them against every dirty file blocked on other sessions' work; the briefing covers the gap.
     cds = {m for c in shell for m in re.findall(r"(?:^|[;&|(\n])\s*cd\s+([\w.-][\w./-]*)", c)}

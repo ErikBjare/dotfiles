@@ -148,6 +148,11 @@ class OwnCloneChecks(unittest.TestCase):
         problems, _ = self.check([call, 'Bash {"command": "cd /Users/erb/Programming/demo"}'])
         self.assertEqual(problems, [])
 
+    def test_quoted_relative_name_with_spaces(self):
+        with open(f"{self.repo}/my notes.md", "w") as f:
+            f.write("new\n")
+        self.assertBlocks(self.check(['Bash {"command": "echo hi >> \\"my notes.md\\""}'], cwd=self.repo), "my notes.md")
+
     def test_long_tool_input_is_read_whole(self):
         import json
         tpath = f"{self.home}/t.jsonl"
