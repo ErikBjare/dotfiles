@@ -99,10 +99,12 @@ case $cmd in
                 index=$((index + 1))
                 arg=$1
                 shift
-                case $cmd:$arg in
-                    list-windows:*"$panes"*|lsw:*"$panes"*)
-                        arg="${arg%%"$panes"*}#{n:#{P:#{?@vtabs,,x}}}${arg#*"$panes"}" ;;
-                esac
+                while case $cmd:$arg in
+                    list-windows:*"$panes"*|lsw:*"$panes"*) ;;
+                    *) false ;;
+                esac; do
+                    arg="${arg%%"$panes"*}#{n:#{P:#{?@vtabs,,x}}}${arg#*"$panes"}"
+                done
                 set -- "$@" "$arg"
                 case $cmd in
                     list-panes|lsp)
