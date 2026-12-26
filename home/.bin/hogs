@@ -1401,11 +1401,11 @@ class Store:
         if tick["new"]:
             self.meta.update(tick["new"])
             for k, m in tick["new"].items():
-                sid = self._key_sid.get(k)
-                if sid is None:
-                    sid = self._next_sid
-                    self._next_sid += 1
-                    self._key_sid[k] = sid
+                # A key seen before is being re-described (Linux exec). Give it a fresh sid: the window's old
+                # ticks keep the old sid and metadata, so they still expire from the group they were added to.
+                sid = self._next_sid
+                self._next_sid += 1
+                self._key_sid[k] = sid
                 self._sid_meta[sid] = m
 
     def _add_stats(self, tick):
@@ -1468,8 +1468,9 @@ class Store:
                 drop_sids = [s for s in self._sid_meta if s not in keep_sids]
                 for s in drop_sids:
                     m = self._sid_meta.pop(s)
-                    self._key_sid.pop(m.key, None)
-                    self.meta.pop(m.key, None)
+                    if self._key_sid.get(m.key) == s:  # not if the key moved to a newer sid (re-described)
+                        self._key_sid.pop(m.key, None)
+                        self.meta.pop(m.key, None)
         return True
 
     def span(self):
@@ -2088,11 +2089,18 @@ def metrics_text(store, top, spikes):
             lab = ",".join(f'{k}="{_prom_label(x)}"' for k, x in labels.items())
             out.append(f"{name}{{{lab}}} {v}" if lab else f"{name} {v}")
 
-    groups = sorted(pick.values(), key=lambda r: r["name"])
     # qualify() names generic scripts (main.py) after their project, which may come from the working directory
-    # (~/annex/Taxes/main.py -> Taxes/main). Keep that only for our own software.
+    # (~/annex/Taxes/main.py -> Taxes/main). Keep that only for our own software. Groups that end up with the
+    # same exported name are summed: a duplicate series would make Prometheus reject the whole scrape.
     export_name = lambda r: r["name"] if r["ours"] or "/" not in r["name"] else r["name"].rsplit("/", 1)[1]
-    lab = lambda r: {"group": export_name(r), "ours": "1" if r["ours"] else "0"}
+    merged = {}
+    for r in pick.values():
+        k = (export_name(r), bool(r["ours"]))
+        e = merged.setdefault(k, {"name": k[0], "ours": k[1], "load_avg": 0.0, "cpu_avg": 0.0, "mem_total": 0, "n": 0})
+        for f in ("load_avg", "cpu_avg", "mem_total", "n"):
+            e[f] += r[f]
+    groups = sorted(merged.values(), key=lambda r: (r["name"], r["ours"]))
+    lab = lambda r: {"group": r["name"], "ours": "1" if r["ours"] else "0"}
     metric("hogs_group_load", "Runnable plus uninterruptible threads of the app group, averaged over the window.",
            "gauge", [(lab(r), round(r["load_avg"], 3)) for r in groups])
     metric("hogs_group_cpu_cores", "CPU used by the app group, in cores, averaged over the window.",
