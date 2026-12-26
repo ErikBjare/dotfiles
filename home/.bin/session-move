@@ -249,6 +249,33 @@ def classify_paths(paths: list[str], scratch: str) -> tuple[list[str], list[str]
     return problems, worktrees, copy
 
 
+PROGRAMMING_PATH = re.compile(r"(?:/Users/erb|~)/Programming/([^\s'\"`)\]:;,/\\]+)(/[^\s'\"`)\]:;,\\*]*)?")
+
+
+def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[str], list[str]]:
+    """Repos under ~/Programming that the target keeps out of Syncthing as its own clone (marker
+    .git/not-syncthing-shared there). Uncommitted work here would not reach it: (blocking problems, notes).
+    Only the files this session touched count: shared checkouts like erbot always hold other sessions' edits."""
+    touched: dict[str, set[str]] = {}
+    for c in [cwd, *calls]:
+        for m in PROGRAMMING_PATH.finditer(c.replace(HOME, "/Users/erb")):
+            touched.setdefault(m.group(1), set()).add((m.group(2) or "").strip("/"))
+    problems, notes = [], []
+    for repo in sorted(set(touched) & own):
+        top = f"{HOME}/Programming/{repo}"
+        g = lambda *a: subprocess.run(["git", "--no-optional-locks", "-C", top, *a], capture_output=True, text=True)
+        files = sorted(p for p in touched[repo] if p and not p.startswith(".git") and os.path.isfile(f"{top}/{p}"))
+        dirty = g("status", "--porcelain", "--untracked-files=normal", "--", *files).stdout.rstrip() if files else ""
+        branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"
+        if dirty or ahead != "0":
+            what = f"uncommitted: {', '.join(l[3:] for l in dirty.splitlines()[:4])}" if dirty else "commits not pushed"
+            problems.append(f"~/Programming/{repo} ({what}; the target has its own clone, so they would not follow)")
+        else:
+            notes.append(f"~/Programming/{repo} (branch {branch})")
+    return problems, notes
+
+
 def last_role(path: str) -> str | None:
     with open(path, "rb") as f:
         f.seek(0, 2)
@@ -282,8 +309,12 @@ def claude_flags(pid: int) -> list[str]:
     return out
 
 
-def note(rcwd: str, host: str, worktrees: list[str] = (), scratch: str = "", rscratch: str = "") -> str:
+def note(rcwd: str, host: str, worktrees: list[str] = (), scratch: str = "", rscratch: str = "",
+         own: list[str] = (), clones: list[str] = ()) -> str:
     extra = ""
+    if clones:
+        extra += (" You worked in " + "; ".join(clones) + f", which {host} keeps as its own git clone (not synced): "
+                  "it may be behind, so check the branch and pull before continuing.")
     if rscratch:
         extra += f" Your scratchpad {scratch} was copied to {rscratch}; use that path for scratch files from now on."
     if worktrees:
@@ -297,8 +328,9 @@ def note(rcwd: str, host: str, worktrees: list[str] = (), scratch: str = "", rsc
         f"(~/worktrees, ~/work, /private/tmp scratch files) stayed on the laptop. Not available here: the Goldfish "
         f"and Roam MCP servers, Chrome/AppleScript automation, the macOS keychain and pass, notmuch mail, launchd "
         f"and other macOS tools; if the work needs one of those, say so rather than working around it. Repos under "
-        f"~/Programming are Syncthing-shared with erb-m2: don't commit or pull there (erbot is the exception, "
-        f"it has its own clone here); for code work use a clone or worktree under ~/worktrees. Heavy builds and "
+        f"~/Programming are Syncthing-shared with erb-m2: don't commit or pull there (except "
+        f"{', '.join(own) or 'none'}: those have their own clones here, so pull/commit/push via GitHub as usual); "
+        f"for other code work use a clone or worktree under ~/worktrees. Heavy builds and "
         f"tests are fine here.{extra} Reply with one line saying where you are and what you were last doing, then wait."
     )
 
@@ -346,6 +378,12 @@ def move(args) -> None:
         if blocking and not args.force:
             problems.append(f"it used local-only paths {args.host} can't see: " + ", ".join(blocking[:8])
                             + " (--force to move anyway)")
+    own = sorted(ssh(args.host, 'for m in "$HOME"/Programming/*/.git/not-syncthing-shared; do '
+                     '[ -e "$m" ] && basename "$(dirname "$(dirname "$m")")"; done; true').split())
+    clone_problems, clones = own_clone_checks(calls, cwd, set(own))
+    if clone_problems and not args.force:
+        problems.append("it has work in repos that don't sync to " + args.host + ": " + ", ".join(clone_problems)
+                        + " (commit and push first, or --force)")
     if "cwd-ok" not in probe:
         problems.append(f"{rcwd} doesn't exist on {args.host}")
     rclaude = next((l for l in probe.splitlines() if l.endswith("/claude")), "")
@@ -392,7 +430,7 @@ def move(args) -> None:
     if not wait_ready(args.host, name):
         die(f"the resumed session didn't reach its prompt on {args.host}; local session left running. "
             f"Inspect: ssh -t {args.host} tmux -L {SOCK} attach -t {name}")
-    ssh(args.host, f"tmux -L {SOCK} send-keys -t ={name}: -l {shlex.quote(note(rcwd, args.host, worktrees, scratch, rscratch))}\n"
+    ssh(args.host, f"tmux -L {SOCK} send-keys -t ={name}: -l {shlex.quote(note(rcwd, args.host, worktrees, scratch, rscratch, own, clones))}\n"
                    f"sleep 0.5; tmux -L {SOCK} send-keys -t ={name}: Enter")
     print("waiting for the moved session to reply (a cold resume re-reads the whole context)...")
     reply = wait_reply(args.host, rt, before, args.reply_timeout)
