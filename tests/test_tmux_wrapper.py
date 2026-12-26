@@ -57,6 +57,7 @@ class TmuxWrapperTests(unittest.TestCase):
     def test_other_commands_pass_through(self):
         for args in (
             ["list-panes", "-a"],
+            ["list-windows", "-F", "#{window_panes}"],
             ["send-keys", "attach"],
             ["send-keys", "a\\;", "attach"],
             ["set", "-g", "mouse", "on", ";", "refresh-client"],
@@ -70,7 +71,10 @@ class TmuxWrapperTests(unittest.TestCase):
             f"3.8|-S|/s|list-panes{FILTER}|-a|-F|#{{pane_id}} x",
         )
         self.assertEqual(self.run_wrapper("list-panes", "-f", "1", path=moshi), "3.8|list-panes|-f|1")
-        self.assertEqual(self.run_wrapper("list-windows", path=moshi), "3.8|list-windows")
+        self.assertEqual(
+            self.run_wrapper("list-windows", "-F", "#{window_active}|#{window_panes}|z", path=moshi),
+            "3.8|list-windows|-F|#{window_active}|#{n:#{P:#{?@vtabs,,x}}}|z",
+        )
         self.assertEqual(self.run_wrapper("list-panes", path=moshi, TMUX="/s,1,0"), "3.8|list-panes")
 
     def test_moshi_daemon_does_not_list_vtabs_panes(self):

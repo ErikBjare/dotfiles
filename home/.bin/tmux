@@ -78,7 +78,8 @@ done
 [ -z "$cmd" ] && terminal=1
 
 # Moshi (phone client) lists every pane, vtabs sidebars included, and names a
-# window after its first pane, which is the sidebar. Leave them out of its lists.
+# window after its first pane, which is the sidebar. Leave them out of its lists
+# and pane counts.
 # It calls tmux from its moshi-hook daemon, or over ssh with a PATH of its own.
 from_moshi() {
     [ -n "$TMUX" ] && return 1
@@ -90,17 +91,26 @@ from_moshi() {
     esac
     return 1
 }
+panes='#{window_panes}'
 case $cmd in
-    list-panes|lsp)
-        if [ -z "$filtered" ] && from_moshi; then
+    list-panes|lsp|list-windows|lsw)
+        if from_moshi; then
             count=$#
             index=0
             while [ "$index" -lt "$count" ]; do
                 index=$((index + 1))
                 arg=$1
                 shift
+                case $cmd:$arg in
+                    list-windows:*"$panes"*|lsw:*"$panes"*)
+                        arg="${arg%%"$panes"*}#{n:#{P:#{?@vtabs,,x}}}${arg#*"$panes"}" ;;
+                esac
                 set -- "$@" "$arg"
-                [ "$index" -eq "$cmd_index" ] && set -- "$@" -f '#{?@vtabs,0,1}'
+                case $cmd in
+                    list-panes|lsp)
+                        [ "$index" -eq "$cmd_index" ] && [ -z "$filtered" ] &&
+                            set -- "$@" -f '#{?@vtabs,0,1}' ;;
+                esac
             done
         fi
         ;;
