@@ -1141,7 +1141,11 @@ class Registry:
                 res = memo[cur]
                 break
             seen.add(cur)
-            if cur in self.sessions and found is None:
+            ent = live.get(cur)
+            m = meta.get(ent[0]) if ent else None
+            # A session record survives a crash, and its pid can be reused: trust it only while that pid still
+            # runs claude (same check as agent-sessions.py's claude_sessions()).
+            if cur in self.sessions and found is None and m is not None and m.harness == "claude":
                 d = self.sessions[cur]
                 pane = self.pane_by_id(d.get("tmux"))
                 title = (pane or {}).get("title") or d.get("name") or d.get("sessionId", "")[:8]
@@ -1149,8 +1153,6 @@ class Registry:
                 if memo is not None:
                     memo[cur] = res
                 break
-            ent = live.get(cur)
-            m = meta.get(ent[0]) if ent else None
             if found is None and m is not None and m.harness:
                 found = (cur, m)
             if cur in self.panes:
