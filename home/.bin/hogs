@@ -660,6 +660,9 @@ class MacSampler(threading.Thread):
                 cpu = float(r[1])
             except ValueError:
                 cpu = 0.0
+            # top has printed -1e6 and 5e7 % for one sample (2026-12-27); a real process can't exceed all cores.
+            if not 0 <= cpu <= self.ncpu * 110:
+                cpu = 0.0
             th = r[2]
             slash = th.find("/")
             if slash != -1 and pid != 0 and pid != top_pid:
