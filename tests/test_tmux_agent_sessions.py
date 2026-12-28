@@ -11,6 +11,8 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
+import tempfile
 import time
 import types
 import unittest
@@ -63,6 +65,57 @@ class ArgvTests(unittest.TestCase):
             ["claude", "--dangerously-skip-permissions", "--model", "opus", "--resume", SID],
         )
         self.assertEqual(self.a.resume_argv("agy", SID, ["agy", "-i", "hi"]), ["agy", "--resume", SID])
+
+    def test_gptme_resumes_with_the_program_that_ran_it(self):
+        py = "/x/gptme/bin/python3 /home/u/.local/bin/"
+        harness, words = self.a.parse_agent(py + "gptme-tui -n blue-fox --no-confirm -m some/model")
+        self.assertEqual((harness, self.a.argv_session(harness, words)), ("gptme", "blue-fox"))
+        self.assertEqual(self.a.resume_argv(harness, "X", words), ["gptme-tui", "--no-confirm", "--resume", "X"])
+        # In the CLI -n is --non-interactive, and a prompt can hold a -y.
+        harness, words = self.a.parse_agent(py + "gptme run apt install -y foo -n bar")
+        self.assertEqual((harness, self.a.argv_session(harness, words)), ("gptme", None))
+        self.assertEqual(self.a.resume_argv(harness, "X", words), ["gptme", "--resume", "--name", "X"])
+
+    def test_other_gptme_programs_are_not_agents(self):
+        self.assertEqual(self.a.parse_agent("python3 /home/u/.local/bin/gptme-server serve"), (None, []))
+
+
+class GptmeLockTests(unittest.TestCase):
+    """A real process holding .lock files, as gptme does."""
+
+    def setUp(self):
+        self.a = load()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.a.HOME = os.path.realpath(tmp.name)
+        self.logs = Path(self.a.HOME, ".local/share/gptme/logs")
+
+    def hold(self, *names):
+        for n in names:
+            (self.logs / n).mkdir(parents=True)
+            (self.logs / n / ".lock").touch()
+            (self.logs / n / "conversation.jsonl").touch()
+        code = "import sys; f = [open(p) for p in sys.argv[1:]]; print(flush=True); sys.stdin.read()"
+        proc = subprocess.Popen([sys.executable, "-c", code, *(str(self.logs / n / ".lock") for n in names)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(proc.communicate)
+        proc.stdout.readline()
+        return proc.pid
+
+    def test_conversation_started_without_a_name(self):
+        pid = self.hold("subagent-a", "2026-01-01-blue-fox")
+        self.assertEqual(self.a.gptme_session(pid, ["gptme-tui"]), ("2026-01-01-blue-fox", "gptme-lock"))
+
+    def test_the_lock_wins_over_a_name_that_is_not_open(self):
+        pid = self.hold("open")
+        self.assertEqual(self.a.gptme_session(pid, ["gptme-tui", "-n", "other"])[0], "open")
+
+    def test_without_a_lock_the_name_must_exist(self):
+        pid = self.hold()
+        self.assertEqual(self.a.gptme_session(pid, ["gptme-tui", "-n", "gone"]), (None, None))
+        (self.logs / "kept").mkdir(parents=True)
+        (self.logs / "kept/conversation.jsonl").touch()
+        self.assertEqual(self.a.gptme_session(pid, ["gptme-tui", "-n", "kept"]), ("kept", "argv"))
 
 
 class AgentSessionOptionTests(TmuxServerTest):
