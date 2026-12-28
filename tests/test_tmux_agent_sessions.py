@@ -118,6 +118,22 @@ class GptmeLockTests(unittest.TestCase):
         self.assertEqual(self.a.gptme_session(pid, ["gptme-tui", "-n", "kept"]), ("kept", "argv"))
 
 
+class CollectTests(unittest.TestCase):
+    def test_claude_started_by_gptme_is_not_the_panes_session(self):
+        a = load()
+        pane = dict.fromkeys(a.PANE_FIELDS, "")
+        pane.update({"pane_id": "%1", "pane_pid": "1", "pane_current_path": "/parent", "target": "s:0.0",
+                     "@agent-session": "left-by-an-older-agent"})
+        procs = {1: (0, "fish"), 2: (1, "python3 /b/gptme-tui"), 3: (2, "claude hi")}
+        record = {"%1": [{"sessionId": SID, "pid": 3, "cwd": "/child"}]}
+        with mock.patch.object(a, "list_panes", return_value=[pane]), \
+                mock.patch.object(a, "claude_sessions", return_value=record), \
+                mock.patch.object(a, "gptme_session", return_value=("blue-fox", "gptme-lock")) as session:
+            entry, = a.collect(procs)
+        session.assert_called_once_with(2, ["gptme-tui"])
+        self.assertEqual((entry["harness"], entry["session_id"], entry["cwd"]), ("gptme", "blue-fox", "/parent"))
+
+
 class AgentSessionOptionTests(TmuxServerTest):
     def run_hook(self, state, payload):
         env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}

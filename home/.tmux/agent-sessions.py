@@ -343,8 +343,10 @@ def collect(procs=None, previous=None):
         agent = agent_pid(tree, procs)
         harness, words = agent_process(tree, procs)
         # Only a record whose process runs in this pane: the %N it names may
-        # belong to another tmux server.
-        cc = next((c for c in claude.get(p["pane_id"], ()) if c["pid"] in tree), None)
+        # belong to another tmux server. A Claude that gptme started has a
+        # record for this pane too, but isn't the pane's own agent.
+        records = claude.get(p["pane_id"], ()) if harness == "claude" else ()
+        cc = next((c for c in records if c["pid"] in tree), None)
         if harness is None:
             if p["@agent-session"]:
                 entry = died_entry(p, previous, now)
@@ -352,7 +354,7 @@ def collect(procs=None, previous=None):
                     entries.append(entry)
             continue
         sid, source = None, None
-        if harness == "claude" and cc:
+        if cc:
             sid, source = cc["sessionId"], "claude-sessions"
         elif harness == "gptme":  # sets no @agent-session: one here is an older agent's
             sid, source = gptme_session(agent, words)
