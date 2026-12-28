@@ -128,15 +128,35 @@ class Command:
 
     def __init__(self, args):
         self.args = args
-        self.stdin = None  # bytes once we have read or replaced it
+        self.given = None  # the stdin we were given, once read
+        self.stdin = None  # what the real gh gets instead, if we touched stdin
+        self.files = []  # kept open for the real gh
+        self.pipes = {}  # path of a pipe we emptied: (its text, where it is now)
 
     def read(self, path):
+        if path in self.pipes:
+            return self.pipes[path][0]
         if path != "-":
             with open(path, encoding="utf-8", newline="") as f:
-                return f.read()
-        if self.stdin is None:
-            self.stdin = sys.stdin.buffer.read()
-        return self.stdin.decode("utf-8")
+                text = f.read()
+            if not os.path.isfile(path):  # such as <(command): readable only once
+                self.pipes[path] = (text, self.file(text))
+            return text
+        if self.given is None:
+            self.given = self.stdin = sys.stdin.buffer.read()
+        return self.given.decode("utf-8")
+
+    def file(self, text):
+        """A path the real gh can read the text from. Long text doesn't fit in an argument."""
+        f = temporary(text.encode())
+        os.set_inheritable(f.fileno(), True)
+        self.files.append(f)
+        return f"/dev/fd/{f.fileno()}"
+
+    def without_pipes(self, args):
+        for pipe, (_, copy) in self.pipes.items():
+            args = [a[: -len(pipe)] + copy if a.endswith(pipe) else a for a in args]
+        return args
 
     def rewrite(self):
         if self.args[0] == "api":
@@ -172,17 +192,18 @@ class Command:
         if path == "graphql":
             wanted = self.graphql_fields(items)
         elif COMMENT_ENDPOINT.fullmatch(path) and method in (None, "POST", "PATCH", "PUT"):
-            wanted = {"body": tag, "comments[][body]": tag}
+            wanted = {}
         else:
             return None
-        if not wanted:
+        if wanted is None:
             return None
         out = []
         for name, value, original in items:
             if name in ("field", "raw-field") and value is not None:
                 key, eq, text = value.partition("=")
-                if eq and key in wanted:
-                    original = self.field(name, key, text, wanted[key])
+                change = tag if re.fullmatch(r"body|.*\[body\]", key) else wanted.get(key)
+                if eq and change:
+                    original = self.field(name, key, text, change) or original
             elif name == "input" and value is not None:
                 original = self.json_input(value, path == "graphql")
             out += original
@@ -190,24 +211,24 @@ class Command:
 
     def field(self, name, key, text, change):
         if name == "field" and text.startswith("@"):
-            # gh would read this file itself; send the text instead.
-            return ["--raw-field", f"{key}={change(self.read(text[1:]))}"]
+            before = self.read(text[1:])
+            after = change(before)
+            return None if after == before else ["--field", f"{key}=@{self.file(after)}"]
         return [f"--{name}", f"{key}={change(text)}"]
 
     def graphql_fields(self, items):
-        """Which fields hold comment text, and how to tag each."""
+        """How to tag the fields that hold comment text; None if there are none."""
         for name, value, _ in items:
             if name == "input":
-                return {"": tag}  # decided in json_input
+                return {}  # decided in json_input
             if name in ("field", "raw-field") and value and value.startswith("query="):
                 query = value[len("query=") :]
                 if name == "field" and query.startswith("@"):
                     query = self.read(query[1:])
                 if not is_comment_mutation(query):
-                    return {}
-                names = re.findall(r"\bbody\s*:\s*\$(\w+)", query)
-                return {"query": tag_literals, **{n: tag for n in names}}
-        return {}
+                    return None
+                return {"query": tag_literals, **{n: tag for n in body_variables(query)}}
+        return None
 
     def json_input(self, path, graphql):
         text = self.read(path)
@@ -217,14 +238,9 @@ class Command:
             query = data.get("query", "")
             if is_comment_mutation(query):
                 data["query"] = tag_literals(query)
-                variables = data.get("variables") or {}
-                for name in re.findall(r"\bbody\s*:\s*\$(\w+)", query):
-                    if isinstance(variables.get(name), str):
-                        variables[name] = tag(variables[name])
+                tag_values(data.get("variables"), {"body", *body_variables(query)})
         else:
-            for part in [data, *(data.get("comments") or [])]:
-                if isinstance(part.get("body"), str):
-                    part["body"] = tag(part["body"])
+            tag_values(data, {"body"})
         if json.dumps(data) != before:
             self.stdin = json.dumps(data).encode()
             path = "-"
@@ -233,6 +249,23 @@ class Command:
 
 def is_comment_mutation(query):
     return bool(COMMENT_MUTATION.search(query)) and not OTHER_BODY_MUTATION.search(query)
+
+
+def body_variables(query):
+    return re.findall(r"\bbody\s*:\s*\$(\w+)", query)
+
+
+def tag_values(data, keys):
+    """Tag the text under these keys, at any depth."""
+    if isinstance(data, list):
+        for item in data:
+            tag_values(item, keys)
+    elif isinstance(data, dict):
+        for key, value in data.items():
+            if key in keys and isinstance(value, str):
+                data[key] = tag(value)
+            else:
+                tag_values(value, keys)
 
 
 def tag_literals(query):
@@ -298,22 +331,31 @@ def run_by_agent():
     return any(is_agent(command) for command in ancestors()) or in_detached_pane()
 
 
+def temporary(data):
+    f = tempfile.TemporaryFile()
+    f.write(data)
+    f.flush()
+    f.seek(0)
+    return f
+
+
+def become(real, args, stdin):
+    if stdin is not None:
+        with temporary(stdin) as f:
+            os.dup2(f.fileno(), 0)
+    os.execv(real, [real, *args])
+
+
 def main():
     real, args = sys.argv[1], sys.argv[2:]
     command = Command(args)
     try:
         if run_by_agent():
             command.rewrite()
+            become(real, command.without_pipes(command.args), command.stdin)
     except Exception as e:  # posting matters more than the tag
         print(f"gh shim: comment not tagged ({type(e).__name__}: {e})", file=sys.stderr)
-        command.args = args
-    if command.stdin is not None:
-        with tempfile.TemporaryFile() as f:
-            f.write(command.stdin)
-            f.flush()
-            f.seek(0)
-            os.dup2(f.fileno(), 0)
-    os.execv(real, [real, *command.args])
+    become(real, command.without_pipes(args), command.given)
 
 
 if __name__ == "__main__":

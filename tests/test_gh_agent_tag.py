@@ -20,7 +20,11 @@ TAG = "<!-- erbot -->"
 STUB = """#!/usr/bin/env python3
 import json, sys
 stdin = "" if sys.stdin.isatty() else sys.stdin.read()
-print(json.dumps({"args": sys.argv[1:], "stdin": stdin}))
+args = []
+for a in sys.argv[1:]:
+    flag, at, fd = a.partition("/dev/fd/")
+    args.append(flag + open(at + fd, encoding="utf-8").read() if at else a)
+print(json.dumps({"args": args, "stdin": stdin}))
 sys.exit(3 if "fail" in sys.argv else 0)
 """
 
@@ -100,9 +104,36 @@ class ShimTests(unittest.TestCase):
         path = self.home / "b.md"
         path.write_text("@file text")
         args, _ = self.run_gh("api", "repos/o/r/issues/5/comments", "-F", f"body=@{path}")
-        self.assertEqual(args[2:], ["--raw-field", f"body=@file text\n\n{TAG}"])
+        self.assertEqual(args[2:], ["--field", f"body=@@file text\n\n{TAG}"])
         args, _ = self.run_gh("api", "repos/o/r/issues/5/comments", "-F", "body=@-", stdin="in")
-        self.assertEqual(args[2:], ["--raw-field", f"body=in\n\n{TAG}"])
+        self.assertEqual(args[2:], ["--field", f"body=@in\n\n{TAG}"])
+        self.unchanged("api", "repos/o/r/issues/5/comments", "-F", "body=@-", stdin="@codex review")
+
+    def test_process_substitution(self):
+        def run(command):
+            env = {**os.environ, "PATH": self.path, "ERBOT_TAG": "on"}
+            r = subprocess.run(
+                ["bash", "-c", command], env=env, input="", capture_output=True, text=True, timeout=30
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+
+        out = run("gh pr comment 5 --body-file <(printf hi)")
+        self.assertEqual((out["args"][-1], out["stdin"]), ("-", f"hi\n\n{TAG}"))
+        out = run("gh pr comment 5 --body-file <(printf '@codex review')")
+        self.assertEqual(out["args"][-1], "@codex review")
+        out = run("gh api graphql -F query=@<(printf 'query{viewer{login}}') -f b=1")
+        self.assertEqual(out["args"][3], "query=@query{viewer{login}}")
+        out = run("gh api repos/o/r/issues/5/comments --input <(printf 'not json')")
+        self.assertEqual(out["args"][-1], "not json")
+
+    def test_long_body_from_a_file(self):
+        # Valid for GitHub (65,536 characters), too long for one argument on Linux.
+        body = "\u6f22" * 60000
+        path = self.home / "long.md"
+        path.write_text(body, encoding="utf-8")
+        args, _ = self.run_gh("api", "repos/o/r/issues/5/comments", "-F", f"body=@{path}")
+        self.assertEqual(args[3], f"body=@{body}\n\n{TAG}")
 
     def test_rest_json_input(self):
         review = {"event": "COMMENT", "body": "", "comments": [{"path": "a", "body": "nit"}]}
@@ -121,6 +152,17 @@ class ShimTests(unittest.TestCase):
         args, _ = self.run_gh("api", "graphql", "-f", f"query={literal}")
         self.assertIn(f'body:"say \\"hi\\"\\n\\n{TAG}"', args[3])
         self.assertIn('subjectId:"S"', args[3])
+
+    def test_graphql_input_object(self):
+        query = "mutation($input:AddCommentInput!){addComment(input:$input){clientMutationId}}"
+        args, _ = self.run_gh(
+            "api", "graphql", "-f", f"query={query}", "-f", "input[subjectId]=S", "-f", "input[body]=ok"
+        )
+        self.assertEqual(args[4:], ["-f", "input[subjectId]=S", "--raw-field", f"input[body]=ok\n\n{TAG}"])
+        request = {"query": query, "variables": {"input": {"subjectId": "S", "body": "ok"}}}
+        _, stdin = self.run_gh("api", "graphql", "--input", "-", stdin=json.dumps(request))
+        request["variables"]["input"]["body"] = f"ok\n\n{TAG}"
+        self.assertEqual(json.loads(stdin), request)
 
     def test_not_comments(self):
         self.unchanged("pr", "create", "--title", "comment", "--body", "b")
@@ -152,6 +194,24 @@ class ShimTests(unittest.TestCase):
         self.path = f"{link.parent}:{self.path}"
         args, _ = self.run_gh("pr", "comment", "5", "-b", "hi", shim=link)
         self.assertEqual(args[-1], f"--body=hi\n\n{TAG}")
+
+
+class FallbackTests(unittest.TestCase):
+    def test_original_is_posted_if_the_tagged_command_cannot_start(self):
+        calls = []
+
+        def execv(path, argv):
+            calls.append(argv)
+            if len(calls) == 1:
+                raise OSError(7, "Argument list too long")
+
+        argv = ["gh-agent-tag", "/real/gh", "pr", "comment", "5", "-b", "hi"]
+        with mock.patch.object(helper.sys, "argv", argv), mock.patch.object(
+            helper, "run_by_agent", return_value=True
+        ), mock.patch.object(helper.os, "execv", execv), mock.patch.object(helper.sys, "stderr"):
+            helper.main()
+        self.assertEqual(calls[0][-1], f"--body=hi\n\n{TAG}")
+        self.assertEqual(calls[1], ["/real/gh", "pr", "comment", "5", "-b", "hi"])
 
 
 class TagTests(unittest.TestCase):
