@@ -359,7 +359,6 @@ def collect(procs=None, previous=None):
     for pid, (ppid, _) in procs.items():
         children.setdefault(ppid, []).append(pid)
     claude = claude_sessions(procs)
-    gptme_panes = {e.get("pane_id") for e in previous.values() if e.get("harness") == "gptme"}
     entries = []
     for p in list_panes():
         tree = process_tree(int(p["pane_pid"] or 0), children)
@@ -371,10 +370,7 @@ def collect(procs=None, previous=None):
         records = claude.get(p["pane_id"], ()) if harness == "claude" else ()
         cc = next((c for c in records if c["pid"] in tree), None)
         if harness is None:
-            if p["@agent-session"] and p["pane_id"] in gptme_panes:
-                # Set by a Claude that gptme started, and they are both gone.
-                tmux("set-option", "-pu", "-t", p["pane_id"], "@agent-session")
-            elif p["@agent-session"]:
+            if p["@agent-session"]:
                 entry = died_entry(p, previous, now)
                 if entry:
                     entries.append(entry)
@@ -385,8 +381,8 @@ def collect(procs=None, previous=None):
         elif harness == "gptme":
             sid, source = gptme_session(agent, words)
             if p["@agent-session"]:
-                # Not gptme's: an older agent's, or a Claude's that it started.
-                # Forget it, or that one is carried as died once gptme is gone.
+                # An older agent's, that died in this pane before gptme started.
+                # Forget it, or it is carried as died once gptme is gone.
                 tmux("set-option", "-pu", "-t", p["pane_id"], "@agent-session")
         elif p["@agent-session"]:
             sid, source = p["@agent-session"], "pane-option"

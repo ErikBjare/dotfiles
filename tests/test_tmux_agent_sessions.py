@@ -153,16 +153,6 @@ class CollectTests(unittest.TestCase):
         self.assertEqual((entry["harness"], entry["session_id"], entry["cwd"]), ("gptme", "blue-fox", "/parent"))
         self.assertEqual(entry["resume"], ["gptme-tui", "--resume", "blue-fox"])
 
-        # Both killed at once, before a save could clear the option: not a
-        # Claude session that died in this pane.
-        with mock.patch.object(a, "list_panes", return_value=[pane]), \
-                mock.patch.object(a, "claude_sessions", return_value={}), \
-                mock.patch.object(a, "harness_of", return_value="claude"), \
-                mock.patch.object(a, "tmux") as tmux:
-            self.assertEqual(len(a.collect({1: (0, "fish")})), 1)  # without the last map it would look like one
-            self.assertEqual(a.collect({1: (0, "fish")}, {"blue-fox": entry}), [])
-        tmux.assert_called_once_with("set-option", "-pu", "-t", "%1", "@agent-session")
-
     def test_a_non_interactive_gptme_run_is_not_resumed(self):
         a = load()
         tmp = tempfile.TemporaryDirectory()
@@ -199,6 +189,14 @@ class AgentSessionOptionTests(TmuxServerTest):
         self.assertEqual(self.session(), SID)
         self.run_hook("clear", json.dumps({"session_id": SID}))
         self.assertEqual(self.session(), "")
+
+    def test_not_recorded_on_a_pane_where_gptme_runs(self):
+        self.tmux("set", "-p", "-t", self.pane, "@agent-harness", "gptme")
+        self.run_hook("done", json.dumps({"session_id": SID}))
+        self.assertEqual(self.session(), "")
+        self.tmux("set", "-pu", "-t", self.pane, "@agent-harness")  # gptme exited
+        self.run_hook("done", json.dumps({"session_id": SID}))
+        self.assertEqual(self.session(), SID)
 
     def test_agy_root_conversation(self):
         self.run_hook("idle", json.dumps({"conversationId": "c1", "rootConversationId": "c1"}))
