@@ -182,8 +182,20 @@ def parse_agent(argv):
     return None, []
 
 
+def gptme_logs():
+    """Where gptme keeps its conversations, by the rules in its dirs.py."""
+    if os.environ.get("GPTME_LOGS_HOME"):
+        return os.path.expanduser(os.environ["GPTME_LOGS_HOME"])
+    data = os.environ.get("XDG_DATA_HOME", "")
+    if not os.path.isabs(data):
+        data = os.path.join(HOME, ".local/share")
+        if sys.platform == "darwin" and not os.path.exists(os.path.join(data, "gptme")):
+            data = os.path.join(HOME, "Library/Application Support")
+    return os.path.join(data, "gptme/logs")
+
+
 def gptme_log(name):
-    return os.path.join(HOME, ".local/share/gptme/logs", name, "conversation.jsonl")
+    return os.path.join(gptme_logs(), name, "conversation.jsonl")
 
 
 def gptme_one_off(name):
@@ -224,7 +236,7 @@ def gptme_session(pid, words):
     same process and hold theirs too, so those only count when nothing else
     does."""
     named = argv_session("gptme", words)
-    logs = os.path.realpath(os.path.join(HOME, ".local/share/gptme/logs"))
+    logs = os.path.realpath(gptme_logs())
     held = []
     for path in open_files(pid):
         folder, base = os.path.split(path)
@@ -347,6 +359,7 @@ def collect(procs=None, previous=None):
     for pid, (ppid, _) in procs.items():
         children.setdefault(ppid, []).append(pid)
     claude = claude_sessions(procs)
+    gptme_panes = {e.get("pane_id") for e in previous.values() if e.get("harness") == "gptme"}
     entries = []
     for p in list_panes():
         tree = process_tree(int(p["pane_pid"] or 0), children)
@@ -358,7 +371,10 @@ def collect(procs=None, previous=None):
         records = claude.get(p["pane_id"], ()) if harness == "claude" else ()
         cc = next((c for c in records if c["pid"] in tree), None)
         if harness is None:
-            if p["@agent-session"]:
+            if p["@agent-session"] and p["pane_id"] in gptme_panes:
+                # Set by a Claude that gptme started, and they are both gone.
+                tmux("set-option", "-pu", "-t", p["pane_id"], "@agent-session")
+            elif p["@agent-session"]:
                 entry = died_entry(p, previous, now)
                 if entry:
                     entries.append(entry)

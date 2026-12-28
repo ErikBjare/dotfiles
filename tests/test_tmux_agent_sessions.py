@@ -89,6 +89,12 @@ class GptmeLockTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.a.HOME = os.path.realpath(tmp.name)
         self.logs = Path(self.a.HOME, ".local/share/gptme/logs")
+        self.logs.mkdir(parents=True)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("GPTME_LOGS_HOME", "XDG_DATA_HOME"):
+            os.environ.pop(name, None)
 
     def hold(self, *names):
         for n in names:
@@ -101,6 +107,17 @@ class GptmeLockTests(unittest.TestCase):
         self.addCleanup(proc.communicate)
         proc.stdout.readline()
         return proc.pid
+
+    def test_logs_folder_follows_gptme(self):
+        self.assertEqual(self.a.gptme_logs(), str(self.logs))
+        (self.logs).rmdir()
+        self.logs.parent.rmdir()
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertEqual(self.a.gptme_logs(), f"{self.a.HOME}/Library/Application Support/gptme/logs")
+        os.environ["XDG_DATA_HOME"] = "/data"
+        self.assertEqual(self.a.gptme_logs(), "/data/gptme/logs")
+        os.environ["GPTME_LOGS_HOME"] = "/logs"
+        self.assertEqual(self.a.gptme_logs(), "/logs")
 
     def test_conversation_started_without_a_name(self):
         pid = self.hold("subagent-a", "2026-01-01-blue-fox")
@@ -135,6 +152,16 @@ class CollectTests(unittest.TestCase):
         session.assert_called_once_with(2, ["gptme-tui"])
         self.assertEqual((entry["harness"], entry["session_id"], entry["cwd"]), ("gptme", "blue-fox", "/parent"))
         self.assertEqual(entry["resume"], ["gptme-tui", "--resume", "blue-fox"])
+
+        # Both killed at once, before a save could clear the option: not a
+        # Claude session that died in this pane.
+        with mock.patch.object(a, "list_panes", return_value=[pane]), \
+                mock.patch.object(a, "claude_sessions", return_value={}), \
+                mock.patch.object(a, "harness_of", return_value="claude"), \
+                mock.patch.object(a, "tmux") as tmux:
+            self.assertEqual(len(a.collect({1: (0, "fish")})), 1)  # without the last map it would look like one
+            self.assertEqual(a.collect({1: (0, "fish")}, {"blue-fox": entry}), [])
+        tmux.assert_called_once_with("set-option", "-pu", "-t", "%1", "@agent-session")
 
     def test_a_non_interactive_gptme_run_is_not_resumed(self):
         a = load()
