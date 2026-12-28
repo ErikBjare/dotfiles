@@ -273,19 +273,20 @@ def tag_values(data, keys):
 def tag_literals(query):
     """Tag comment text written straight into a GraphQL mutation."""
 
-    def quoted(match):
+    def tagged(match):
+        start, block, quoted = match.groups()
+        if block is not None:
+            body = block.replace('\\"""', '"""')
+            return match[0] if tag(body) == body else f'{start}"""{block}\n\n{TAG}\n"""'
         try:
-            body = json.loads(f'"{match[2]}"', strict=False)
+            body = json.loads(f'"{quoted}"', strict=False)
         except ValueError:
             return match[0]
-        return match[0] if tag(body) == body else f'{match[1]}"{match[2]}\\n\\n{TAG}"'
+        return match[0] if tag(body) == body else f'{start}"{quoted}\\n\\n{TAG}"'
 
-    def block(match):
-        body = match[2].replace('\\"""', '"""')
-        return match[0] if tag(body) == body else f'{match[1]}"""{match[2]}\n\n{TAG}\n"""'
-
-    query = re.sub(r'(\bbody\s*:\s*)"""((?:\\"""|(?!""").)*)"""', block, query, flags=re.S)
-    return re.sub(r'(\bbody\s*:\s*)"(?!"")((?:[^"\\]|\\.)*)"', quoted, query)
+    # One pass, so text inside a block string is never taken for a literal.
+    block, quoted = r'"""((?:\\"""|(?!""").)*)"""', r'"((?:[^"\\]|\\.)*)"'
+    return re.sub(rf"(\bbody\s*:\s*)(?:{block}|{quoted})", tagged, query, flags=re.S)
 
 
 def ancestors():
@@ -313,18 +314,20 @@ def is_agent(command):
 
 def in_detached_pane():
     """In a tmux pane that no client shows, where only an agent can be typing."""
-    pane = os.environ.get("TMUX_PANE")
-    if not pane:
+    if not os.environ.get("TMUX"):
         return False
+
+    def output(*command):
+        return subprocess.run(command, capture_output=True, text=True, timeout=5).stdout
+
     try:
-        out = subprocess.run(
-            ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{session_attached}"],
-            capture_output=True, text=True, timeout=5,
-        ).stdout  # fmt: skip
+        # Not TMUX_PANE: a terminal opened from a pane inherits that too.
+        tty = "/dev/" + output("ps", "-o", "tty=", "-p", str(os.getpid())).strip()
+        panes = output("tmux", "list-panes", "-a", "-F", "#{pane_tty} #{session_attached}")
     except (OSError, subprocess.SubprocessError):
         return False
     # A window can be in several sessions, so the pane can be listed more than once.
-    attached = [line.split()[1] for line in out.splitlines() if line.split()[0] == pane]
+    attached = [n for name, n in (line.split() for line in panes.splitlines()) if name == tty]
     return bool(attached) and all(n == "0" for n in attached)
 
 

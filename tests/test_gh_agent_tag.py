@@ -156,9 +156,9 @@ class ShimTests(unittest.TestCase):
         args, _ = self.run_gh("api", "graphql", "-f", f"query={literal}")
         self.assertIn(f'body:"say \\"hi\\"\\n\\n{TAG}"', args[3])
         self.assertIn('subjectId:"S"', args[3])
-        text = 'mutation{addComment(input:{subjectId:"S",body:"""say "hi"\nthere"""}){clientMutationId}}'
+        text = 'mutation{addComment(input:{subjectId:"S",body:"""set body: "hi"\nthere"""}){clientMutationId}}'
         args, _ = self.run_gh("api", "graphql", "-f", f"query={text}")
-        self.assertIn(f'body:"""say "hi"\nthere\n\n{TAG}\n"""}})', args[3])
+        self.assertIn(f'body:"""set body: "hi"\nthere\n\n{TAG}\n"""}})', args[3])
 
     def test_graphql_input_object(self):
         query = "mutation($input:AddCommentInput!){addComment(input:$input){clientMutationId}}"
@@ -267,15 +267,19 @@ class AgentTests(unittest.TestCase):
             self.assertFalse(helper.is_agent(command), command)
 
     def run_by_agent(self, tty, above, panes=None):
-        env = {k: v for k, v in os.environ.items() if k not in ("ERBOT_TAG", "TMUX_PANE")}
+        env = {k: v for k, v in os.environ.items() if k not in ("ERBOT_TAG", "TMUX")}
         if panes is not None:
-            env["TMUX_PANE"] = "%5"
-        listed = subprocess.CompletedProcess([], 0, stdout=panes or "")
+            env["TMUX"] = "/tmp/tmux/default,1,0"
+
+        def run(command, **_):
+            out = "ttys005\n" if command[0] == "ps" else panes
+            return subprocess.CompletedProcess(command, 0, stdout=out)
+
         opened = {"return_value": os.open(os.devnull, os.O_RDWR)} if tty else {"side_effect": OSError}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
             helper, "ancestors", return_value=above
         ), mock.patch.object(helper.os, "open", **opened), mock.patch.object(
-            helper.subprocess, "run", return_value=listed
+            helper.subprocess, "run", run
         ):
             return helper.run_by_agent()
 
@@ -286,9 +290,11 @@ class AgentTests(unittest.TestCase):
 
     def test_tmux_pane_nobody_sees(self):
         above = ["-fish", "tmux new"]
-        self.assertTrue(self.run_by_agent(True, above, "%4 1\n%5 0\n"))
-        self.assertFalse(self.run_by_agent(True, above, "%4 0\n%5 1\n"))
-        self.assertFalse(self.run_by_agent(True, above, "%5 0\n%5 2\n"))
+        self.assertTrue(self.run_by_agent(True, above, "/dev/ttys004 1\n/dev/ttys005 0\n"))
+        self.assertFalse(self.run_by_agent(True, above, "/dev/ttys004 0\n/dev/ttys005 1\n"))
+        self.assertFalse(self.run_by_agent(True, above, "/dev/ttys005 0\n/dev/ttys005 2\n"))
+        # A terminal window started from a pane that has since been detached.
+        self.assertFalse(self.run_by_agent(True, above, "/dev/ttys004 0\n"))
         self.assertFalse(self.run_by_agent(True, above, ""))
 
     def test_ancestors_reach_this_process(self):
