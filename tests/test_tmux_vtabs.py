@@ -2643,7 +2643,11 @@ class SessionSearchTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
-class ServerTests(unittest.TestCase):
+class ServerCase(unittest.TestCase):
+    """A tmux server of its own with vtabs loaded."""
+
+    extra_env = {}
+
     def setUp(self):
         # A stuck test must fail loudly, not stall the suite (and CI) for good.
         faulthandler.dump_traceback_later(120, exit=True)
@@ -2659,6 +2663,7 @@ class ServerTests(unittest.TestCase):
             "XDG_CACHE_HOME": self.tmp,
             "XDG_CONFIG_HOME": self.tmp,
             "AW_URL": "http://127.0.0.1:9",
+            **self.extra_env,
         })
         env = unittest.mock.patch.dict(os.environ, clean_env, clear=True)
         env.start()
@@ -2706,6 +2711,8 @@ class ServerTests(unittest.TestCase):
     def sidebar(self, target="main:1"):
         return next(p[0] for p in self.panes(target) if p[1] == "side")
 
+
+class ServerTests(ServerCase):
     def test_toggle_adds_and_removes_sidebars_without_stealing_focus(self):
         self.vtabs("toggle")
         for window in ("main:1", "main:2"):
@@ -3038,18 +3045,21 @@ class ServerTests(unittest.TestCase):
         self.wait_for(lambda: "3 " in self.tmux("capture-pane", "-p", "-t", side), timeout=8)
         self.assertEqual(self.sidebar("main:1"), side)  # same sidebar pane survived
 
+
+class NoShimServerTests(ServerCase):
+    # Set before the server starts: vtabs.conf runs `ensure` in the background
+    # at startup, which would otherwise compile the shim if it got to run late.
+    extra_env = {"VTABS_NO_SHIM": "1"}
+
     def test_python_fallback_client_without_c_shim(self):
-        self.tmux("set-environment", "-g", "VTABS_NO_SHIM", "1")
-        self.tmux("set-environment", "-t", "main", "VTABS_NO_SHIM", "1")
-        with patch.dict(os.environ, {"VTABS_NO_SHIM": "1"}):
-            self.vtabs("toggle")
-            side = self.sidebar()
-            self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
-            # Load-bearing check: neither ensure() nor render() compiled the C shim.
-            self.assertEqual(list(Path(self.tmp, "tmux-vtabs").glob("vtabs-pane-*")), [])
-            self.assertIn(" render", self.tmux("display", "-p", "-t", side, "#{pane_start_command}"))
-            self.vtabs("toggle")
-            self.wait_for(lambda: [p[1] for p in self.panes()] == ["main"])
+        self.vtabs("toggle")
+        side = self.sidebar()
+        self.wait_for(lambda: "▾ main" in self.tmux("capture-pane", "-p", "-t", side))
+        # Load-bearing check: neither ensure() nor render() compiled the C shim.
+        self.assertEqual(list(Path(self.tmp, "tmux-vtabs").glob("vtabs-pane-*")), [])
+        self.assertIn(" render", self.tmux("display", "-p", "-t", side, "#{pane_start_command}"))
+        self.vtabs("toggle")
+        self.wait_for(lambda: [p[1] for p in self.panes()] == ["main"])
 
 
 class StabilityAndPerfTests(unittest.TestCase):

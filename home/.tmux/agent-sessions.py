@@ -3,7 +3,7 @@
 tmux-resurrect save, and a helper that resumes them after a restore.
 
 resurrect brings agent panes back as shells with their old screen contents
-(claude/agy/codex are deliberately not in @resurrect-processes: relaunching
+(claude/agy/codex/gptme are deliberately not in @resurrect-processes: relaunching
 the saved command line would start new sessions with the first prompt). This
 records each pane's session id so they can be resumed instead.
 
@@ -17,13 +17,15 @@ live processes only), the pane option @agent-session (set by
 ~/.claude/scripts/tmux-agent-status.sh from the hook input: Claude/Codex
 session_id, agy root conversationId), @agent-title-conv (agy, agy-title.py),
 and the agent's own argv (`codex resume <id>`, `agy --resume <id>`).
-gptme panes are not covered: its OSC 7501 report carries no conversation id.
+gptme and gptme-tui keep the .lock file in their conversation's folder open, so
+the process itself says which one it runs, also when it was started without a
+name. After /fork the lock stays on the original, which is then what's resumed.
 
 A pane whose agent died without exiting (OOM, kill -9) keeps @agent-session,
 since only a clean exit's SessionEnd hook clears it, so later saves still list
 that session, marked "died", for a day. That needs SessionEnd: Claude Code and
-Codex have it; agy does not, so a dead agy pane can't be told from a closed one
-and is not carried.
+Codex have it; agy and gptme do not, so a dead pane of theirs can't be told from
+a closed one and is not carried.
 
 Which save to resume from: by default, within a day of tmux starting, the
 newest map saved before this tmux server started (after a crash, reboot or
@@ -44,12 +46,15 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 
 HOME = os.path.expanduser("~")
-HARNESSES = ("claude", "agy", "codex")
+HARNESSES = ("claude", "agy", "codex", "gptme")
+# Programs that go by another name than their harness.
+PROGRAMS = {**{h: h for h in HARNESSES}, "gptme-tui": "gptme"}
 INTERPRETER = re.compile(r"node(\d+)?|bun|deno|tsx|python3?(\.\d+)?")
 SHELLS = {"zsh", "fish", "bash", "sh", "-zsh", "-fish", "-bash", "-sh"}
 RESTORE_WINDOW = 24 * 3600  # seconds after tmux starts that a restore is resumable
@@ -146,27 +151,101 @@ def process_tree(root, children):
 
 
 def agent_process(tree, procs):
-    """The first claude/agy/codex process in the pane's tree: (harness, argv)."""
-    for pid in tree:
-        argv = procs.get(pid, (0, ""))[1]
-        try:
-            words = shlex.split(argv)
-        except ValueError:
-            words = argv.split()
-        if words:
-            name = os.path.basename(words[0])
-            if name in HARNESSES:
-                return name, words
-            # Under an interpreter (an npm install: node …/bin/codex), the
-            # agent is its script; argv from there on is the agent's.
-            if INTERPRETER.fullmatch(name.lower()):
-                for i, arg in enumerate(words[1:], 1):
-                    if not arg.startswith("-"):
-                        script = re.sub(r"\.(m?js|cjs|ts)$", "", os.path.basename(arg))
-                        if script in HARNESSES:
-                            return script, [script, *words[i + 1:]]
-                        break
+    """The first agent process in the pane's tree: (harness, argv)."""
+    pid = agent_pid(tree, procs)
+    return parse_agent(procs[pid][1]) if pid else (None, [])
+
+
+def agent_pid(tree, procs):
+    return next((p for p in tree if p in procs and parse_agent(procs[p][1])[0]), None)
+
+
+def parse_agent(argv):
+    """(harness, argv from the agent's own name on) of a command line."""
+    try:
+        words = shlex.split(argv)
+    except ValueError:
+        words = argv.split()
+    if words:
+        name = os.path.basename(words[0])
+        if name in PROGRAMS:
+            return PROGRAMS[name], [name, *words[1:]]
+        # Under an interpreter (an npm install: node …/bin/codex), the
+        # agent is its script; argv from there on is the agent's.
+        if INTERPRETER.fullmatch(name.lower()):
+            for i, arg in enumerate(words[1:], 1):
+                if not arg.startswith("-"):
+                    script = re.sub(r"\.(m?js|cjs|ts)$", "", os.path.basename(arg))
+                    if script in PROGRAMS:
+                        return PROGRAMS[script], [script, *words[i + 1:]]
+                    break
     return None, []
+
+
+def gptme_logs():
+    """Where gptme keeps its conversations, by the rules in its dirs.py."""
+    if os.environ.get("GPTME_LOGS_HOME"):
+        return os.path.expanduser(os.environ["GPTME_LOGS_HOME"])
+    data = os.environ.get("XDG_DATA_HOME", "")
+    if not os.path.isabs(data):
+        data = os.path.join(HOME, ".local/share")
+        if sys.platform == "darwin" and not os.path.exists(os.path.join(data, "gptme")):
+            data = os.path.join(HOME, "Library/Application Support")
+    return os.path.join(data, "gptme/logs")
+
+
+def gptme_log(name):
+    return os.path.join(gptme_logs(), name, "conversation.jsonl")
+
+
+def gptme_one_off(name):
+    """Was it a non-interactive run (gptme -n)? gptme saves that with the
+    conversation; in argv, a -n could just as well come from the prompt."""
+    try:
+        with open(os.path.join(os.path.dirname(gptme_log(name)), "config.toml")) as f:
+            return re.search(r"^interactive = false$", f.read(), re.M) is not None
+    except OSError:
+        return False
+
+
+def open_files(pid):
+    """Paths a process has open, in the order of their descriptors."""
+    if os.path.isdir("/proc/self/fd"):
+        paths = []
+        try:
+            for fd in sorted(os.listdir(f"/proc/{pid}/fd"), key=int):
+                try:
+                    paths.append(os.readlink(f"/proc/{pid}/fd/{fd}"))
+                except OSError:  # closed meanwhile
+                    pass
+        except OSError:
+            pass
+        return paths
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    try:
+        out = subprocess.run([lsof, "-nPw", "-a", "-p", str(pid), "-Fn"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [line[1:] for line in out.splitlines() if line.startswith("n")]
+
+
+def gptme_session(pid, words):
+    """The conversation a gptme process has open: (name, source).
+    It holds <conversation>/.lock as long as it runs. Subagents run inside the
+    same process and hold theirs too, so those only count when nothing else
+    does."""
+    named = argv_session("gptme", words)
+    logs = os.path.realpath(gptme_logs())
+    held = []
+    for path in open_files(pid):
+        folder, base = os.path.split(path)
+        if base == ".lock" and os.path.dirname(folder) == logs:
+            held.append(os.path.basename(folder))
+    held = [n for n in held if not n.startswith("subagent-")] or held
+    if held:
+        return (named if named in held else held[0]), "gptme-lock"
+    return (named, "argv") if named and os.path.exists(gptme_log(named)) else (None, None)
 
 
 def flag_value(words, *names):
@@ -209,6 +288,15 @@ def resume_argv(harness, sid, words):
         if model:
             cmd += ["--model", model]
         return cmd + ["--resume", sid]
+    if harness == "gptme":
+        # The model is saved with the conversation, and /model may have changed
+        # it since the start, so the one in argv is left out. Only the long
+        # --no-confirm counts: a "-y" can come from the prompt, whose quotes
+        # ps drops, and gptme saves its own with the conversation.
+        tui = words[:1] == ["gptme-tui"]
+        cmd = ["gptme-tui"] if tui else ["gptme"]
+        cmd += [f for f in ("--no-confirm", "--inline") if tui and f in words]
+        return cmd + (["--resume", sid] if tui else ["--resume", "--name", sid])
     return []
 
 
@@ -220,6 +308,11 @@ def argv_session(harness, words):
         return flag_value(words, "--resume", "--conversation", "-r")
     if harness == "claude":
         return flag_value(words, "--resume", "-r", "--session-id")
+    if harness == "gptme":
+        # -n names the conversation in the TUI, but means non-interactive in
+        # the CLI, where --resume takes no name either.
+        tui = words[:1] == ["gptme-tui"]
+        return flag_value(words, "--name", *(("-n", "--resume", "-r") if tui else ()))
     return None
 
 
@@ -269,10 +362,13 @@ def collect(procs=None, previous=None):
     entries = []
     for p in list_panes():
         tree = process_tree(int(p["pane_pid"] or 0), children)
+        agent = agent_pid(tree, procs)
         harness, words = agent_process(tree, procs)
         # Only a record whose process runs in this pane: the %N it names may
-        # belong to another tmux server.
-        cc = next((c for c in claude.get(p["pane_id"], ()) if c["pid"] in tree), None)
+        # belong to another tmux server. A Claude that gptme started has a
+        # record for this pane too, but isn't the pane's own agent.
+        records = claude.get(p["pane_id"], ()) if harness == "claude" else ()
+        cc = next((c for c in records if c["pid"] in tree), None)
         if harness is None:
             if p["@agent-session"]:
                 entry = died_entry(p, previous, now)
@@ -280,8 +376,14 @@ def collect(procs=None, previous=None):
                     entries.append(entry)
             continue
         sid, source = None, None
-        if harness == "claude" and cc:
+        if cc:
             sid, source = cc["sessionId"], "claude-sessions"
+        elif harness == "gptme":
+            sid, source = gptme_session(agent, words)
+            if p["@agent-session"]:
+                # An older agent's, that died in this pane before gptme started.
+                # Forget it, or it is carried as died once gptme is gone.
+                tmux("set-option", "-pu", "-t", p["pane_id"], "@agent-session")
         elif p["@agent-session"]:
             sid, source = p["@agent-session"], "pane-option"
         elif harness == "agy" and p["@agent-title-conv"]:
@@ -289,6 +391,7 @@ def collect(procs=None, previous=None):
         else:
             sid = argv_session(harness, words)
             source = "argv" if sid else None
+        one_off = harness == "gptme" and sid and gptme_one_off(sid)
         entries.append({
             "target": p["target"],
             "pane_id": p["pane_id"],
@@ -300,7 +403,7 @@ def collect(procs=None, previous=None):
             "title": p["pane_title"],
             # Claude files a transcript under the directory it started in.
             "cwd": (cc or {}).get("cwd") or p["pane_current_path"],
-            "resume": resume_argv(harness, sid, words) if sid else [],
+            "resume": resume_argv(harness, sid, words) if sid and not one_off else [],
         })
     return entries
 
@@ -419,6 +522,8 @@ def read_map(path):
 
 
 def transcript_exists(harness, sid):
+    if harness == "gptme":
+        return os.path.exists(gptme_log(sid))
     if harness == "claude":
         pattern = os.path.join(HOME, ".claude/projects/*", f"{sid}.jsonl")
     elif harness == "codex":
@@ -441,7 +546,9 @@ def running_now():
     # Anywhere else, e.g. in another tmux server: agents with the id in argv.
     for pid in procs:
         harness, words = agent_process([pid], procs)
-        if harness:
+        if harness == "gptme":
+            ids.add(gptme_session(pid, words)[0])
+        elif harness:
             ids.add(argv_session(harness, words))
     ids |= other_servers_sessions()
     ids.discard(None)
@@ -506,8 +613,10 @@ def blocker(e, live, occupied, panes):
     """Why entry `e` can't be resumed into pane e["dest"] now, or None."""
     sid, harness = e.get("session_id"), e.get("harness")
     pane = panes.get(e["dest"])
-    if not sid or not e.get("resume"):
+    if not sid:
         return "no session id recorded"
+    if not e.get("resume"):
+        return "one-off run"
     if sid in live:
         return "already running"
     if not transcript_exists(harness, sid):
@@ -542,7 +651,8 @@ def cmd_resume(args):
     todo = [e for e, why in plan if why is None]
     for e, why in plan:
         mark = "resume" if why is None else f"skip: {why}"
-        sid = (e.get("session_id") or "-")[:8]
+        # gptme names start with the date: show what tells them apart.
+        sid = re.sub(r"^\d{4}-\d\d-\d\d-", "", e.get("session_id") or "-")[:8]
         print(f"{e['target']:<16} {e['harness']:<6} {sid:<8} {e.get('state') or '-':<8} "
               f"{(e.get('title') or '')[:44]:<44} {mark}")
     print(f"{len(todo)} to resume, {len(plan) - len(todo)} skipped")

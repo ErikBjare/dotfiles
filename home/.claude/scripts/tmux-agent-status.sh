@@ -59,12 +59,14 @@ set -- "$state"
 # restores agent panes as shells; tmux-resume-agents resumes them). Claude
 # Code and Codex send session_id, agy its root conversationId. Set at session
 # start and each turn's end, not on every tool call; a /clear or resume
-# brings a new id with its SessionStart.
+# brings a new id with its SessionStart. Not in a pane where gptme runs
+# (@agent-harness, unset when it exits): an agent it started isn't the pane's.
 case "$1" in
 idle | done | waiting | blocked)
     sid=$(json_field session_id)
     [ -n "$sid" ] || sid=${root:-$conv}
-    [ -n "$sid" ] && tmux set-option -p -t "$TMUX_PANE" @agent-session "$sid" 2>/dev/null ;;
+    [ -n "$sid" ] && [ "$(tmux display-message -p -t "$TMUX_PANE" '#{@agent-harness}' 2>/dev/null)" != gptme ] &&
+        tmux set-option -p -t "$TMUX_PANE" @agent-session "$sid" 2>/dev/null ;;
 esac
 
 # @agent-state-since: epoch of the last state *change*, kept across repeats
