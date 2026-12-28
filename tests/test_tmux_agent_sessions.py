@@ -128,8 +128,10 @@ class CollectTests(unittest.TestCase):
         record = {"%1": [{"sessionId": SID, "pid": 3, "cwd": "/child"}]}
         with mock.patch.object(a, "list_panes", return_value=[pane]), \
                 mock.patch.object(a, "claude_sessions", return_value=record), \
-                mock.patch.object(a, "gptme_session", return_value=("blue-fox", "gptme-lock")) as session:
+                mock.patch.object(a, "gptme_session", return_value=("blue-fox", "gptme-lock")) as session, \
+                mock.patch.object(a, "tmux") as tmux:
             entry, = a.collect(procs)
+        tmux.assert_called_once_with("set-option", "-pu", "-t", "%1", "@agent-session")
         session.assert_called_once_with(2, ["gptme-tui"])
         self.assertEqual((entry["harness"], entry["session_id"], entry["cwd"]), ("gptme", "blue-fox", "/parent"))
         self.assertEqual(entry["resume"], ["gptme-tui", "--resume", "blue-fox"])

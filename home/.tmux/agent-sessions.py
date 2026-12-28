@@ -366,8 +366,12 @@ def collect(procs=None, previous=None):
         sid, source = None, None
         if cc:
             sid, source = cc["sessionId"], "claude-sessions"
-        elif harness == "gptme":  # sets no @agent-session: one here is an older agent's
+        elif harness == "gptme":
             sid, source = gptme_session(agent, words)
+            if p["@agent-session"]:
+                # Not gptme's: an older agent's, or a Claude's that it started.
+                # Forget it, or that one is carried as died once gptme is gone.
+                tmux("set-option", "-pu", "-t", p["pane_id"], "@agent-session")
         elif p["@agent-session"]:
             sid, source = p["@agent-session"], "pane-option"
         elif harness == "agy" and p["@agent-title-conv"]:
