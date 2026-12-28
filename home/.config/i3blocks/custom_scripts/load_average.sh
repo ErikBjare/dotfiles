@@ -3,19 +3,11 @@
 # Get the load averages
 read one five fifteen rest < /proc/loadavg
 
-# Function to get color based on load
+# The limits of ~/.tmux/status-load.sh and SketchyBar's load.sh:
+# from half the cores on yellow, from all of them on red.
 get_load_color() {
-    local load=$1
-    local cores=$(nproc)
-    local threshold=$(echo "$cores * 0.7" | bc)
-
-    if (( $(echo "$load > $threshold" | bc -l) )); then
-        echo "#FF0000"  # High load (Red)
-    elif (( $(echo "$load > $cores * 0.5" | bc -l) )); then
-        echo "#FFFF00"  # Medium load (Yellow)
-    else
-        echo "#00FF00"  # Low load (Green)
-    fi
+    awk -v l="$1" -v n="$(nproc)" \
+        'BEGIN { print (l >= n) ? "#FF0000" : (l >= n / 2) ? "#FFFF00" : "#00FF00" }'
 }
 
 # Get color based on 1-minute load average

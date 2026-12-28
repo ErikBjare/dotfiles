@@ -40,16 +40,19 @@ get_ethernet_info() {
     echo "#FFFFFF"
 }
 
-# Check for active network interfaces
-wifi_interface=$(ip link | awk '/state UP/ && /wl/ {print $2}' | sed 's/://')
-ethernet_interface=$(ip link | awk '/state UP/ && /en/ {print $2}' | sed 's/://')
+# The connection in use: the interface of the default route with the lowest
+# metric. Wi-Fi can be up beside a cable (or a bridge on it) that carries the traffic.
+interface=$(ip route show default | awk '{
+    metric = 0; dev = ""
+    for (i = 1; i < NF; i++) { if ($i == "metric") metric = $(i + 1); if ($i == "dev") dev = $(i + 1) }
+    if (best == "" || metric < lowest) { best = dev; lowest = metric }
+} END { print best }')
 
-if [ -n "$wifi_interface" ]; then
-    get_wifi_info "$wifi_interface"
-elif [ -n "$ethernet_interface" ]; then
-    get_ethernet_info "$ethernet_interface"
-else
-    echo "🌐 down"
-    echo "🌐 down"
-    echo "#FF0000"
-fi
+case "$interface" in
+    "")
+        echo "🌐 down"
+        echo "🌐 down"
+        echo "#FF0000" ;;
+    wl*) get_wifi_info "$interface" ;;
+    *) get_ethernet_info "$interface" ;;
+esac
