@@ -132,6 +132,25 @@ class CollectTests(unittest.TestCase):
             entry, = a.collect(procs)
         session.assert_called_once_with(2, ["gptme-tui"])
         self.assertEqual((entry["harness"], entry["session_id"], entry["cwd"]), ("gptme", "blue-fox", "/parent"))
+        self.assertEqual(entry["resume"], ["gptme-tui", "--resume", "blue-fox"])
+
+    def test_a_non_interactive_gptme_run_is_not_resumed(self):
+        a = load()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        a.HOME = tmp.name
+        folder = Path(a.gptme_log("job")).parent
+        folder.mkdir(parents=True)
+        pane = {**dict.fromkeys(a.PANE_FIELDS, ""), "pane_id": "%1", "pane_pid": "1", "target": "s:0.0"}
+        procs = {1: (0, "fish"), 2: (1, "python3 /b/gptme -n do it")}
+        for flag, resume in (("false", []), ("true", ["gptme", "--resume", "--name", "job"])):
+            (folder / "config.toml").write_text(f"[chat]\ninteractive = {flag}\n")
+            with mock.patch.object(a, "list_panes", return_value=[pane]), \
+                    mock.patch.object(a, "claude_sessions", return_value={}), \
+                    mock.patch.object(a, "gptme_session", return_value=("job", "gptme-lock")):
+                entry, = a.collect(procs)
+            self.assertEqual(entry["resume"], resume)
+        self.assertEqual(a.blocker({**entry, "resume": [], "dest": "%1"}, set(), set(), {}), "one-off run")
 
 
 class AgentSessionOptionTests(TmuxServerTest):

@@ -186,6 +186,16 @@ def gptme_log(name):
     return os.path.join(HOME, ".local/share/gptme/logs", name, "conversation.jsonl")
 
 
+def gptme_one_off(name):
+    """Was it a non-interactive run (gptme -n)? gptme saves that with the
+    conversation; in argv, a -n could just as well come from the prompt."""
+    try:
+        with open(os.path.join(os.path.dirname(gptme_log(name)), "config.toml")) as f:
+            return re.search(r"^interactive = false$", f.read(), re.M) is not None
+    except OSError:
+        return False
+
+
 def open_files(pid):
     """Paths a process has open, in the order of their descriptors."""
     if os.path.isdir("/proc/self/fd"):
@@ -365,6 +375,7 @@ def collect(procs=None, previous=None):
         else:
             sid = argv_session(harness, words)
             source = "argv" if sid else None
+        one_off = harness == "gptme" and sid and gptme_one_off(sid)
         entries.append({
             "target": p["target"],
             "pane_id": p["pane_id"],
@@ -376,7 +387,7 @@ def collect(procs=None, previous=None):
             "title": p["pane_title"],
             # Claude files a transcript under the directory it started in.
             "cwd": (cc or {}).get("cwd") or p["pane_current_path"],
-            "resume": resume_argv(harness, sid, words) if sid else [],
+            "resume": resume_argv(harness, sid, words) if sid and not one_off else [],
         })
     return entries
 
@@ -586,8 +597,10 @@ def blocker(e, live, occupied, panes):
     """Why entry `e` can't be resumed into pane e["dest"] now, or None."""
     sid, harness = e.get("session_id"), e.get("harness")
     pane = panes.get(e["dest"])
-    if not sid or not e.get("resume"):
+    if not sid:
         return "no session id recorded"
+    if not e.get("resume"):
+        return "one-off run"
     if sid in live:
         return "already running"
     if not transcript_exists(harness, sid):
