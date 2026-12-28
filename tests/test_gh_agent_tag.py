@@ -159,6 +159,9 @@ class TagTests(unittest.TestCase):
         for body in (
             "@codex review",
             "@dependabot squash and merge\n",
+            "@dependabot ignore this major version",
+            "@coderabbitai full review",
+            "/gemini review",
             "@greptileai review\n\n<!-- greptile-helper head-sha: abc -->",
             f"done\n\n{TAG}",
             f"done\r\n\r\n{TAG}\r\n",
@@ -170,6 +173,9 @@ class TagTests(unittest.TestCase):
         for body in (
             "@TimeToBuildBob review",
             "@codex review\n\nMind the parser.",
+            "@coderabbitai this is intentional; the fallback covers it",
+            "@codex review found this, but the lock already covers it.",
+            "/tmp is wiped on boot so this is fine",
             f"The shim adds `{TAG}` to comments.",
         ):
             self.assertEqual(helper.tag(body), f"{body}\n\n{TAG}")
@@ -193,12 +199,17 @@ class AgentTests(unittest.TestCase):
         for command in ("-fish", "tmux -f claude", "vim codex", "python3 x.py", "ssh claude", ""):
             self.assertFalse(helper.is_agent(command), command)
 
-    def run_by_agent(self, tty, above):
-        env = {k: v for k, v in os.environ.items() if k != "ERBOT_TAG"}
+    def run_by_agent(self, tty, above, panes=None):
+        env = {k: v for k, v in os.environ.items() if k not in ("ERBOT_TAG", "TMUX_PANE")}
+        if panes is not None:
+            env["TMUX_PANE"] = "%5"
+        listed = subprocess.CompletedProcess([], 0, stdout=panes or "")
         opened = {"return_value": os.open(os.devnull, os.O_RDWR)} if tty else {"side_effect": OSError}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
             helper, "ancestors", return_value=above
-        ), mock.patch.object(helper.os, "open", **opened):
+        ), mock.patch.object(helper.os, "open", **opened), mock.patch.object(
+            helper.subprocess, "run", return_value=listed
+        ):
             return helper.run_by_agent()
 
     def test_person_or_agent(self):
@@ -206,10 +217,18 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(self.run_by_agent(True, ["bash -lc x", "codex"]))
         self.assertTrue(self.run_by_agent(False, ["-fish"]))
 
+    def test_tmux_pane_nobody_sees(self):
+        above = ["-fish", "tmux new"]
+        self.assertTrue(self.run_by_agent(True, above, "%4 1\n%5 0\n"))
+        self.assertFalse(self.run_by_agent(True, above, "%4 0\n%5 1\n"))
+        self.assertFalse(self.run_by_agent(True, above, "%5 0\n%5 2\n"))
+        self.assertFalse(self.run_by_agent(True, above, ""))
+
     def test_ancestors_reach_this_process(self):
         script = (
-            "from importlib.machinery import SourceFileLoader as L; "
-            f"h = L('h', {str(BIN / 'gh-agent-tag')!r}).load_module(); print(list(h.ancestors()))"
+            "import types; from importlib.machinery import SourceFileLoader as L; "
+            f"m = types.ModuleType('h'); L('h', {str(BIN / 'gh-agent-tag')!r}).exec_module(m); "
+            "print(list(m.ancestors()))"
         )
         parent = ["bash", "-c", '"$0" -c "$1"; true', "python3", script]
         r = subprocess.run(parent, capture_output=True, text=True)

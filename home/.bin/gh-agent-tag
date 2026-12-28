@@ -9,7 +9,8 @@ and `gh api` calls (REST and GraphQL) that write comments or reviews. Titles and
 bodies of issues and PRs are left alone.
 
 Not tagged:
-- commands typed by a person: they have a terminal and no agent above them;
+- commands typed by a person: they have a terminal somebody is looking at, and
+  no agent above them;
 - bare commands to other bots (`@codex review`, `@dependabot rebase`): some
   readers only recognise those when nothing follows them;
 - bodies that already carry the tag.
@@ -28,7 +29,11 @@ TAG = "<!-- erbot -->"
 TAG_LINE = re.compile(r"^[ \t]*<!-- erbot -->[ \t\r]*$", re.M)
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 BOT_COMMAND = re.compile(
-    r"(@(dependabot|codex|greptileai|coderabbitai|copilot|mergify)\b|/\w)[^\n]*", re.I
+    r"@(dependabot|codex|greptileai|coderabbitai|copilot|mergify)[ \t]+"
+    r"(full |re-?)?(review|rebase|recreate|refresh|queue|squash|merge|cancel|close|reopen"
+    r"|ignore|unignore|show|pause|resume|resolve|summary|help)([ \t]+[\w@/.-]+){0,4}"
+    r"|/[a-z-]+([ \t]+[a-z-]+)?",
+    re.I,
 )
 AGENT = re.compile(r"(claude|codex|agy|gptme|opencode|cursor-agent|copilot|gemini|grok)([-.].*)?")
 INTERPRETER = re.compile(r"(python|node|bun|deno|uv)[\d.]*", re.I)
@@ -266,6 +271,23 @@ def is_agent(command):
     return any(AGENT.fullmatch(w) for w in words)
 
 
+def in_detached_pane():
+    """In a tmux pane that no client shows, where only an agent can be typing."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        return False
+    try:
+        out = subprocess.run(
+            ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{session_attached}"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # A window can be in several sessions, so the pane can be listed more than once.
+    attached = [line.split()[1] for line in out.splitlines() if line.split()[0] == pane]
+    return bool(attached) and all(n == "0" for n in attached)
+
+
 def run_by_agent():
     if os.environ.get("ERBOT_TAG") == "on":
         return True
@@ -273,7 +295,7 @@ def run_by_agent():
         os.close(os.open("/dev/tty", os.O_RDWR))
     except OSError:
         return True  # no terminal: an agent's shell, or a script nobody is typing in
-    return any(is_agent(command) for command in ancestors())
+    return any(is_agent(command) for command in ancestors()) or in_detached_pane()
 
 
 def main():
