@@ -49,10 +49,18 @@ class TmuxWrapperTests(unittest.TestCase):
             self.assertEqual(self.client(*args), "3.5a", args)
 
     def test_attach_later_in_a_command_chain(self):
-        # Moshi's session picker.
-        args = ["-u", "set", "-g", "status-right", "", ";", "attach-session", "-t", "=main"]
+        args = ["-u", "set", "-g", "status-left", "", ";", "attach-session", "-t", "=main"]
         self.assertEqual(self.run_wrapper(*args), "3.5a|" + "|".join(args))
         self.assertEqual(self.client("set", "-g", "mouse", "on;", "attach"), "3.5a")
+
+    def test_moshis_picker_does_not_blank_the_bar_for_everybody(self):
+        blank = ["set", "-g", "status-right", "", ";"]
+        attach = ["attach-session", "-t", "=main"]
+        self.assertEqual(self.run_wrapper("-u", *blank, *attach), "3.5a|-u|" + "|".join(attach))
+        self.assertEqual(self.run_wrapper("-S", "/s x", "set-option", *blank[1:], *attach), "3.5a|-S|/s x|" + "|".join(attach))
+        # Setting it to something, or without attaching, is somebody's own wish.
+        for args in (["set", "-g", "status-right", "x", ";", *attach], ["set", "-g", "status-right", ""]):
+            self.assertEqual(self.run_wrapper(*args).split("|", 1)[1], "|".join(args))
 
     def test_other_commands_pass_through(self):
         for args in (
