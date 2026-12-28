@@ -175,7 +175,7 @@ class Command:
             return None
         out = []
         for name, value, original in parse(args, *flags):
-            if value is not None and name in ("body", "comment"):
+            if value is not None and name in ("body", "comment") and name in flags[0].values():
                 out.append(f"--{name}={tag(value)}")
             elif value is not None and name == "body-file":
                 body = self.read(value)
@@ -277,7 +277,12 @@ def tag_literals(query):
         start, block, quoted = match.groups()
         if block is not None:
             body = block.replace('\\"""', '"""')
-            return match[0] if tag(body) == body else f'{start}"""{block}\n\n{TAG}\n"""'
+            if tag(body) == body:
+                return match[0]
+            # GraphQL strips the indent that all lines after the first share, so match it.
+            lines = [line for line in block.split("\n")[1:] if line.strip()]
+            indent = min((re.match(r"[ \t]*", line)[0] for line in lines), key=len, default="")
+            return f'{start}"""{block}\n\n{indent}{TAG}\n"""'
         try:
             body = json.loads(f'"{quoted}"', strict=False)
         except ValueError:

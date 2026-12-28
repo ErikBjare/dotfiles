@@ -87,6 +87,7 @@ class ShimTests(unittest.TestCase):
         self.assertEqual(args[3:], ["-a", f"--body=LGTM\n\n{TAG}"])
         args, _ = self.run_gh("pr", "review", "5", "-c", "-b", "note")
         self.assertEqual(args[3:], ["-c", f"--body=note\n\n{TAG}"])
+        self.unchanged("pr", "review", "5", "--comment=true")
         args, _ = self.run_gh("issue", "close", "5", "-r", "completed", "-c", "done")
         self.assertEqual(args[3:], ["-r", "completed", f"--comment=done\n\n{TAG}"])
 
@@ -159,6 +160,10 @@ class ShimTests(unittest.TestCase):
         text = 'mutation{addComment(input:{subjectId:"S",body:"""set body: "hi"\nthere"""}){clientMutationId}}'
         args, _ = self.run_gh("api", "graphql", "-f", f"query={text}")
         self.assertIn(f'body:"""set body: "hi"\nthere\n\n{TAG}\n"""}})', args[3])
+
+    def test_graphql_indented_block(self):
+        text = 'mutation{addComment(input:{body:"""\n    one\n      two\n    """}){clientMutationId}}'
+        self.assertIn(f"      two\n    \n\n    {TAG}\n", helper.tag_literals(text))
 
     def test_graphql_input_object(self):
         query = "mutation($input:AddCommentInput!){addComment(input:$input){clientMutationId}}"
