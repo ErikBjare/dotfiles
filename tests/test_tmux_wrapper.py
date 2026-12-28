@@ -57,7 +57,11 @@ class TmuxWrapperTests(unittest.TestCase):
         blank = ["set", "-g", "status-right", "", ";"]
         attach = ["attach-session", "-t", "=main"]
         self.assertEqual(self.run_wrapper("-u", *blank, *attach), "3.5a|-u|" + "|".join(attach))
-        self.assertEqual(self.run_wrapper("-S", "/s x", "set-option", *blank[1:], *attach), "3.5a|-S|/s x|" + "|".join(attach))
+        self.assertEqual(self.run_wrapper("-S", "/s", "set-option", *blank[1:], *attach), "3.5a|-S|/s|" + "|".join(attach))
+        self.assertEqual(self.run_wrapper("set", "-g", "mouse", "on", ";", *blank, *attach), "3.5a|set|-g|mouse|on|;|" + "|".join(attach))
+        # The same words inside another command are its arguments.
+        sent = ["send-keys", "-t", "x", *blank, *attach]
+        self.assertEqual(self.run_wrapper(*sent), "3.5a|" + "|".join(sent))
         # Setting it to something, or without attaching, is somebody's own wish.
         for args in (["set", "-g", "status-right", "x", ";", *attach], ["set", "-g", "status-right", ""]):
             self.assertEqual(self.run_wrapper(*args).split("|", 1)[1], "|".join(args))

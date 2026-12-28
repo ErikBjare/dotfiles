@@ -124,8 +124,10 @@ esac
 # right side on a narrow client.
 count=$#
 index=0
+start=
 while [ "$index" -lt "$count" ]; do
-    if [ $((count - index)) -gt 5 ] && [ "$2 $3" = "-g status-right" ] && [ -z "$4" ] && [ "$5" = ";" ]; then
+    [ $((index + 1)) -eq "$cmd_index" ] && start=1
+    if [ -n "$start" ] && [ $((count - index)) -gt 5 ] && [ "$2 $3" = "-g status-right" ] && [ -z "$4" ] && [ "$5" = ";" ]; then
         case $1 in
             set|set-option)
                 shift 5
@@ -137,6 +139,11 @@ while [ "$index" -lt "$count" ]; do
     shift
     set -- "$@" "$arg"
     index=$((index + 1))
+    start=
+    case $arg in
+        *\\\;) ;;
+        *\;) start=1 ;;
+    esac
 done
 
 # shellcheck disable=SC2086
