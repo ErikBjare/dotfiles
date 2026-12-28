@@ -42,9 +42,10 @@ get_ethernet_info() {
 
 # The connection in use: the interface of the default route with the lowest
 # metric. Wi-Fi can be up beside a cable (or a bridge on it) that carries the traffic.
+# A route stays listed when its cable is unplugged, marked linkdown: skip it.
 # IPv4 first; on a network with IPv6 only, its default route.
 default_interface() {
-    ip "$1" route show default | awk '{
+    ip "$1" route show default | awk '!/ linkdown/ && !/ dead/ {
     metric = 0; dev = ""
     for (i = 1; i < NF; i++) { if ($i == "metric") metric = $(i + 1); if ($i == "dev") dev = $(i + 1) }
     if (best == "" || metric < lowest) { best = dev; lowest = metric }
