@@ -131,24 +131,26 @@ class Command:
         self.given = None  # the stdin we were given, once read
         self.stdin = None  # what the real gh gets instead, if we touched stdin
         self.files = []  # kept open for the real gh
-        self.pipes = {}  # path of a pipe we emptied: (its text, where it is now)
+        self.pipes = {}  # path of a pipe we emptied: (its bytes, where they are now)
 
     def read(self, path):
         if path in self.pipes:
-            return self.pipes[path][0]
+            return self.pipes[path][0].decode()
         if path != "-":
-            with open(path, encoding="utf-8", newline="") as f:
-                text = f.read()
-            if not os.path.isfile(path):  # such as <(command): readable only once
-                self.pipes[path] = (text, self.file(text))
-            return text
+            with open(path, "rb") as f:
+                data = f.read()
+            # <(command) and /dev/stdin can be read only once. Keep a copy before
+            # decoding, which can fail.
+            if path.startswith("/dev/") or not os.path.isfile(path):
+                self.pipes[path] = (data, self.file(data))
+            return data.decode()
         if self.given is None:
             self.given = self.stdin = sys.stdin.buffer.read()
-        return self.given.decode("utf-8")
+        return self.given.decode()
 
-    def file(self, text):
-        """A path the real gh can read the text from. Long text doesn't fit in an argument."""
-        f = temporary(text.encode())
+    def file(self, data):
+        """A path the real gh can read this from. Long text doesn't fit in an argument."""
+        f = temporary(data)
         os.set_inheritable(f.fileno(), True)
         self.files.append(f)
         return f"/dev/fd/{f.fileno()}"
@@ -213,7 +215,7 @@ class Command:
         if name == "field" and text.startswith("@"):
             before = self.read(text[1:])
             after = change(before)
-            return None if after == before else ["--field", f"{key}=@{self.file(after)}"]
+            return None if after == before else ["--field", f"{key}=@{self.file(after.encode())}"]
         return [f"--{name}", f"{key}={change(text)}"]
 
     def graphql_fields(self, items):

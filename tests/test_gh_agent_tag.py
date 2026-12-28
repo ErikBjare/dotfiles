@@ -23,7 +23,7 @@ stdin = "" if sys.stdin.isatty() else sys.stdin.read()
 args = []
 for a in sys.argv[1:]:
     flag, at, fd = a.partition("/dev/fd/")
-    args.append(flag + open(at + fd, encoding="utf-8").read() if at else a)
+    args.append(flag + open(at + fd, encoding="utf-8", errors="replace").read() if at else a)
 print(json.dumps({"args": args, "stdin": stdin}))
 sys.exit(3 if "fail" in sys.argv else 0)
 """
@@ -126,6 +126,10 @@ class ShimTests(unittest.TestCase):
         self.assertEqual(out["args"][3], "query=@query{viewer{login}}")
         out = run("gh api repos/o/r/issues/5/comments --input <(printf 'not json')")
         self.assertEqual(out["args"][-1], "not json")
+        out = run("gh pr comment 5 --body-file <(printf 'caf\\351')")  # not UTF-8
+        self.assertEqual(out["args"][-1], "caf\ufffd")
+        out = run("gh pr comment 5 --body-file /dev/stdin <<< '@codex review'")
+        self.assertEqual(out["args"][-1], "@codex review\n")
 
     def test_long_body_from_a_file(self):
         # Valid for GitHub (65,536 characters), too long for one argument on Linux.
