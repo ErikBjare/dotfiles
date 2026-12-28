@@ -156,6 +156,9 @@ class ShimTests(unittest.TestCase):
         args, _ = self.run_gh("api", "graphql", "-f", f"query={literal}")
         self.assertIn(f'body:"say \\"hi\\"\\n\\n{TAG}"', args[3])
         self.assertIn('subjectId:"S"', args[3])
+        text = 'mutation{addComment(input:{subjectId:"S",body:"""say "hi"\nthere"""}){clientMutationId}}'
+        args, _ = self.run_gh("api", "graphql", "-f", f"query={text}")
+        self.assertIn(f'body:"""say "hi"\nthere\n\n{TAG}\n"""}})', args[3])
 
     def test_graphql_input_object(self):
         query = "mutation($input:AddCommentInput!){addComment(input:$input){clientMutationId}}"

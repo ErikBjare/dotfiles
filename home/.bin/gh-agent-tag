@@ -280,6 +280,11 @@ def tag_literals(query):
             return match[0]
         return match[0] if tag(body) == body else f'{match[1]}"{match[2]}\\n\\n{TAG}"'
 
+    def block(match):
+        body = match[2].replace('\\"""', '"""')
+        return match[0] if tag(body) == body else f'{match[1]}"""{match[2]}\n\n{TAG}\n"""'
+
+    query = re.sub(r'(\bbody\s*:\s*)"""((?:\\"""|(?!""").)*)"""', block, query, flags=re.S)
     return re.sub(r'(\bbody\s*:\s*)"(?!"")((?:[^"\\]|\\.)*)"', quoted, query)
 
 
