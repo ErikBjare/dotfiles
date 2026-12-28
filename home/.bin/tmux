@@ -120,16 +120,16 @@ esac
 
 # Moshi's session picker runs `set -g status-right "" \; attach-session -t =NAME`.
 # The option is global, so it blanked the bar on every other client too, until the
-# theme was loaded again. Leave that one command out: theme.conf already hides the
-# right side on a narrow client.
+# theme was loaded again. Leave that one command out, right before an attach only:
+# theme.conf already hides the right side on a narrow client.
 count=$#
 index=0
 start=
 while [ "$index" -lt "$count" ]; do
     [ $((index + 1)) -eq "$cmd_index" ] && start=1
     if [ -n "$start" ] && [ $((count - index)) -gt 5 ] && [ "$2 $3" = "-g status-right" ] && [ -z "$4" ] && [ "$5" = ";" ]; then
-        case $1 in
-            set|set-option)
+        case $1:$6 in
+            set:a|set:at|set:att*|set-option:a|set-option:at|set-option:att*)
                 shift 5
                 index=$((index + 5))
                 continue ;;

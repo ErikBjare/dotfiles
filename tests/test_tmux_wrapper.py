@@ -63,7 +63,12 @@ class TmuxWrapperTests(unittest.TestCase):
         sent = ["send-keys", "-t", "x", *blank, *attach]
         self.assertEqual(self.run_wrapper(*sent), "3.5a|" + "|".join(sent))
         # Setting it to something, or without attaching, is somebody's own wish.
-        for args in (["set", "-g", "status-right", "x", ";", *attach], ["set", "-g", "status-right", ""]):
+        for args in (
+            ["set", "-g", "status-right", "x", ";", *attach],
+            ["set", "-g", "status-right", ""],
+            ["new-session", "-d", ";", *blank, "refresh-client"],
+            [*blank, "new-session", "-d"],
+        ):
             self.assertEqual(self.run_wrapper(*args).split("|", 1)[1], "|".join(args))
 
     def test_other_commands_pass_through(self):
