@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Append a hidden `<!-- erbot -->` to comments an agent posts with gh.
+
+Called by the gh shim next to this file as `gh-agent-tag REAL_GH ARGS...`; it
+rewrites the comment body if needed and then becomes the real gh.
+
+Covered: `gh pr|issue comment`, `gh pr review`, `--comment` on close and reopen,
+and `gh api` calls (REST and GraphQL) that write comments or reviews. Titles and
+bodies of issues and PRs are left alone.
+
+Not tagged:
+- commands typed by a person: they have a terminal and no agent above them;
+- bare commands to other bots (`@codex review`, `@dependabot rebase`): some
+  readers only recognise those when nothing follows them;
+- bodies that already carry the tag.
+
+If anything goes wrong, the comment is posted as it was written.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+TAG = "<!-- erbot -->"
+TAG_LINE = re.compile(r"^[ \t]*<!-- erbot -->[ \t\r]*$", re.M)
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+BOT_COMMAND = re.compile(
+    r"(@(dependabot|codex|greptileai|coderabbitai|copilot|mergify)\b|/\w)[^\n]*", re.I
+)
+AGENT = re.compile(r"(claude|codex|agy|gptme|opencode|cursor-agent|copilot|gemini|grok)([-.].*)?")
+INTERPRETER = re.compile(r"(python|node|bun|deno|uv)[\d.]*", re.I)
+
+COMMENT_ENDPOINT = re.compile(
+    r"/?repos/[^/]+/[^/]+/("
+    r"issues/[^/]+/comments|issues/comments/[^/]+"
+    r"|pulls/[^/]+/comments(/[^/]+/replies)?|pulls/comments/[^/]+"
+    r"|pulls/[^/]+/reviews(/[^/]+(/events)?)?"
+    r"|commits/[^/]+/comments|comments/[^/]+"
+    r")/?"
+)
+COMMENT_MUTATION = re.compile(
+    r"\b(addComment|updateIssueComment|addDiscussionComment|updateDiscussionComment"
+    r"|addPullRequestReview(Comment|Thread|ThreadReply)?|submitPullRequestReview"
+    r"|updatePullRequestReview(Comment)?)\s*\("
+)
+OTHER_BODY_MUTATION = re.compile(
+    r"\b(create|update)(Issue|PullRequest|Discussion)\s*\(|\bcreateCommitOnBranch\s*\("
+)
+
+# Flags that take a value: {short: long}, and long names without a short form.
+PR_ISSUE_FLAGS = {
+    "comment": ({"R": "repo", "b": "body", "F": "body-file"}, ()),
+    "review": ({"R": "repo", "b": "body", "F": "body-file"}, ()),
+    "close": ({"R": "repo", "c": "comment", "r": "reason"}, ("duplicate-of",)),
+    "reopen": ({"R": "repo", "c": "comment"}, ()),
+}
+API_FLAGS = (
+    {
+        "X": "method", "f": "raw-field", "F": "field", "H": "header",
+        "q": "jq", "t": "template", "p": "preview",
+    },
+    ("input", "cache", "hostname"),
+)  # fmt: skip
+
+
+def tag(body):
+    """The body with the tag as its own last paragraph, or unchanged."""
+    if TAG_LINE.search(body):
+        return body
+    visible = HTML_COMMENT.sub("", body).strip()
+    if not visible or BOT_COMMAND.fullmatch(visible):
+        return body
+    return f"{body.rstrip()}\n\n{TAG}"
+
+
+def parse(args, shorts, longs=()):
+    """Split args into [name, value, original args]; name is None for positionals."""
+    items, i = [], 0
+    longs = {*shorts.values(), *longs}
+    while i < len(args):
+        arg, start = args[i], i
+        i += 1
+        if arg == "--":
+            items.append(["--", None, ["--"]])
+            items += [[None, a, [a]] for a in args[i:]]
+            break
+        if arg.startswith("--"):
+            name, eq, value = arg[2:].partition("=")
+            if eq:
+                items.append([name, value, [arg]])
+            elif name in longs and i < len(args):
+                i += 1
+                items.append([name, args[i - 1], args[start:i]])
+            else:
+                items.append([name, None, [arg]])
+        elif arg.startswith("-") and len(arg) > 1:
+            # A cluster: boolean letters, then at most one flag with a value.
+            for pos, letter in enumerate(arg[1:], 1):
+                if letter not in shorts:
+                    items.append([letter, None, ["-" + letter]])
+                    continue
+                rest = arg[pos + 1 :]
+                if rest:
+                    value = rest[1:] if rest[0] == "=" else rest
+                elif i < len(args):
+                    value = args[i]
+                    i += 1
+                else:
+                    items.append([letter, None, ["-" + letter]])
+                    break
+                items.append([shorts[letter], value, ["-" + letter, value]])
+                break
+        else:
+            items.append([None, arg, [arg]])
+    return items
+
+
+class Command:
+    """A gh command line and the stdin it will get."""
+
+    def __init__(self, args):
+        self.args = args
+        self.stdin = None  # bytes once we have read or replaced it
+
+    def read(self, path):
+        if path != "-":
+            with open(path, encoding="utf-8", newline="") as f:
+                return f.read()
+        if self.stdin is None:
+            self.stdin = sys.stdin.buffer.read()
+        return self.stdin.decode("utf-8")
+
+    def rewrite(self):
+        if self.args[0] == "api":
+            new = self.api(parse(self.args[1:], *API_FLAGS))
+        else:
+            new = self.pr_issue(self.args[1:])
+        if new is not None:
+            self.args = [self.args[0], *new]
+
+    def pr_issue(self, args):
+        words = [v for name, v, _ in parse(args, {"R": "repo"}) if name is None]
+        flags = PR_ISSUE_FLAGS.get(words[0]) if words else None
+        if flags is None:
+            return None
+        out = []
+        for name, value, original in parse(args, *flags):
+            if value is not None and name in ("body", "comment"):
+                out.append(f"--{name}={tag(value)}")
+            elif value is not None and name == "body-file":
+                body = self.read(value)
+                if tag(body) != body:
+                    self.stdin = tag(body).encode()
+                    original = ["--body-file", "-"]
+                out += original
+            else:
+                out += original
+        return out
+
+    def api(self, items):
+        endpoint = next((v for name, v, _ in items if name is None), "")
+        path = re.sub(r"^https?://[^/]+/(api/v3/)?", "", endpoint).partition("?")[0]
+        method = next((v.upper() for n, v, _ in items if n == "method" and v), None)
+        if path == "graphql":
+            wanted = self.graphql_fields(items)
+        elif COMMENT_ENDPOINT.fullmatch(path) and method in (None, "POST", "PATCH", "PUT"):
+            wanted = {"body": tag, "comments[][body]": tag}
+        else:
+            return None
+        if not wanted:
+            return None
+        out = []
+        for name, value, original in items:
+            if name in ("field", "raw-field") and value is not None:
+                key, eq, text = value.partition("=")
+                if eq and key in wanted:
+                    original = self.field(name, key, text, wanted[key])
+            elif name == "input" and value is not None:
+                original = self.json_input(value, path == "graphql")
+            out += original
+        return out
+
+    def field(self, name, key, text, change):
+        if name == "field" and text.startswith("@"):
+            # gh would read this file itself; send the text instead.
+            return ["--raw-field", f"{key}={change(self.read(text[1:]))}"]
+        return [f"--{name}", f"{key}={change(text)}"]
+
+    def graphql_fields(self, items):
+        """Which fields hold comment text, and how to tag each."""
+        for name, value, _ in items:
+            if name == "input":
+                return {"": tag}  # decided in json_input
+            if name in ("field", "raw-field") and value and value.startswith("query="):
+                query = value[len("query=") :]
+                if name == "field" and query.startswith("@"):
+                    query = self.read(query[1:])
+                if not is_comment_mutation(query):
+                    return {}
+                names = re.findall(r"\bbody\s*:\s*\$(\w+)", query)
+                return {"query": tag_literals, **{n: tag for n in names}}
+        return {}
+
+    def json_input(self, path, graphql):
+        text = self.read(path)
+        data = json.loads(text)
+        before = json.dumps(data)
+        if graphql:
+            query = data.get("query", "")
+            if is_comment_mutation(query):
+                data["query"] = tag_literals(query)
+                variables = data.get("variables") or {}
+                for name in re.findall(r"\bbody\s*:\s*\$(\w+)", query):
+                    if isinstance(variables.get(name), str):
+                        variables[name] = tag(variables[name])
+        else:
+            for part in [data, *(data.get("comments") or [])]:
+                if isinstance(part.get("body"), str):
+                    part["body"] = tag(part["body"])
+        if json.dumps(data) != before:
+            self.stdin = json.dumps(data).encode()
+            path = "-"
+        return ["--input", path]
+
+
+def is_comment_mutation(query):
+    return bool(COMMENT_MUTATION.search(query)) and not OTHER_BODY_MUTATION.search(query)
+
+
+def tag_literals(query):
+    """Tag comment text written straight into a GraphQL mutation."""
+
+    def quoted(match):
+        try:
+            body = json.loads(f'"{match[2]}"', strict=False)
+        except ValueError:
+            return match[0]
+        return match[0] if tag(body) == body else f'{match[1]}"{match[2]}\\n\\n{TAG}"'
+
+    return re.sub(r'(\bbody\s*:\s*)"(?!"")((?:[^"\\]|\\.)*)"', quoted, query)
+
+
+def ancestors():
+    """Command lines of the processes above this one."""
+    out = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace"
+    ).stdout
+    table = {}
+    for line in out.splitlines():
+        pid, ppid, args = (line.split(None, 2) + ["", "", ""])[:3]
+        table[pid] = (ppid, args)
+    pid = str(os.getppid())
+    while pid in table and pid not in ("0", "1"):
+        ppid, args = table.pop(pid)
+        yield args
+        pid = ppid
+
+
+def is_agent(command):
+    words = [os.path.basename(w) for w in command.split()[:2]]
+    if len(words) == 2 and not INTERPRETER.fullmatch(words[0]):
+        words.pop()
+    return any(AGENT.fullmatch(w) for w in words)
+
+
+def run_by_agent():
+    if os.environ.get("ERBOT_TAG") == "on":
+        return True
+    try:
+        os.close(os.open("/dev/tty", os.O_RDWR))
+    except OSError:
+        return True  # no terminal: an agent's shell, or a script nobody is typing in
+    return any(is_agent(command) for command in ancestors())
+
+
+def main():
+    real, args = sys.argv[1], sys.argv[2:]
+    command = Command(args)
+    try:
+        if run_by_agent():
+            command.rewrite()
+    except Exception as e:  # posting matters more than the tag
+        print(f"gh shim: comment not tagged ({type(e).__name__}: {e})", file=sys.stderr)
+        command.args = args
+    if command.stdin is not None:
+        with tempfile.TemporaryFile() as f:
+            f.write(command.stdin)
+            f.flush()
+            f.seek(0)
+            os.dup2(f.fileno(), 0)
+    os.execv(real, [real, *command.args])
+
+
+if __name__ == "__main__":
+    main()

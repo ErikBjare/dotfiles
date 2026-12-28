@@ -1,0 +1,51 @@
+#!/bin/bash
+# gh shim: tag comments that agents post through Erik's GitHub login.
+#
+# Agents (Claude Code, Codex, agy, gptme) post with the same login as Erik, so
+# nothing on GitHub tells the two apart. This wrapper hands commands that post a
+# comment or review to gh-agent-tag, which appends a hidden `<!-- erbot -->` when
+# an agent runs them. Every other command goes straight to the real gh, and so
+# does everything if the helper can't run.
+#
+# Must come before the real gh in PATH.
+# Override: ERBOT_TAG=off (never tag) / =on (always tag).
+
+real=""
+IFS=: read -ra path_dirs <<<"$PATH"
+for d in "${path_dirs[@]}" /opt/homebrew/bin /usr/local/bin /usr/bin; do
+    [ -n "$d" ] && [ -x "$d/gh" ] || continue
+    [ "$d/gh" -ef "$0" ] && continue
+    real="$d/gh"
+    break
+done
+if [ -z "$real" ]; then
+    echo "gh shim: no real gh found on PATH" >&2
+    exit 127
+fi
+
+# Cheap test first: polling loops call gh a lot, and few calls post anything.
+posts=0
+case "${1:-}" in
+    pr | issue)
+        for a in "$@"; do
+            case "$a" in comment | review | close | reopen) posts=1 ;; esac
+        done
+        ;;
+    api)
+        case "$*" in
+            *comments* | */replies* | */reviews* | *mutation* | *query=@* | *graphql*--input* | *--input*graphql*)
+                for a in "$@"; do
+                    case "$a" in -f* | -F* | --field* | --raw-field* | --input*) posts=1 ;; esac
+                done
+                ;;
+        esac
+        ;;
+esac
+
+if [ "$posts" = 1 ] && [ "${ERBOT_TAG:-auto}" != off ]; then
+    helper="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/gh-agent-tag"
+    if [ -f "$helper" ] && command -v python3 >/dev/null 2>&1; then
+        exec python3 -I "$helper" "$real" "$@"
+    fi
+fi
+exec "$real" "$@"

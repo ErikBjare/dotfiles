@@ -1,0 +1,220 @@
+"""home/.bin/gh and gh-agent-tag: the hidden tag on comments agents post.
+
+Run with python3 -m unittest discover -s tests. The real gh is a stub that prints
+its arguments and stdin as JSON, so nothing is posted.
+"""
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from unittest import mock
+
+BIN = Path(__file__).resolve().parents[1] / "home/.bin"
+TAG = "<!-- erbot -->"
+STUB = """#!/usr/bin/env python3
+import json, sys
+stdin = "" if sys.stdin.isatty() else sys.stdin.read()
+print(json.dumps({"args": sys.argv[1:], "stdin": stdin}))
+sys.exit(3 if "fail" in sys.argv else 0)
+"""
+
+loader = SourceFileLoader("gh_agent_tag", str(BIN / "gh-agent-tag"))
+spec = importlib.util.spec_from_loader("gh_agent_tag", loader)
+helper = importlib.util.module_from_spec(spec)
+loader.exec_module(helper)
+
+
+class ShimTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        stub = self.home / "real/gh"
+        stub.parent.mkdir()
+        stub.write_text(STUB)
+        stub.chmod(0o755)
+        self.path = f"{BIN}:{stub.parent}:{os.environ['PATH']}"
+
+    def run_gh(self, *args, stdin="", mode="on", shim=BIN / "gh", rc=0):
+        env = {**os.environ, "PATH": self.path, "ERBOT_TAG": mode}
+        r = subprocess.run([shim, *args], input=stdin, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, rc, r.stderr)
+        self.stderr = r.stderr
+        out = json.loads(r.stdout)
+        return out["args"], out["stdin"]
+
+    def unchanged(self, *args, **kwargs):
+        got, stdin = self.run_gh(*args, **kwargs)
+        self.assertEqual(got, list(args))
+        self.assertEqual(stdin, kwargs.get("stdin", ""))
+
+    def test_body_flags(self):
+        for flags in (["--body", "hi"], ["--body=hi"], ["-b", "hi"], ["-bhi"], ["-b=hi"]):
+            for kind in ("pr", "issue"):
+                args, _ = self.run_gh(kind, "comment", "5", "-R", "o/r", *flags)
+                self.assertEqual(args[:3], [kind, "comment", "5"])
+                self.assertEqual(args[-1], f"--body=hi\n\n{TAG}")
+                self.assertEqual(args[3:5], ["-R", "o/r"])
+
+    def test_repo_flag_before_subcommand(self):
+        args, _ = self.run_gh("pr", "-R", "o/comment", "comment", "5", "-b", "hi")
+        self.assertEqual(args[:4], ["pr", "-R", "o/comment", "comment"])
+        self.assertEqual(args[-1], f"--body=hi\n\n{TAG}")
+
+    def test_body_file(self):
+        args, stdin = self.run_gh("pr", "comment", "5", "--body-file", "-", stdin="`x` $1 å\n")
+        self.assertEqual((args[-2:], stdin), (["--body-file", "-"], f"`x` $1 å\n\n{TAG}"))
+        path = self.home / "body.md"
+        path.write_text("from a file\n")
+        args, stdin = self.run_gh("issue", "comment", "5", "-F", str(path))
+        self.assertEqual((args[-2:], stdin), (["--body-file", "-"], f"from a file\n\n{TAG}"))
+        self.assertEqual(path.read_text(), "from a file\n")
+
+    def test_stdin_survives_when_not_tagged(self):
+        self.unchanged("pr", "comment", "5", "--body-file", "-", stdin="@codex review\n")
+
+    def test_review_and_close(self):
+        args, _ = self.run_gh("pr", "review", "5", "-ab", "LGTM")
+        self.assertEqual(args[3:], ["-a", f"--body=LGTM\n\n{TAG}"])
+        args, _ = self.run_gh("pr", "review", "5", "-c", "-b", "note")
+        self.assertEqual(args[3:], ["-c", f"--body=note\n\n{TAG}"])
+        args, _ = self.run_gh("issue", "close", "5", "-r", "completed", "-c", "done")
+        self.assertEqual(args[3:], ["-r", "completed", f"--comment=done\n\n{TAG}"])
+
+    def test_rest_fields(self):
+        for path in (
+            "repos/o/r/issues/5/comments",
+            "/repos/o/r/pulls/5/comments/77/replies",
+            "repos/{owner}/{repo}/pulls/5/reviews",
+            "https://api.github.com/repos/o/r/pulls/5/comments",
+        ):
+            args, _ = self.run_gh("api", path, "-f", "body=Fixed", "--jq", ".id")
+            self.assertEqual(
+                args, ["api", path, "--raw-field", f"body=Fixed\n\n{TAG}", "--jq", ".id"]
+            )
+        path = self.home / "b.md"
+        path.write_text("@file text")
+        args, _ = self.run_gh("api", "repos/o/r/issues/5/comments", "-F", f"body=@{path}")
+        self.assertEqual(args[2:], ["--raw-field", f"body=@file text\n\n{TAG}"])
+        args, _ = self.run_gh("api", "repos/o/r/issues/5/comments", "-F", "body=@-", stdin="in")
+        self.assertEqual(args[2:], ["--raw-field", f"body=in\n\n{TAG}"])
+
+    def test_rest_json_input(self):
+        review = {"event": "COMMENT", "body": "", "comments": [{"path": "a", "body": "nit"}]}
+        args, stdin = self.run_gh(
+            "api", "repos/o/r/pulls/5/reviews", "--input", "-", stdin=json.dumps(review)
+        )
+        review["comments"][0]["body"] = f"nit\n\n{TAG}"
+        self.assertEqual((args[2:], json.loads(stdin)), (["--input", "-"], review))
+
+    def test_graphql(self):
+        reply = "mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){comment{id}}}"
+        args, _ = self.run_gh("api", "graphql", "-f", f"query={reply}", "-f", "t=T", "-f", "b=ok")
+        self.assertEqual(args[3], f"query={reply}")
+        self.assertEqual(args[4:], ["-f", "t=T", "--raw-field", f"b=ok\n\n{TAG}"])
+        literal = 'mutation{addComment(input:{subjectId:"S",body:"say \\"hi\\""}){clientMutationId}}'
+        args, _ = self.run_gh("api", "graphql", "-f", f"query={literal}")
+        self.assertIn(f'body:"say \\"hi\\"\\n\\n{TAG}"', args[3])
+        self.assertIn('subjectId:"S"', args[3])
+
+    def test_not_comments(self):
+        self.unchanged("pr", "create", "--title", "comment", "--body", "b")
+        self.unchanged("issue", "edit", "5", "--body", "comment")
+        self.unchanged("pr", "comment", "5", "--delete-last", "--yes")
+        self.unchanged("api", "repos/o/r/issues", "-f", "title=comments", "-f", "body=b")
+        self.unchanged("api", "-X", "GET", "repos/o/r/issues/5/comments", "-f", "since=x")
+        self.unchanged("api", "-X", "DELETE", "repos/o/r/issues/comments/5", "-f", "body=x")
+        self.unchanged("api", "graphql", "-f", "query=query{viewer{login}}", "-f", "b=comments")
+        issue = 'mutation{createIssue(input:{repositoryId:"R",title:"t",body:"b"}){issue{id}}}'
+        self.unchanged("api", "graphql", "-f", f"query={issue}")
+        self.unchanged("run", "list")
+        self.unchanged()
+
+    def test_off_and_exit_code(self):
+        self.unchanged("pr", "comment", "5", "-b", "Erik's own words", mode="off")
+        self.run_gh("pr", "comment", "fail", "-b", "x", rc=3)
+
+    def test_failure_posts_the_original(self):
+        self.unchanged("pr", "comment", "5", "--body-file", "/nonexistent")
+        self.assertIn("not tagged", self.stderr)
+        self.unchanged("api", "repos/o/r/issues/5/comments", "--input", "-", stdin="not json")
+        self.assertIn("not tagged", self.stderr)
+
+    def test_through_a_symlink(self):
+        link = self.home / "bin/gh"
+        link.parent.mkdir()
+        link.symlink_to(BIN / "gh")
+        self.path = f"{link.parent}:{self.path}"
+        args, _ = self.run_gh("pr", "comment", "5", "-b", "hi", shim=link)
+        self.assertEqual(args[-1], f"--body=hi\n\n{TAG}")
+
+
+class TagTests(unittest.TestCase):
+    def test_left_alone(self):
+        for body in (
+            "@codex review",
+            "@dependabot squash and merge\n",
+            "@greptileai review\n\n<!-- greptile-helper head-sha: abc -->",
+            f"done\n\n{TAG}",
+            f"done\r\n\r\n{TAG}\r\n",
+            "",
+        ):
+            self.assertEqual(helper.tag(body), body)
+
+    def test_tagged(self):
+        for body in (
+            "@TimeToBuildBob review",
+            "@codex review\n\nMind the parser.",
+            f"The shim adds `{TAG}` to comments.",
+        ):
+            self.assertEqual(helper.tag(body), f"{body}\n\n{TAG}")
+
+    def test_bob_still_sees_his_trigger(self):
+        # The pattern his event processor and review sweep use.
+        pattern = r"(?im)^[ \t]*@TimeToBuildBob[ \t]+review[ \t]*\r?$"
+        self.assertRegex(helper.tag("@TimeToBuildBob review"), pattern)
+
+
+class AgentTests(unittest.TestCase):
+    def test_process_names(self):
+        for command in (
+            "claude --resume x",
+            "/opt/homebrew/bin/codex exec",
+            "node /usr/local/bin/codex",
+            "/x/python3.12 /home/erb/.local/bin/gptme -n hi",
+            "agy -p x",
+        ):
+            self.assertTrue(helper.is_agent(command), command)
+        for command in ("-fish", "tmux -f claude", "vim codex", "python3 x.py", "ssh claude", ""):
+            self.assertFalse(helper.is_agent(command), command)
+
+    def run_by_agent(self, tty, above):
+        env = {k: v for k, v in os.environ.items() if k != "ERBOT_TAG"}
+        opened = {"return_value": os.open(os.devnull, os.O_RDWR)} if tty else {"side_effect": OSError}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            helper, "ancestors", return_value=above
+        ), mock.patch.object(helper.os, "open", **opened):
+            return helper.run_by_agent()
+
+    def test_person_or_agent(self):
+        self.assertFalse(self.run_by_agent(True, ["-fish", "tmux new"]))
+        self.assertTrue(self.run_by_agent(True, ["bash -lc x", "codex"]))
+        self.assertTrue(self.run_by_agent(False, ["-fish"]))
+
+    def test_ancestors_reach_this_process(self):
+        script = (
+            "from importlib.machinery import SourceFileLoader as L; "
+            f"h = L('h', {str(BIN / 'gh-agent-tag')!r}).load_module(); print(list(h.ancestors()))"
+        )
+        parent = ["bash", "-c", '"$0" -c "$1"; true', "python3", script]
+        r = subprocess.run(parent, capture_output=True, text=True)
+        self.assertIn("bash -c", r.stdout, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
