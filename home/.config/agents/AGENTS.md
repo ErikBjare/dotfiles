@@ -18,7 +18,8 @@ instructions go in each repo's own `CLAUDE.md`/`AGENTS.md`.
 
 ## Git Workflow
 - **PR merge strategy**: Use `--squash` for typical PRs (single logical change, review fixups get folded in). Use `--rebase` when the branch has multiple distinct commits worth preserving individually. Never use `--merge`.
-- **Worktrees for new features**: Implement new features in clean git worktrees under `~/worktrees/` (persistent and outside any synced folder; `/tmp` is wiped on reboot, and Syncthing-synced checkouts collect `.git` conflicts). If there's a remote, submit PRs; if local-only, rebase onto the target branch directly.
+- **Where code work happens**: `~/code/<repo>` is each machine's own clone, never synced; exchange work through the remote (commit and push). Folders a file-sync tool shares between machines are read-only copies for agents: no commits, branches, fetches or worktrees there, because their `.git` collects sync conflicts (private instructions may name exceptions). A repo you need that isn't in `~/code` yet gets cloned there.
+- **Worktrees for new features**: Implement new features in clean git worktrees under `~/worktrees/`, made from the `~/code` clone (`git -C ~/code/<repo> worktree add ~/worktrees/<name> ...`); persistent and outside any synced folder, unlike `/tmp`, which is wiped on reboot. If there's a remote, submit PRs; if local-only, rebase onto the target branch directly.
 - **Pre-commit**: Use `prek` (Rust-based pre-commit) instead of `pre-commit` for installing and running hooks. Config is still `.pre-commit-config.yaml`.
 - **No AI tooling attribution**: Never add `Co-Authored-By: Claude` or similar AI-tool attribution to commit messages, nor "Generated with ..." to PR descriptions.
 

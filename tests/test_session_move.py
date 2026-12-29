@@ -54,7 +54,7 @@ class OwnCloneChecks(unittest.TestCase):
             f.write("y\n")
 
     def check(self, calls, cwd=None):
-        return self.sm.own_clone_checks(calls, cwd or self.home, {"demo"})
+        return self.sm.own_clone_checks(calls, cwd or self.home, {"Programming/demo"})
 
     def assertBlocks(self, result, *names):
         problems, _ = result
@@ -183,6 +183,93 @@ class OwnCloneChecks(unittest.TestCase):
                 {"type": "tool_use", "name": "Bash", "input": {"command": cmd}}]}}) + "\n")
         self.assertBlocks(self.check(self.sm.recent_tool_use(tpath, n=None, tail=None, cap=None)), "pkg/a.py")
 
+    def code_clone(self):
+        """Make ~/code/demo a clone like the ~/Programming one (same dirty pkg/a.py), plus ~/code/alias -> demo."""
+        os.makedirs(f"{self.home}/code")
+        subprocess.run(["git", "clone", "-q", self.repo, f"{self.home}/code/demo"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", f"{self.home}/code/demo", "update-ref", "refs/remotes/origin/master", "HEAD"],
+                       check=True, capture_output=True)
+        with open(f"{self.home}/code/demo/pkg/a.py", "a") as f:
+            f.write("y\n")
+        os.symlink("demo", f"{self.home}/code/alias")
+
+    def test_code_clone_edit_blocks(self):
+        self.code_clone()
+        calls = ['Edit {"file_path": "/Users/erb/code/demo/pkg/a.py"}']
+        problems, _ = self.sm.own_clone_checks(calls, self.home, {"code/demo"})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("~/code/demo", problems[0])
+        self.assertIn("pkg/a.py", problems[0])
+
+    def test_code_clone_via_symlink_counts_for_its_target(self):
+        self.code_clone()
+        problems, _ = self.sm.own_clone_checks(['Bash {"command": "echo >> ~/code/alias/pkg/a.py"}'], self.home,
+                                               {"code/demo"})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("~/code/demo", problems[0])
+
+    def test_code_clone_clean_is_a_note(self):
+        self.code_clone()
+        problems, notes = self.sm.own_clone_checks(['Bash {"command": "cat ~/code/demo/other.py"}'], self.home,
+                                                   {"code/demo"})
+        self.assertEqual(problems, [])
+        self.assertEqual(notes, ["~/code/demo (branch master)"])
+
+    def test_code_repo_missing_on_target_is_a_note_when_clean(self):
+        self.code_clone()
+        problems, notes = self.sm.own_clone_checks(['Bash {"command": "cat ~/code/demo/other.py"}'], self.home, set())
+        self.assertEqual((problems, notes), ([], ["~/code/demo (no clone there yet)"]))
+
+    def test_code_repo_missing_on_target_blocks_on_work(self):
+        self.code_clone()
+        problems, _ = self.sm.own_clone_checks(['Edit {"file_path": "/Users/erb/code/demo/pkg/a.py"}'], self.home, set())
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("the target has no clone of it", problems[0])
+
+    def test_code_alias_matches_target_name_as_written(self):
+        # Here bob -> gptme-bob; the target has only a real ~/code/alias: the name the session used still matches.
+        self.code_clone()
+        problems, notes = self.sm.own_clone_checks(['Bash {"command": "cat ~/code/alias/other.py"}'], self.home,
+                                                   {"code/alias"})
+        self.assertEqual((problems, notes), ([], ["~/code/demo (branch master)"]))
+
+    def test_code_repo_only_on_target_is_ignored(self):
+        # ssh erb-main3 'cd ~/code/elsewhere && make': the target's clone, nothing of it here.
+        problems, notes = self.sm.own_clone_checks(['Bash {"command": "ssh h \'cd ~/code/elsewhere && make\'"}'],
+                                                   self.home, {"code/elsewhere"})
+        self.assertEqual((problems, notes), ([], []))
+
+    def test_code_absolute_symlink_resolves(self):
+        self.code_clone()
+        os.symlink(f"{self.home}/code/demo", f"{self.home}/code/abs")
+        problems, _ = self.sm.own_clone_checks(['Bash {"command": "echo >> ~/code/abs/pkg/a.py"}'], self.home,
+                                               {"code/demo"})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("~/code/demo", problems[0])
+
+    def test_code_new_branch_or_detached_without_new_commits_is_clean(self):
+        self.code_clone()
+        d = f"{self.home}/code/demo"
+        subprocess.run(["git", "-C", d, "checkout", "-q", "-b", "fresh"], check=True)
+        call = ['Bash {"command": "cat ~/code/demo/other.py"}']
+        self.assertEqual(self.sm.own_clone_checks(call, self.home, {"code/demo"})[0], [])
+        subprocess.run(["git", "-C", d, "checkout", "-q", "--detach"], check=True)
+        self.assertEqual(self.sm.own_clone_checks(call, self.home, {"code/demo"})[0], [])
+
+    def test_code_repo_without_remotes_blocks(self):
+        self.code_clone()
+        subprocess.run(["git", "-C", f"{self.home}/code/demo", "remote", "remove", "origin"], check=True)
+        call = ['Bash {"command": "cat ~/code/demo/other.py"}']
+        self.assertBlocks(self.sm.own_clone_checks(call, self.home, set()), "local-only repo")
+
+    def test_code_symlink_into_programming_is_that_repo(self):
+        os.makedirs(f"{self.home}/code")
+        os.symlink("../Programming/demo", f"{self.home}/code/pd")
+        call = ['Edit {"file_path": "/Users/erb/code/pd/pkg/a.py"}']
+        self.assertEqual(self.sm.own_clone_checks(call, self.home, set()), ([], []))  # synced: not checked
+        self.assertEqual(self.sm.own_clone_checks(call, self.home, {"code/pd"}), ([], []))  # alias on target too
+        self.assertBlocks(self.sm.own_clone_checks(call, self.home, {"Programming/demo"}), "pkg/a.py")
+
     def test_forced_note_names_work_left_behind(self):
         n = self.sm.note("/home/erb", "erb-main3", own=["demo"], left=["~/Programming/demo (uncommitted: pkg/a.py)"])
         self.assertIn("stayed on erb-m2", n)
@@ -198,7 +285,7 @@ class OwnCloneChecks(unittest.TestCase):
             f.write(call({"file_path": "/Users/erb/Programming/demo/pkg/a.py"}) + "\n")
             for _ in range(300):
                 f.write(call({"command": "ls"}) + "\n")
-        self.assertEqual(self.sm.own_clone_checks(self.sm.recent_tool_use(tpath), self.home, {"demo"})[0], [])
+        self.assertEqual(self.sm.own_clone_checks(self.sm.recent_tool_use(tpath), self.home, {"Programming/demo"})[0], [])
         self.assertBlocks(self.check(self.sm.recent_tool_use(tpath, n=None, tail=None)), "pkg/a.py")
 
     def test_unpushed_commit_blocks(self):
