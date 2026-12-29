@@ -247,6 +247,21 @@ class OwnCloneChecks(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("~/code/demo", problems[0])
 
+    def test_code_new_branch_or_detached_without_new_commits_is_clean(self):
+        self.code_clone()
+        d = f"{self.home}/code/demo"
+        subprocess.run(["git", "-C", d, "checkout", "-q", "-b", "fresh"], check=True)
+        call = ['Bash {"command": "cat ~/code/demo/other.py"}']
+        self.assertEqual(self.sm.own_clone_checks(call, self.home, {"code/demo"})[0], [])
+        subprocess.run(["git", "-C", d, "checkout", "-q", "--detach"], check=True)
+        self.assertEqual(self.sm.own_clone_checks(call, self.home, {"code/demo"})[0], [])
+
+    def test_code_repo_without_remotes_is_not_unpushed(self):
+        self.code_clone()
+        subprocess.run(["git", "-C", f"{self.home}/code/demo", "remote", "remove", "origin"], check=True)
+        call = ['Bash {"command": "cat ~/code/demo/other.py"}']
+        self.assertEqual(self.sm.own_clone_checks(call, self.home, {"code/demo"})[0], [])
+
     def test_forced_note_names_work_left_behind(self):
         n = self.sm.note("/home/erb", "erb-main3", own=["demo"], left=["~/Programming/demo (uncommitted: pkg/a.py)"])
         self.assertIn("stayed on erb-m2", n)

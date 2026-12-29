@@ -378,7 +378,10 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
                 if any(p in cands or (gone and any(a in cands for a in ancestors(p))) for p in paths):
                     dirty.append(paths[0])
         branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        ahead = g("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() if branch != "HEAD" else "?"
+        # Commits of HEAD on no remote-tracking ref: a new branch, a detached HEAD and a branch pushed under another
+        # name all count right. A repo with no remote-tracking refs has nothing to push to; its uncommitted edits still count.
+        ahead = (g("rev-list", "--count", "HEAD", "--not", "--remotes").stdout.strip() or "?"
+                 if g("for-each-ref", "--count=1", "refs/remotes").stdout.strip() else "0")
         # Other local branches the session named (git checkout -b wip ... git switch master) with commits on no remote.
         # Not every branch: gptme on erb-m2 has hundreds of old local-only ones.
         heads = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split())
