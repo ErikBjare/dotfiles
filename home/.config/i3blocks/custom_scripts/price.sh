@@ -71,9 +71,9 @@ format_output() {
     if [ -n "$price" ] && [ "$price" != "null" ]; then
         local rounded_price
         rounded_price=$(printf "%.0f" "$price")
+        # no colour: a price is neither good nor bad, and green stays free for things that are
         echo "$symbol \$$rounded_price"
         echo "$symbol \$$rounded_price"
-        echo "#00FF00"
     else
         echo "$symbol Error"
         echo "$symbol Error"
