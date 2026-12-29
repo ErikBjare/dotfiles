@@ -256,11 +256,18 @@ class OwnCloneChecks(unittest.TestCase):
         subprocess.run(["git", "-C", d, "checkout", "-q", "--detach"], check=True)
         self.assertEqual(self.sm.own_clone_checks(call, self.home, {"code/demo"})[0], [])
 
-    def test_code_repo_without_remotes_is_not_unpushed(self):
+    def test_code_repo_without_remotes_blocks(self):
         self.code_clone()
         subprocess.run(["git", "-C", f"{self.home}/code/demo", "remote", "remove", "origin"], check=True)
         call = ['Bash {"command": "cat ~/code/demo/other.py"}']
-        self.assertEqual(self.sm.own_clone_checks(call, self.home, {"code/demo"})[0], [])
+        self.assertBlocks(self.sm.own_clone_checks(call, self.home, set()), "local-only repo")
+
+    def test_code_symlink_into_programming_is_that_repo(self):
+        os.makedirs(f"{self.home}/code")
+        os.symlink("../Programming/demo", f"{self.home}/code/pd")
+        call = ['Edit {"file_path": "/Users/erb/code/pd/pkg/a.py"}']
+        self.assertEqual(self.sm.own_clone_checks(call, self.home, set()), ([], []))  # synced: not checked
+        self.assertBlocks(self.sm.own_clone_checks(call, self.home, {"Programming/demo"}), "pkg/a.py")
 
     def test_forced_note_names_work_left_behind(self):
         n = self.sm.note("/home/erb", "erb-main3", own=["demo"], left=["~/Programming/demo (uncommitted: pkg/a.py)"])

@@ -255,12 +255,14 @@ REPO_PATH = re.compile(r"(?:/Users/erb|~)/(Programming|code)/([^\s'\"`)\]:;,/\\]
 
 
 def repo_key(base: str, name: str) -> str:
-    """'code/gptme-bob' for code/bob: a top-level symlink to a sibling (bob -> gptme-bob) names the same repo."""
+    """'code/gptme-bob' for code/bob: a top-level symlink to a repo under ~/code or ~/Programming (bob -> gptme-bob,
+    foo -> ../Programming/foo) names that repo."""
     link = f"{HOME}/{base}/{name}"
     if os.path.islink(link):
         real = os.path.realpath(link)
-        if os.path.dirname(real) == os.path.realpath(f"{HOME}/{base}"):
-            name = os.path.basename(real)
+        for b in ("Programming", "code"):
+            if os.path.dirname(real) == os.path.realpath(f"{HOME}/{b}"):
+                return f"{b}/{os.path.basename(real)}"
     return f"{base}/{name}"
 
 
@@ -379,9 +381,9 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
                     dirty.append(paths[0])
         branch = g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         # Commits of HEAD on no remote-tracking ref: a new branch, a detached HEAD and a branch pushed under another
-        # name all count right. A repo with no remote-tracking refs has nothing to push to; its uncommitted edits still count.
-        ahead = (g("rev-list", "--count", "HEAD", "--not", "--remotes").stdout.strip() or "?"
-                 if g("for-each-ref", "--count=1", "refs/remotes").stdout.strip() else "0")
+        # name all count right. A repo without remotes can't reach the target at all: it blocks (fail closed).
+        remotes = bool(g("for-each-ref", "--count=1", "refs/remotes").stdout.strip())
+        ahead = g("rev-list", "--count", "HEAD", "--not", "--remotes").stdout.strip() or "?" if remotes else "?"
         # Other local branches the session named (git checkout -b wip ... git switch master) with commits on no remote.
         # Not every branch: gptme on erb-m2 has hundreds of old local-only ones.
         heads = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split())
@@ -390,6 +392,7 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
         if dirty or unchecked or ahead != "0" or stray:
             what = (f"git status failed: {r.stderr.strip()[:80]}" if unchecked
                     else f"uncommitted: {', '.join(sorted(dirty)[:4])}" if dirty
+                    else "local-only repo, no remote to push to" if not remotes
                     else "commits not pushed" + (f" on {', '.join(stray[:4])}" if stray else ""))
             where = "the target has its own clone" if on_target else "the target has no clone of it"
             problems.append(f"~/{repo} ({what}; {where}, so they would not follow)")
