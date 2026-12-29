@@ -220,6 +220,12 @@ class OwnCloneChecks(unittest.TestCase):
         problems, _ = self.sm.own_clone_checks(['Bash {"command": "cat ~/code/demo/other.py"}'], self.home, set())
         self.assertEqual(problems, ["~/code/demo (the target has no clone of it: clone it there first)"])
 
+    def test_code_repo_only_on_target_is_ignored(self):
+        # ssh erb-main3 'cd ~/code/elsewhere && make': the target's clone, nothing of it here.
+        problems, notes = self.sm.own_clone_checks(['Bash {"command": "ssh h \'cd ~/code/elsewhere && make\'"}'],
+                                                   self.home, {"code/elsewhere"})
+        self.assertEqual((problems, notes), ([], []))
+
     def test_forced_note_names_work_left_behind(self):
         n = self.sm.note("/home/erb", "erb-main3", own=["demo"], left=["~/Programming/demo (uncommitted: pkg/a.py)"])
         self.assertIn("stayed on erb-m2", n)

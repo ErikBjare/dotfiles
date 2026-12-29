@@ -335,7 +335,8 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
     problems, notes = [], []
     for repo in sorted(r for r in set(touched) - own if r.startswith("code/") and os.path.isdir(f"{HOME}/{r}/.git")):
         problems.append(f"~/{repo} (the target has no clone of it: clone it there first)")
-    for repo in sorted(set(touched) & own):
+    # Only repos that exist here: ~/code is per host, so the target may have clones this host lacks.
+    for repo in sorted(r for r in set(touched) & own if os.path.isdir(f"{HOME}/{r}")):
         top = f"{HOME}/{repo}"
         g = lambda *a: subprocess.run(["git", "--no-optional-locks", "-C", top, *a], capture_output=True, text=True)
         bases = {""} | {p for p in touched[repo] if p and os.path.isdir(f"{top}/{p}")}
