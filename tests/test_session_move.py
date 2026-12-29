@@ -215,10 +215,23 @@ class OwnCloneChecks(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertEqual(notes, ["~/code/demo (branch master)"])
 
-    def test_code_repo_missing_on_target_blocks(self):
+    def test_code_repo_missing_on_target_is_a_note_when_clean(self):
         self.code_clone()
-        problems, _ = self.sm.own_clone_checks(['Bash {"command": "cat ~/code/demo/other.py"}'], self.home, set())
-        self.assertEqual(problems, ["~/code/demo (the target has no clone of it: clone it there first)"])
+        problems, notes = self.sm.own_clone_checks(['Bash {"command": "cat ~/code/demo/other.py"}'], self.home, set())
+        self.assertEqual((problems, notes), ([], ["~/code/demo (no clone there yet)"]))
+
+    def test_code_repo_missing_on_target_blocks_on_work(self):
+        self.code_clone()
+        problems, _ = self.sm.own_clone_checks(['Edit {"file_path": "/Users/erb/code/demo/pkg/a.py"}'], self.home, set())
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("the target has no clone of it", problems[0])
+
+    def test_code_alias_matches_target_name_as_written(self):
+        # Here bob -> gptme-bob; the target has only a real ~/code/alias: the name the session used still matches.
+        self.code_clone()
+        problems, notes = self.sm.own_clone_checks(['Bash {"command": "cat ~/code/alias/other.py"}'], self.home,
+                                                   {"code/alias"})
+        self.assertEqual((problems, notes), ([], ["~/code/demo (branch master)"]))
 
     def test_code_repo_only_on_target_is_ignored(self):
         # ssh erb-main3 'cd ~/code/elsewhere && make': the target's clone, nothing of it here.

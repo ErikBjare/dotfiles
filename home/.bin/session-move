@@ -273,12 +273,15 @@ def ancestors(path: str) -> list[str]:
 def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[str], list[str]]:
     """Repos the target has as its own clone, keyed 'Programming/<repo>' (kept out of Syncthing, marker
     .git/not-syncthing-shared there) or 'code/<repo>' (~/code is never synced). Uncommitted work here would not
-    reach it: (blocking problems, notes). A ~/code repo the target has no clone of blocks too.
+    reach it: (blocking problems, notes). Every ~/code repo here counts: one the target has no clone of blocks the same
+    way when it holds the session's work, and is a note otherwise. Names match as written or with a top-level symlink
+    followed (bob -> gptme-bob), on either host, since each host lays out ~/code on its own.
     Only the files this session may have touched count: shared checkouts like erbot always hold other sessions' edits.
     Each repo's dirty files come from one whole-repo `git status` (fail closed if it fails), intersected with every
     path the session named: absolute paths, and relative tokens resolved against the repo root, every directory of
     the repo it mentioned (a `cd` there persists across Bash calls) and its cwd."""
     touched: dict[str, set[str]] = {}
+    names: dict[str, set[str]] = {}  # canonical key -> the keys the session wrote it as
 
     def add(path: str) -> None:
         # Normalize first, so ~/Programming/gptme/../erbot/x.py counts for erbot, not as gptme's "../erbot/x.py".
@@ -286,7 +289,9 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
         p = os.path.normpath(p)
         n = re.match(r"/Users/erb/(Programming|code)/([^/]+)(?:/(.*))?$", p)
         if n:
-            touched.setdefault(repo_key(n.group(1), n.group(2)), set()).add(n.group(3) or "")
+            key = repo_key(n.group(1), n.group(2))
+            touched.setdefault(key, set()).add(n.group(3) or "")
+            names.setdefault(key, set()).add(f"{n.group(1)}/{n.group(2)}")
 
     def scan(text: str) -> None:
         for m in REPO_PATH.finditer(text.replace(HOME, "/Users/erb")):
@@ -335,10 +340,12 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
     # expanded: matching them against every dirty file blocked on other sessions' work; the briefing covers the gap.
     cds = {m for c in shell for m in re.findall(r"(?:^|[;&|(\n])\s*cd\s+([\w.-][\w./-]*)", c)}
     problems, notes = [], []
-    for repo in sorted(r for r in set(touched) - own if r.startswith("code/") and os.path.isdir(f"{HOME}/{r}/.git")):
-        problems.append(f"~/{repo} (the target has no clone of it: clone it there first)")
-    # Only repos that exist here: ~/code is per host, so the target may have clones this host lacks.
-    for repo in sorted(r for r in set(touched) & own if os.path.isdir(f"{HOME}/{r}")):
+    for repo in sorted(touched):
+        on_target = repo in own or bool(names[repo] & own)
+        # Only repos that exist here (~/code is per host, so the target may have clones this host lacks); under
+        # ~/Programming only own clones (the rest syncs). A .git file (worktree, separate git dir) counts.
+        if not os.path.exists(f"{HOME}/{repo}/.git") or not (on_target or repo.startswith("code/")):
+            continue
         top = f"{HOME}/{repo}"
         g = lambda *a: subprocess.run(["git", "--no-optional-locks", "-C", top, *a], capture_output=True, text=True)
         bases = {""} | {p for p in touched[repo] if p and os.path.isdir(f"{top}/{p}")}
@@ -381,9 +388,10 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
             what = (f"git status failed: {r.stderr.strip()[:80]}" if unchecked
                     else f"uncommitted: {', '.join(sorted(dirty)[:4])}" if dirty
                     else "commits not pushed" + (f" on {', '.join(stray[:4])}" if stray else ""))
-            problems.append(f"~/{repo} ({what}; the target has its own clone, so they would not follow)")
+            where = "the target has its own clone" if on_target else "the target has no clone of it"
+            problems.append(f"~/{repo} ({what}; {where}, so they would not follow)")
         else:
-            notes.append(f"~/{repo} (branch {branch})")
+            notes.append(f"~/{repo} (branch {branch})" if on_target else f"~/{repo} (no clone there yet)")
     return problems, notes
 
 
@@ -427,8 +435,9 @@ def note(rcwd: str, host: str, worktrees: list[str] = (), scratch: str = "", rsc
         extra += (" WARNING, moved with --force: work in " + "; ".join(left) + " stayed on erb-m2 and is NOT in "
                   f"{host}'s clone. Don't commit or push those repos here until Erik has synced that work.")
     if clones:
-        extra += (" You worked in " + "; ".join(clones) + f", which {host} keeps as its own git clone (not synced): "
-                  "it may be behind, so check the branch and pull before continuing. If edits you made there seem "
+        extra += (" You worked in " + "; ".join(clones) + f". {host} keeps its own git clone of each (not synced; "
+                  "clone from GitHub where it has none yet): it may be behind, so check the branch and pull before "
+                  "continuing. If edits you made there seem "
                   "missing, they are still uncommitted on erb-m2: say so instead of redoing them.")
     if rscratch:
         extra += f" Your scratchpad {scratch} was copied to {rscratch}; use that path for scratch files from now on."
@@ -496,8 +505,9 @@ def move(args) -> None:
                             + " (--force to move anyway)")
     own = sorted(ssh(args.host, 'for m in "$HOME"/Programming/*/.git/not-syncthing-shared; do '
                      '[ -e "$m" ] && basename "$(dirname "$(dirname "$m")")"; done; true').split())
-    code = sorted(ssh(args.host, 'for g in "$HOME"/code/*/.git; do '
-                      '[ -e "$g" ] && basename "$(dirname "$g")"; done; true').split())  # aliases (bob -> gptme-bob) too
+    # Each name there, as listed and with a symlink followed (bob -> gptme-bob): both count as that host's clone.
+    code = sorted(set(ssh(args.host, 'for g in "$HOME"/code/*/.git; do [ -e "$g" ] && d="$(dirname "$g")" && '
+                          'basename "$d" && basename "$(cd "$d" && pwd -P)"; done; true').split()))
     # The whole session, not the recent window: an edit early in a long session must still block.
     all_calls = [c for t in [tpath, *sorted(glob.glob(f"{tpath[:-6]}/subagents/*.jsonl"))]
                  for c in recent_tool_use(t, n=None, tail=None, cap=None)]  # subagents edit the same trees
