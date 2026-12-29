@@ -99,15 +99,6 @@ interval=60
 full_text=‖
 color=#666666
 
-# Gas Price
-[custom_gas_price]
-command=~/.config/i3blocks/custom_scripts/gas_price.sh
-interval=60
-
-[separator]
-full_text=‖
-color=#666666
-
 # CPU Usage
 [cpu_usage]
 command=~/.config/i3blocks/custom_scripts/cpu_usage.sh
