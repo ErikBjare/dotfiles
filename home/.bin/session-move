@@ -343,7 +343,8 @@ def own_clone_checks(calls: list[str], cwd: str, own: set[str]) -> tuple[list[st
     cds = {m for c in shell for m in re.findall(r"(?:^|[;&|(\n])\s*cd\s+([\w.-][\w./-]*)", c)}
     problems, notes = [], []
     for repo in sorted(touched):
-        on_target = repo in own or bool(names[repo] & own)
+        # Aliases count only for ~/code repos: under ~/Programming only the marker-flagged clone itself is own.
+        on_target = repo in own or (repo.startswith("code/") and bool(names[repo] & own))
         # Only repos that exist here (~/code is per host, so the target may have clones this host lacks); under
         # ~/Programming only own clones (the rest syncs). A .git file (worktree, separate git dir) counts.
         if not os.path.exists(f"{HOME}/{repo}/.git") or not (on_target or repo.startswith("code/")):
@@ -512,8 +513,10 @@ def move(args) -> None:
     own = sorted(ssh(args.host, 'for m in "$HOME"/Programming/*/.git/not-syncthing-shared; do '
                      '[ -e "$m" ] && basename "$(dirname "$(dirname "$m")")"; done; true').split())
     # Each name there, as listed and with a symlink followed (bob -> gptme-bob): both count as that host's clone.
-    code = sorted(set(ssh(args.host, 'for g in "$HOME"/code/*/.git; do [ -e "$g" ] && d="$(dirname "$g")" && '
-                          'basename "$d" && basename "$(cd "$d" && pwd -P)"; done; true').split()))
+    # Only real clones in ~/code there, not links out of it (foo -> ../Programming/foo is the synced copy).
+    code = sorted(set(ssh(args.host, 'c="$(cd "$HOME/code" 2>/dev/null && pwd -P)"; for g in "$HOME"/code/*/.git; do '
+                          '[ -e "$g" ] && d="$(cd "$(dirname "$g")" && pwd -P)" && [ "$(dirname "$d")" = "$c" ] && '
+                          'basename "$(dirname "$g")" && basename "$d"; done; true').split()))
     # The whole session, not the recent window: an edit early in a long session must still block.
     all_calls = [c for t in [tpath, *sorted(glob.glob(f"{tpath[:-6]}/subagents/*.jsonl"))]
                  for c in recent_tool_use(t, n=None, tail=None, cap=None)]  # subagents edit the same trees

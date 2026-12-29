@@ -267,6 +267,7 @@ class OwnCloneChecks(unittest.TestCase):
         os.symlink("../Programming/demo", f"{self.home}/code/pd")
         call = ['Edit {"file_path": "/Users/erb/code/pd/pkg/a.py"}']
         self.assertEqual(self.sm.own_clone_checks(call, self.home, set()), ([], []))  # synced: not checked
+        self.assertEqual(self.sm.own_clone_checks(call, self.home, {"code/pd"}), ([], []))  # alias on target too
         self.assertBlocks(self.sm.own_clone_checks(call, self.home, {"Programming/demo"}), "pkg/a.py")
 
     def test_forced_note_names_work_left_behind(self):
