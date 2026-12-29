@@ -257,8 +257,10 @@ REPO_PATH = re.compile(r"(?:/Users/erb|~)/(Programming|code)/([^\s'\"`)\]:;,/\\]
 def repo_key(base: str, name: str) -> str:
     """'code/gptme-bob' for code/bob: a top-level symlink to a sibling (bob -> gptme-bob) names the same repo."""
     link = f"{HOME}/{base}/{name}"
-    if os.path.islink(link) and "/" not in (t := os.readlink(link)):
-        name = t
+    if os.path.islink(link):
+        real = os.path.realpath(link)
+        if os.path.dirname(real) == os.path.realpath(f"{HOME}/{base}"):
+            name = os.path.basename(real)
     return f"{base}/{name}"
 
 
@@ -495,7 +497,7 @@ def move(args) -> None:
     own = sorted(ssh(args.host, 'for m in "$HOME"/Programming/*/.git/not-syncthing-shared; do '
                      '[ -e "$m" ] && basename "$(dirname "$(dirname "$m")")"; done; true').split())
     code = sorted(ssh(args.host, 'for g in "$HOME"/code/*/.git; do '
-                      '[ -e "$g" ] && [ ! -L "$(dirname "$g")" ] && basename "$(dirname "$g")"; done; true').split())
+                      '[ -e "$g" ] && basename "$(dirname "$g")"; done; true').split())  # aliases (bob -> gptme-bob) too
     # The whole session, not the recent window: an edit early in a long session must still block.
     all_calls = [c for t in [tpath, *sorted(glob.glob(f"{tpath[:-6]}/subagents/*.jsonl"))]
                  for c in recent_tool_use(t, n=None, tail=None, cap=None)]  # subagents edit the same trees

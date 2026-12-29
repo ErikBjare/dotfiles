@@ -226,6 +226,14 @@ class OwnCloneChecks(unittest.TestCase):
                                                    self.home, {"code/elsewhere"})
         self.assertEqual((problems, notes), ([], []))
 
+    def test_code_absolute_symlink_resolves(self):
+        self.code_clone()
+        os.symlink(f"{self.home}/code/demo", f"{self.home}/code/abs")
+        problems, _ = self.sm.own_clone_checks(['Bash {"command": "echo >> ~/code/abs/pkg/a.py"}'], self.home,
+                                               {"code/demo"})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("~/code/demo", problems[0])
+
     def test_forced_note_names_work_left_behind(self):
         n = self.sm.note("/home/erb", "erb-main3", own=["demo"], left=["~/Programming/demo (uncommitted: pkg/a.py)"])
         self.assertIn("stayed on erb-m2", n)
