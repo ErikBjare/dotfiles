@@ -2417,8 +2417,10 @@ def main(argv=None):
                     help="long-running mode: Prometheus /metrics (app groups + system) and local spike snapshots")
     ap.add_argument("--spike-dir", default="~/.local/state/hogs/spikes", help="--serve: where spike snapshots go")
     ap.add_argument("--spike-load", type=float, help="--serve: load that triggers a snapshot (default 3 x cores)")
-    ap.add_argument("--spike-swapout", type=float, default=200,
-                    help="--serve: swap-outs per second that trigger a snapshot (memory pressure triggers on escalation)")
+    # macOS swaps a little all the time: at 200 a second, 251 of 290 snapshots in four days were only that (median 970).
+    ap.add_argument("--spike-swapout", type=float, default=3000 if sys.platform == "darwin" else 200,
+                    help="--serve: swap-outs per second that trigger a snapshot (default 3000 on macOS, 200 on Linux; "
+                         "memory pressure triggers on escalation)")
     ap.add_argument("--spike-every", type=float, default=600, help="--serve: min seconds between snapshots")
     ap.add_argument("--color", action="store_true", help="force color in --once output")
     ap.add_argument("-H", "--host", help="run on this host over ssh")
