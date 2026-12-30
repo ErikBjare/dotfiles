@@ -11,4 +11,4 @@ case $LEVEL in
   *) COLOR=0xffffffff ;;
 esac
 
-sketchybar --set "$NAME" label="${FREE:-?}% free" icon.color="$COLOR" label.color="$COLOR"
+"${0%/*}/set.sh" label="${FREE:-?}% free" icon.color="$COLOR" label.color="$COLOR"

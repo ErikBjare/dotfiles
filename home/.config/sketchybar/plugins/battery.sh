@@ -38,4 +38,4 @@ else
   COLOR="0xffffffff"  # White for normal battery
 fi
 
-sketchybar --set $NAME icon="$ICON" label="${PERCENTAGE}%" icon.color="$COLOR" label.color="$COLOR"
+"${0%/*}/set.sh" icon="$ICON" label="${PERCENTAGE}%" icon.color="$COLOR" label.color="$COLOR"
