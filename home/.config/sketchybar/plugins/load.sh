@@ -12,4 +12,4 @@ case $(awk -v l="$L1" -v n="$NCPU" 'BEGIN{print (l>=n)?2:(l>=n/2)?1:0}') in
   *) COLOR=0xffffffff ;;
 esac
 
-sketchybar --set "$NAME" label="$L1 $L5 $L15" icon.color="$COLOR" label.color="$COLOR"
+"${0%/*}/set.sh" label="$L1 $L5 $L15" icon.color="$COLOR" label.color="$COLOR"
