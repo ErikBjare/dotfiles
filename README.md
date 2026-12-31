@@ -165,8 +165,8 @@ or while the status bar is hidden. Failed or stale saves show a tmux message.
 in place of continuum, whose restore is lost if any tmux call hangs in the plugin
 loader. It ends stuck clients, compares the windows with the save, tries once
 more if some are missing, and logs to `~/.local/state/tmux/restore-on-start.log`.
-Then `tmux-resume-agents --apply` resumes the agents. `~/tmux_no_auto_restore`
-turns the restore off.
+Agents come back as shells: run `tmux-resume-agents --apply` to resume them.
+`~/tmux_no_auto_restore` turns the restore off.
 
 ## tmux-run
 
