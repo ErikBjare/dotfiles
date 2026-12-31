@@ -325,6 +325,49 @@ class SaveAndResumeTests(TmuxServerTest):
             self.a.restore_activity([{"dest": self.pane, **entry}], 0)
             self.assertEqual(self.options(), now)
 
+    def test_a_turn_sent_to_the_background_is_followed(self):
+        home = Path(self.tmp, "home")
+        projects = home / ".claude/projects/-x"
+        projects.mkdir(parents=True)
+
+        def write(sid, *records):
+            (projects / f"{sid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+
+        said = {"type": "user", "message": {"content": "hi"}}
+        with mock.patch.object(self.a, "HOME", str(home)):
+            write("a", said, {"type": "continued-in", "continuedInSessionId": "b"}, {"type": "mode"})
+            self.assertEqual(self.a.continued_in("a"), "a")  # b has no transcript
+            write("b", said, {"type": "continued-in", "continuedInSessionId": "c"})
+            write("c", said)
+            self.assertEqual(self.a.continued_in("a"), "c")
+            # The pane's own conversation went on after the hand-over.
+            write("b", said, {"type": "continued-in", "continuedInSessionId": "c"}, said)
+            self.assertEqual(self.a.continued_in("a"), "b")
+            write("b", {"type": "continued-in", "continuedInSessionId": "a"})  # a loop ends
+            self.assertIn(self.a.continued_in("a"), ("a", "b"))
+
+    def test_trust_prompt_is_answered_whatever_the_question_says(self):
+        def answer(question, down_works=True):
+            sent, row = [], [0]
+
+            def fake(*args):
+                if args[0] == "send-keys":
+                    sent.append(args[-1])
+                    row[0] = 1 if args[-1] == "Down" and down_works else row[0]
+                mark = ["❯" if row[0] == i else " " for i in range(2)]
+                screen = f" {question}\n {mark[0]} No, exit\n {mark[1]} Yes, I trust this folder\n enter to confirm\n"
+                return types.SimpleNamespace(stdout=screen)
+
+            with mock.patch.object(self.a, "tmux", fake), mock.patch.object(self.a.time, "sleep"):
+                return self.a.answer_trust_prompt("%1", 0.2), sent
+
+        for question in ("Trust this folder?", "Is this a project you created or one you trust?"):
+            self.assertEqual(answer(question), (True, ["Down", "Enter"]))
+        # Still on "No, exit": Enter would end the session.
+        ok, sent = answer("Trust this folder?", down_works=False)
+        self.assertFalse(ok)
+        self.assertNotIn("Enter", sent)
+
     def test_session_in_another_tmux_server_counts_as_running(self):
         other = os.path.join(self.tmp, "other")  # same socket directory
         subprocess.run(["tmux", "-S", other, "-f", "/dev/null", "new-session", "-d", "sh"], check=True)
