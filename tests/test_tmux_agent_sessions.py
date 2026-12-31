@@ -265,6 +265,66 @@ class SaveAndResumeTests(TmuxServerTest):
             time.sleep(0.1)
         self.assertTrue(os.path.exists(mark))
 
+    def options(self):
+        fmt = " ".join("#{%s}" % o for o in ("@agent-state", "@agent-state-since", "@agent-ask", "@agent-seen"))
+        return self.tmux("display", "-p", "-t", self.pane, fmt).rstrip("\n").split(" ")
+
+    def report(self, state):
+        env = {**os.environ, "TMUX": f"{self.sock},0,0", "TMUX_PANE": self.pane, "HOME": self.a.HOME}
+        subprocess.run(["sh", HOOK, state], input="{}", text=True, env=env, check=True)
+
+    def test_save_records_the_last_turn(self):
+        for option, value in (("session", SID), ("state", "done"), ("state-since", "1000"), ("seen", "1000")):
+            self.tmux("set", "-p", "-t", self.pane, f"@agent-{option}", value)
+        with mock.patch.object(self.a, "agent_process", return_value=("claude", ["claude"])):
+            entry, = self.save("1")["panes"]
+        self.assertEqual([entry[k] for k in ("state", "since", "ask", "seen")], ["done", "1000", "", "1000"])
+
+    def test_resumed_pane_gets_its_last_turn_back(self):
+        entry = {"dest": self.pane, "state": "waiting", "since": "1000", "ask": "1000", "seen": ""}
+        # Not started yet: nothing to correct, and it is still to do.
+        self.assertEqual(self.a.restore_activity([entry], 0), [entry])
+        self.assertEqual(self.options()[0], "")
+        # Started: the hook says idle as of now.
+        self.report("idle")
+        self.assertGreater(int(self.options()[1]), 1000)
+        self.assertEqual(self.a.restore_activity([entry], 0), [])
+        self.assertEqual(self.options(), ["done", "1000", "1000", ""])
+        # The next turn counts from its own start.
+        self.report("working")
+        self.assertGreater(int(self.options()[1]), 1000)
+
+    def test_resume_after_agents_died_under_a_live_tmux(self):
+        # The pane still has the dead agent's options; the resumed one reports later.
+        for option, value in (("state", "done"), ("state-since", "1000"), ("ask", "900"), ("seen", "1000")):
+            self.tmux("set", "-p", "-t", self.pane, f"@agent-{option}", value)
+        pid, start = self.a.server_info()
+        path = os.path.join(self.tmp, "map.json")
+        Path(path).write_text(json.dumps({
+            "saved_at": int(time.time()), "server_pid": pid, "server_start": start, "panes": [{
+                "target": "elsewhere:9.9", "pane_id": self.pane, "harness": "claude", "session_id": SID,
+                "cwd": self.tmp, "state": "done", "since": "1000", "ask": "", "seen": "1000",
+                "resume": ["sh", "-c", f"sleep 1; sh {HOOK} idle </dev/null"],
+            }]}))
+        args = types.SimpleNamespace(file=path, latest=False, only=None, apply=True, stagger=0, max_load=1e9)
+        with mock.patch.object(self.a, "answer_trust_prompt", return_value=False), \
+                mock.patch.object(self.a, "restore_activity", wraps=self.a.restore_activity) as restore:
+            self.a.cmd_resume(args)
+        self.assertEqual(restore.call_args_list[1].args[0][0]["session_id"], SID)  # still to do after the first look
+        self.assertEqual(self.options(), ["done", "1000", "", "1000"])
+
+    def test_a_new_or_cut_off_turn_is_left_alone(self):
+        self.report("working")
+        now = self.options()
+        self.a.restore_activity([{"dest": self.pane, "state": "done", "since": "1000"}], 0)
+        self.assertEqual(self.options(), now)
+        self.report("idle")
+        now = self.options()
+        # Cut off mid-turn, and a map from before `since` was saved.
+        for entry in ({"state": "working", "since": "1000"}, {"state": "done"}):
+            self.a.restore_activity([{"dest": self.pane, **entry}], 0)
+            self.assertEqual(self.options(), now)
+
     def test_session_in_another_tmux_server_counts_as_running(self):
         other = os.path.join(self.tmp, "other")  # same socket directory
         subprocess.run(["tmux", "-S", other, "-f", "/dev/null", "new-session", "-d", "sh"], check=True)

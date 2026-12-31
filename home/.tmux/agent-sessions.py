@@ -10,7 +10,8 @@ records each pane's session id so they can be resumed instead.
   save      @resurrect-hook-post-save-all: writes agents_<time>_<server pid>.json
             in the resurrect dir and points `last-agents` at it.
   resume    dry run by default: what would be resumed where. --apply sends
-            `cd <cwd> && <resume command>` to each pane, one at a time.
+            `cd <cwd> && <resume command>` to each pane, one at a time, then
+            gives the pane back the state and time of its last turn, for vtabs.
 
 Session ids come from, in order: ~/.claude/sessions/<pid>.json (Claude Code,
 live processes only), the pane option @agent-session (set by
@@ -84,6 +85,7 @@ PANE_FIELDS = [
     "pane_id", "session_name", "window_index", "pane_index", "pane_pid",
     "pane_current_command", "pane_current_path", "pane_title",
     "@agent-session", "@agent-state", "@agent-title-conv",
+    "@agent-state-since", "@agent-ask", "@agent-seen",
 ]
 
 
@@ -400,6 +402,10 @@ def collect(procs=None, previous=None):
             "session_id": sid,
             "source": source,
             "state": p["@agent-state"],
+            "since": p["@agent-state-since"],
+            # vtabs' marks on this turn: ended with a question, looked at.
+            "ask": p["@agent-ask"],
+            "seen": p["@agent-seen"],
             "title": p["pane_title"],
             # Claude files a transcript under the directory it started in.
             "cwd": (cc or {}).get("cwd") or p["pane_current_path"],
@@ -635,6 +641,43 @@ def blocker(e, live, occupied, panes):
     return None
 
 
+def restore_activity(entries, timeout):
+    """Give resumed panes back the state and time of their last turn.
+
+    A resumed agent reports "idle" as of now, so vtabs would show every session
+    as minutes old and drop its "asks"/"seen" marks. Waits up to `timeout`
+    seconds for that report, and leaves a pane alone once it says anything
+    else: it has a new turn. A turn the restart cut off (working, blocked) has
+    no end to show and stays idle. Returns the entries still not started."""
+    todo = {e["dest"]: e for e in entries
+            if e.get("state") in ("done", "waiting", "idle", "error") and (e.get("since") or "").isdigit()}
+    deadline = time.time() + timeout
+    while todo:
+        panes = {}
+        for p in list_panes():
+            panes[p["pane_id"]] = panes[p["target"]] = p
+        for dest, e in list(todo.items()):
+            p = panes.get(dest)
+            if p and not p["@agent-state"]:
+                continue  # not started yet
+            del todo[dest]
+            if not p or p["@agent-state"] != "idle":
+                continue
+            # Its background work is gone, so a waiting turn is a finished one.
+            state = "done" if e["state"] == "waiting" else e["state"]
+            # Only while still idle, in one tmux command: a prompt sent
+            # meanwhile must not have its "working" overwritten.
+            sets = [f"set-option -p -t {p['pane_id']} {k} {v}" for k, v in (
+                ("@agent-state-since", e["since"]), ("@agent-state", state),
+                ("@agent-ask", e.get("ask")), ("@agent-seen", e.get("seen")),
+            ) if (v or "").isalnum()]
+            tmux("if-shell", "-F", "-t", p["pane_id"], "#{==:#{@agent-state},idle}", " ; ".join(sets))
+        if not todo or time.time() >= deadline:
+            break
+        time.sleep(1)
+    return list(todo.values())
+
+
 def cmd_resume(args):
     path, doc = load_map(args)
     saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(doc.get("saved_at", 0)))
@@ -663,6 +706,7 @@ def cmd_resume(args):
     # One at a time, `--stagger` seconds apart (the trust-prompt watch counts
     # toward it), and not while the machine is already loaded: dozens of
     # agents starting at once is how a restore turns into the next crash.
+    resumed = []
     for i, e in enumerate(todo):
         wait_for_load(args.max_load, quiet=False)
         started = time.time()
@@ -673,12 +717,20 @@ def cmd_resume(args):
             continue
         line = f"cd {shlex.quote(e['cwd'])} && {shlex.join(e['resume'])}"
         print(f"[{i + 1}/{len(todo)}] {e['target']}: {shlex.join(e['resume'])}", flush=True)
+        # An agent killed under a live tmux left its last state in the pane.
+        # Clear it, so that restore_activity sees when the resumed one reports.
+        for option in ("state", "state-since", "ask", "seen"):
+            tmux("set-option", "-pu", "-t", e["dest"], f"@agent-{option}")
         tmux("send-keys", "-t", e["dest"], "-l", line)
         tmux("send-keys", "-t", e["dest"], "Enter")
+        resumed.append(e)
         if e["harness"] == "claude" and answer_trust_prompt(e["dest"], max(args.stagger, 10)):
             print("  answered the folder trust prompt (yes)", flush=True)
         if i + 1 < len(todo):
             time.sleep(max(0.0, args.stagger - (time.time() - started)))
+        # The ones that are up by now; the slow ones get their time at the end.
+        resumed = restore_activity(resumed, 0)
+    restore_activity(resumed, 60)
     return 0
 
 
