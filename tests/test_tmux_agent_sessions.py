@@ -345,6 +345,8 @@ class SaveAndResumeTests(TmuxServerTest):
             self.assertEqual(self.a.continued_in("a"), "b")
             write("b", {"type": "continued-in", "continuedInSessionId": "a"})  # a loop ends
             self.assertIn(self.a.continued_in("a"), ("a", "b"))
+            (projects / "d.jsonl").mkdir()  # unreadable: resume it as it is
+            self.assertEqual(self.a.continued_in("d"), "d")
 
     def test_trust_prompt_is_answered_whatever_the_question_says(self):
         def answer(question, down_works=True):

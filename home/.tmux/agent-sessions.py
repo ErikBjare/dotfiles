@@ -556,19 +556,22 @@ def continued_in(sid):
         paths = glob.glob(os.path.join(HOME, ".claude/projects/*", f"{sid}.jsonl"))
         target = None
         for path in paths:
-            with open(path, errors="replace") as f:
-                for line in f:
+            try:
+                with open(path, errors="replace") as f:
                     # Cheap test first: transcripts run to many MB.
-                    if '"continued-in"' not in line and (target is None or '"message"' not in line):
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except ValueError:
-                        continue
-                    if record.get("type") == "continued-in":
-                        target = record.get("continuedInSessionId")
-                    elif record.get("type") in ("user", "assistant") and not record.get("isSidechain"):
-                        target = None
+                    lines = [x for x in f if '"continued-in"' in x or '"message"' in x]
+            except OSError:
+                return sid
+            # Only what follows the last hand-over matters.
+            for line in lines[max((i for i, x in enumerate(lines) if '"continued-in"' in x), default=len(lines)):]:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("type") == "continued-in":
+                    target = record.get("continuedInSessionId")
+                elif record.get("type") in ("user", "assistant") and not record.get("isSidechain"):
+                    target = None
         if not target or not transcript_exists("claude", target):
             return sid
         sid = target

@@ -4772,6 +4772,7 @@ def restored():
     sidebars again if the save had any."""
     saved = saved_sidebars()
     if not saved:
+        tmux("set-option", "-gu", "@vtabs-suspended")  # else ensure() does nothing
         ensure()
         return
     fmt = SEP.join("#{%s}" % f for f in (

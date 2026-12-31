@@ -33,6 +33,7 @@ FRESH = 300  # a server older than this is reloading its config, not starting
 STUCK = 20  # seconds; these scripts' tmux calls take milliseconds
 PLUGINS_WAIT = 45
 RESTORE_WAIT = 300
+PATIENT = 12  # tries of 5 s, for the answers everything else depends on
 
 
 def log(text):
@@ -43,6 +44,7 @@ def log(text):
 
 
 def tmux(sock, *args, tries=3):
+    """The output, or None if tmux never answered: not the same as nothing."""
     for _ in range(tries):
         try:
             return subprocess.run(
@@ -50,7 +52,7 @@ def tmux(sock, *args, tries=3):
             ).stdout.rstrip("\n")
         except subprocess.TimeoutExpired:
             log(f"no answer in 5 s: tmux {args[0]}")
-    return ""
+    return None
 
 
 def seconds(etime):
@@ -117,7 +119,10 @@ def saved_windows(save):
 
 
 def missing_windows(sock, save):
-    now = tmux(sock, "list-windows", "-a", "-F", "#{session_name}\t#{window_index}")
+    """Windows of the save that tmux doesn't have, or None if it doesn't say."""
+    now = tmux(sock, "list-windows", "-a", "-F", "#{session_name}\t#{window_index}", tries=PATIENT)
+    if now is None:
+        return None
     return saved_windows(save) - {tuple(line.split("\t")) for line in now.splitlines()}
 
 
@@ -144,7 +149,10 @@ def main(sock, server_pid, server_start):
     server_pid = int(server_pid)
     if os.path.basename(sock) != "default" or time.time() - int(server_start) > FRESH:
         return
-    if tmux(sock, "show", "-gqv", "@restore-on-start") != "on" or HALT.exists():
+    wanted = tmux(sock, "show", "-gqv", "@restore-on-start", tries=PATIENT)
+    if wanted is None:
+        log("tmux doesn't answer: nothing restored")
+    if wanted != "on" or HALT.exists():
         return
     if tmux(sock, "show", "-gqv", "@restore-on-start-ran"):
         return
@@ -164,13 +172,17 @@ def main(sock, server_pid, server_start):
     for _ in range(2):
         run_restore(sock, server_pid)
         missing = missing_windows(sock, save)
-        if not missing:
+        if not missing:  # all back, or no answer: don't restore on top of it
             break
         log("missing: " + " ".join(sorted(":".join(w) for w in missing)))
-    log(f"{total - len(missing)} of {total} windows are back")
+    if missing is None:
+        log("tmux doesn't answer: can't tell which windows are back")
+        text = f"tmux restore: could not check the {total} windows, save: {save}"
+    else:
+        log(f"{total - len(missing)} of {total} windows are back")
     if missing:
         text = f"tmux restore: {len(missing)} of {total} windows are missing, save: {save}"
-    else:
+    elif missing is not None:
         text = f"tmux: all {total} windows are back. Agents: tmux-resume-agents"
     tmux(sock, "display-message", "-d", "10000", text)
     finish_plugins(server_pid)

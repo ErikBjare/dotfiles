@@ -3079,6 +3079,13 @@ class RestoredTests(ServerCase):
         self.assertEqual(self.tmux("show", "-gqv", "@vtabs-enabled"), "")
         self.assertEqual([p[1] for p in self.panes("main:1")], ["main"])
 
+    def test_enabled_sidebars_come_up_even_if_the_save_had_none(self):
+        self.tmux("set", "-g", "@resurrect-dir", self.tmp)
+        self.tmux("set", "-g", "@vtabs-enabled", "on")
+        self.tmux("set", "-g", "@vtabs-suspended", "1")  # as the pre-restore hook does
+        self.vtabs("restored")
+        self.wait_for(lambda: [p[1] for p in self.panes("main:1")] == ["side", "main"])
+
 
 class NoShimServerTests(ServerCase):
     # Set before the server starts: vtabs.conf runs `ensure` in the background

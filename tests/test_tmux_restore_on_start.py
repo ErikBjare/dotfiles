@@ -105,6 +105,29 @@ tmux new-window -d -t work:2 sh; tmux new-session -d -s play sh; tmux move-windo
         self.assertIn("missing: work:1 work:2", self.log())
         self.assertIn("1 of 3 windows are back", self.log())
 
+    def test_no_answer_is_not_the_same_as_no_windows(self):
+        self.fake_restore(self.ALL)
+        real = self.m.tmux
+        silent = {"list-windows"}
+
+        def fake(sock, *args, tries=3):
+            return None if args[0] in silent else real(sock, *args, tries=tries)
+
+        with mock.patch.object(self.m, "tmux", fake):
+            self.run_script()
+        self.assertEqual(self.runs(), 1)  # not restored a second time on top
+        self.assertIn("can't tell which windows are back", self.log())
+        self.assertNotIn("0 of 3", self.log())
+        # Never an answer at all: said in the log, not skipped without a word.
+        silent.add("show")
+        with mock.patch.object(self.m, "tmux", fake):
+            self.run_script()
+        self.assertIn("nothing restored", self.log())
+
+    def test_a_silent_tmux_gives_none(self):
+        with mock.patch.object(self.m.subprocess, "run", side_effect=subprocess.TimeoutExpired("tmux", 5)):
+            self.assertIsNone(self.m.tmux(self.sock, "show"))
+
     def test_leaves_other_servers_alone(self):
         self.fake_restore(self.ALL)
         scratch = os.path.join(self.tmp, "scratch")
