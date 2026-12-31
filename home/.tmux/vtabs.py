@@ -103,6 +103,7 @@ automatically.
     vtabs.py SOCKET refresh           wake the hub (windows added/closed)
     vtabs.py SOCKET tidy              close windows left with only a sidebar
     vtabs.py SOCKET fit               restore sidebar width after a resize
+    vtabs.py SOCKET restored          restart the sidebars after a tmux-resurrect restore
     vtabs.py SOCKET latest            go to the latest blocked/error/unseen window
     vtabs.py SOCKET expire %PANE SINCE  waiting -> done if still that turn (timer)
     vtabs.py SOCKET seen              mark finished turns on focused clients seen
@@ -4715,6 +4716,19 @@ def refresh():
         tmux(*args[:-1])
 
 
+def sidebar_command():
+    """The shell command a sidebar pane runs."""
+    script = os.path.abspath(__file__)
+    shim = pane_shim_path()
+    if shim is not None:
+        exit_log = str(cache_dir() / "sidebar-exits.log")
+        return "exec " + " ".join(
+            shlex.quote(a)
+            for a in (str(shim), script, SOCKET, str(hub_socket_path()), exit_log, sys.executable)
+        )
+    return f"exec python3 {shlex.quote(script)} {shlex.quote(SOCKET)} render"
+
+
 def ensure(target=None):
     if not enabled():
         return
@@ -4726,16 +4740,7 @@ def ensure(target=None):
     if not need:
         refresh()
         return
-    script = os.path.abspath(__file__)
-    shim = pane_shim_path()
-    if shim is not None:
-        exit_log = str(cache_dir() / "sidebar-exits.log")
-        cmd = "exec " + " ".join(
-            shlex.quote(a)
-            for a in (str(shim), script, SOCKET, str(hub_socket_path()), exit_log, sys.executable)
-        )
-    else:
-        cmd = f"exec python3 {shlex.quote(script)} {shlex.quote(SOCKET)} render"
+    cmd = sidebar_command()
     split = f"split-window -fhbd -l {width()} -t "
     to_split = [
         ("if-shell", "-F", "-t", wid, HAS_SIDEBAR, "", split + f"{wid} {tmux_quote(cmd)}")
@@ -4744,6 +4749,56 @@ def ensure(target=None):
     ensure_hub()
     _tmux_batch(to_split)
     refresh()
+
+
+def saved_sidebars():
+    """(session, window index, pane index) of the sidebars in tmux-resurrect's last save."""
+    rdir = os.path.expandvars(option("@resurrect-dir") or "~/.tmux/resurrect")
+    try:
+        text = Path(os.path.expanduser(rdir), "last").read_text(errors="replace")
+    except OSError:
+        return set()
+    rows = (line.split("\t") for line in text.splitlines() if line.startswith("pane\t"))
+    return {
+        (r[1], r[2], r[5]) for r in rows
+        # The title counts only for the Python fallback: any program can set it.
+        if len(r) > 9 and (r[9].startswith("vtabs-pane") or r[6] == "vtabs" and r[9].lower().startswith("python"))
+    }
+
+
+def restored():
+    """After a tmux-resurrect restore: sidebars come back as idle shells showing
+    old text (resurrect records a pane's child process, and a sidebar has none).
+    Start real ones in the same panes, so that no pane index moves, and show
+    sidebars again if the save had any."""
+    saved = saved_sidebars()
+    if not saved:
+        tmux("set-option", "-gu", "@vtabs-suspended")  # else ensure() does nothing
+        ensure()
+        return
+    fmt = SEP.join("#{%s}" % f for f in (
+        "session_name", "window_index", "pane_index", "pane_id", "pane_current_command",
+        "@vtabs", "pane_title", "pane_start_command"))
+    rows = [line.split(SEP) for line in tmux("list-panes", "-a", "-F", fmt).stdout.splitlines()]
+    # A shell resurrect made: it replays the pane's saved text, or got its title.
+    dead = [
+        r[3] for r in rows
+        if tuple(r[:3]) in saved and r[4] in SHELLS and not r[5]
+        and (r[6] == "vtabs" or "pane_contents" in r[7])
+    ]
+    # Suspended: no hook may split in a second sidebar meanwhile, while the hub
+    # already counts sidebars as shown.
+    tmux("set-option", "-g", "@vtabs-suspended", "1", ";", "set-option", "-g", "@vtabs-enabled", "on")
+    try:
+        ensure_hub()
+        cmd = sidebar_command()
+        for pid in dead:
+            tmux("respawn-pane", "-k", "-t", pid, cmd)
+        time.sleep(1)  # the new sidebars mark their panes (@vtabs)
+    finally:
+        tmux("set-option", "-gu", "@vtabs-suspended")
+    ensure()
+    fit()
 
 
 def tmux_quote(text):
@@ -5304,6 +5359,7 @@ def main(argv):
         "toggle": toggle,
         "focus": focus,
         "ensure": ensure,
+        "restored": restored,
         "refresh": refresh,
         "tidy": tidy,
         "fit": fit,

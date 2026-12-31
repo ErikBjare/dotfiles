@@ -159,8 +159,14 @@ sidebar scans with one `ps` and one `lsof` every 10 s.
 the tmux server starts (`run-shell -b` in `master.conf`, one loop per server via
 a pidfile). It replaces continuum's save trigger, a `#()` job in `status-right`
 that silently stops when status-right is reset while another tmux server runs,
-or while the status bar is hidden. Continuum still restores on start. Failed or
-stale saves show a tmux message.
+or while the status bar is hidden. Failed or stale saves show a tmux message.
+
+`home/.tmux/restore-on-start.py` restores the last save when the server starts,
+in place of continuum, whose restore is lost if any tmux call hangs in the plugin
+loader. It ends stuck clients, compares the windows with the save, tries once
+more if some are missing, and logs to `~/.local/state/tmux/restore-on-start.log`.
+Agents come back as shells: run `tmux-resume-agents --apply` to resume them.
+`~/tmux_no_auto_restore` turns the restore off.
 
 ## tmux-run
 

@@ -3046,6 +3046,48 @@ class ServerTests(ServerCase):
         self.assertEqual(self.sidebar("main:1"), side)  # same sidebar pane survived
 
 
+class RestoredTests(ServerCase):
+    def test_dead_sidebars_from_a_resurrect_restore_are_restarted_in_place(self):
+        # As after a restore: pane 0 is a shell with the sidebar's old title.
+        self.tmux("set", "-g", "pane-base-index", "0")
+        self.tmux("split-window", "-fhbd", "-l", "30", "-t", "main:1", "sh")
+        dead, agent = (p[0] for p in self.panes("main:1"))
+        self.tmux("select-pane", "-t", dead, "-T", "vtabs")
+        # The user's own shell at the same place in a window without a sidebar.
+        self.tmux("split-window", "-fhbd", "-l", "30", "-t", "main:2", "sh")
+        own = self.panes("main:2")[0][0]
+        self.tmux("select-pane", "-t", own, "-T", "vtabs")
+        rdir = Path(self.tmp, "resurrect")
+        rdir.mkdir()
+        rows = [
+            ["pane", "main", "1", "1", ":*", "0", "vtabs", ":/", "0", "vtabs-pane-b3ff", ":"],
+            ["pane", "main", "1", "1", ":*", "1", "agent", ":/", "1", "sleep", ":sleep 600"],
+            ["pane", "main", "2", "0", ":", "0", "vtabs", ":/", "0", "sh", ":"],  # only its title says so
+        ]
+        Path(rdir, "last").write_text("".join("\t".join(r) + "\n" for r in rows))
+        self.tmux("set", "-g", "@resurrect-dir", str(rdir))
+        self.vtabs("restored")
+        self.wait_for(lambda: [p[:2] for p in self.panes("main:1")] == [[dead, "side"], [agent, "main"]])
+        self.assertEqual(self.tmux("show", "-gqv", "@vtabs-enabled"), "on")
+        self.assertEqual(self.tmux("show", "-gqv", "@vtabs-suspended"), "")
+        # The other window gets a sidebar of its own; the shell is untouched.
+        self.wait_for(lambda: [p[1] for p in self.panes("main:2")] == ["side", "main", "main"])
+        self.assertEqual(self.panes("main:2")[1][0], own)
+
+    def test_sidebars_stay_hidden_if_the_save_had_none(self):
+        self.tmux("set", "-g", "@resurrect-dir", self.tmp)
+        self.vtabs("restored")
+        self.assertEqual(self.tmux("show", "-gqv", "@vtabs-enabled"), "")
+        self.assertEqual([p[1] for p in self.panes("main:1")], ["main"])
+
+    def test_enabled_sidebars_come_up_even_if_the_save_had_none(self):
+        self.tmux("set", "-g", "@resurrect-dir", self.tmp)
+        self.tmux("set", "-g", "@vtabs-enabled", "on")
+        self.tmux("set", "-g", "@vtabs-suspended", "1")  # as the pre-restore hook does
+        self.vtabs("restored")
+        self.wait_for(lambda: [p[1] for p in self.panes("main:1")] == ["side", "main"])
+
+
 class NoShimServerTests(ServerCase):
     # Set before the server starts: vtabs.conf runs `ensure` in the background
     # at startup, which would otherwise compile the shim if it got to run late.

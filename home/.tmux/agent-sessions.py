@@ -61,7 +61,11 @@ SHELLS = {"zsh", "fish", "bash", "sh", "-zsh", "-fish", "-bash", "-sh"}
 RESTORE_WINDOW = 24 * 3600  # seconds after tmux starts that a restore is resumable
 # Harnesses whose SessionEnd hook clears @agent-session on a clean exit.
 CLEAN_EXIT_CLEARS = ("claude", "codex")
-TRUST_PROMPT = "Is this a project you created or one you trust?"
+# Claude's folder trust prompt, by its two answers: the question above them has
+# been reworded before (2.1.358: "Trust this folder?"). "❯" marks the selected one.
+TRUST_NO = re.compile(r"^\W*❯\s*(\d+\.\s*)?No, exit", re.M)
+TRUST_YES = re.compile(r"^\W*❯\s*(\d+\.\s*)?Yes, I trust", re.M)
+TRUST_ANY = re.compile(r"Yes, I trust")
 
 
 def tmux(*args):
@@ -541,6 +545,39 @@ def transcript_exists(harness, sid):
     return bool(glob.glob(pattern))
 
 
+def continued_in(sid):
+    """The Claude session that `sid` went on in, or `sid` itself. A turn sent to
+    the background runs on under a new id with its own transcript, while the
+    pane keeps the old one; the old transcript only names it (continued-in).
+    Not followed if the conversation also went on in the old transcript."""
+    seen = set()
+    while sid not in seen:
+        seen.add(sid)
+        paths = glob.glob(os.path.join(HOME, ".claude/projects/*", f"{sid}.jsonl"))
+        target = None
+        for path in paths:
+            try:
+                with open(path, errors="replace") as f:
+                    # Cheap test first: transcripts run to many MB.
+                    lines = [x for x in f if '"continued-in"' in x or '"message"' in x]
+            except OSError:
+                return sid
+            # Only what follows the last hand-over matters.
+            for line in lines[max((i for i, x in enumerate(lines) if '"continued-in"' in x), default=len(lines)):]:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("type") == "continued-in":
+                    target = record.get("continuedInSessionId")
+                elif record.get("type") in ("user", "assistant") and not record.get("isSidechain"):
+                    target = None
+        if not target or not transcript_exists("claude", target):
+            return sid
+        sid = target
+    return sid
+
+
 def running_now():
     """(session ids running now, targets of panes with an agent in them).
     From the process tree, not pane_current_command: an agent started by a
@@ -599,9 +636,12 @@ def answer_trust_prompt(target, timeout):
     while time.time() < deadline:
         time.sleep(1)
         screen = tmux("capture-pane", "-p", "-t", target).stdout
-        if TRUST_PROMPT in screen:
+        if TRUST_NO.search(screen) and TRUST_ANY.search(screen):
             tmux("send-keys", "-t", target, "Down")
             time.sleep(0.3)
+            screen = tmux("capture-pane", "-p", "-t", target).stdout
+        # Enter only with yes selected: on "No" it would end the session.
+        if TRUST_YES.search(screen):
             tmux("send-keys", "-t", target, "Enter")
             return True
     return False
@@ -690,6 +730,10 @@ def cmd_resume(args):
         if args.only and e.get("harness") not in args.only:
             continue
         e["dest"] = e["pane_id"] if same_server and e.get("pane_id") else e["target"]
+        if e.get("harness") == "claude" and e.get("session_id") and e.get("resume"):
+            now_in = continued_in(e["session_id"])
+            e["resume"] = [now_in if w == e["session_id"] else w for w in e["resume"]]
+            e["session_id"] = now_in
         plan.append((e, blocker(e, *state)))
     todo = [e for e, why in plan if why is None]
     for e, why in plan:
