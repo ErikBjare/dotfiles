@@ -717,6 +717,10 @@ def cmd_resume(args):
             continue
         line = f"cd {shlex.quote(e['cwd'])} && {shlex.join(e['resume'])}"
         print(f"[{i + 1}/{len(todo)}] {e['target']}: {shlex.join(e['resume'])}", flush=True)
+        # An agent killed under a live tmux left its last state in the pane.
+        # Clear it, so that restore_activity sees when the resumed one reports.
+        for option in ("state", "state-since", "ask", "seen"):
+            tmux("set-option", "-pu", "-t", e["dest"], f"@agent-{option}")
         tmux("send-keys", "-t", e["dest"], "-l", line)
         tmux("send-keys", "-t", e["dest"], "Enter")
         resumed.append(e)
