@@ -105,6 +105,15 @@ tmux new-window -d -t work:2 sh; tmux new-session -d -s play sh; tmux move-windo
         self.assertIn("missing: work:1 work:2", self.log())
         self.assertIn("1 of 3 windows are back", self.log())
 
+    def test_a_restore_that_is_stopped_still_runs_the_post_hook(self):
+        self.fake_restore(self.ALL + "tmux set -g @suspended 1\nexec sleep 600\n")
+        self.tmux("set", "-g", "@resurrect-hook-post-restore-all", "tmux set -gu @suspended")
+        with mock.patch.object(self.m, "RESTORE_WAIT", 3):
+            self.run_script()
+        self.assertIn("ending it", self.log())
+        self.assertEqual(self.tmux("show", "-gqv", "@suspended"), "")
+        self.assertIn("3 of 3 windows are back", self.log())
+
     def test_no_answer_is_not_the_same_as_no_windows(self):
         self.fake_restore(self.ALL)
         real = self.m.tmux

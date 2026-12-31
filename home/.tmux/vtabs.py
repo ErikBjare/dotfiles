@@ -4761,7 +4761,8 @@ def saved_sidebars():
     rows = (line.split("\t") for line in text.splitlines() if line.startswith("pane\t"))
     return {
         (r[1], r[2], r[5]) for r in rows
-        if len(r) > 9 and (r[9].startswith("vtabs-pane") or r[6] == "vtabs")
+        # The title counts only for the Python fallback: any program can set it.
+        if len(r) > 9 and (r[9].startswith("vtabs-pane") or r[6] == "vtabs" and r[9].lower().startswith("python"))
     }
 
 

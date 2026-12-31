@@ -140,6 +140,11 @@ def run_restore(sock, server_pid):
             log(f"restore.sh still running after {RESTORE_WAIT} s, ending it")
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait()
+            # restore.sh runs this at its end. Skipped, it would leave what the
+            # pre-restore hook did in place: sidebars suspended for good.
+            hook = tmux(sock, "show", "-gqv", "@resurrect-hook-post-restore-all")
+            if hook:
+                subprocess.run(["sh", "-c", hook], env=env, stdin=subprocess.DEVNULL, timeout=60)
             break
         time.sleep(1)
         end_stuck(server_pid, proc.pid)

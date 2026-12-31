@@ -3056,12 +3056,13 @@ class RestoredTests(ServerCase):
         # The user's own shell at the same place in a window without a sidebar.
         self.tmux("split-window", "-fhbd", "-l", "30", "-t", "main:2", "sh")
         own = self.panes("main:2")[0][0]
+        self.tmux("select-pane", "-t", own, "-T", "vtabs")
         rdir = Path(self.tmp, "resurrect")
         rdir.mkdir()
         rows = [
             ["pane", "main", "1", "1", ":*", "0", "vtabs", ":/", "0", "vtabs-pane-b3ff", ":"],
             ["pane", "main", "1", "1", ":*", "1", "agent", ":/", "1", "sleep", ":sleep 600"],
-            ["pane", "main", "2", "0", ":", "0", "sh", ":/", "0", "sh", ":"],
+            ["pane", "main", "2", "0", ":", "0", "vtabs", ":/", "0", "sh", ":"],  # only its title says so
         ]
         Path(rdir, "last").write_text("".join("\t".join(r) + "\n" for r in rows))
         self.tmux("set", "-g", "@resurrect-dir", str(rdir))
