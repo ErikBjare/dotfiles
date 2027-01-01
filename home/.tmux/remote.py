@@ -37,6 +37,7 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+STARTED = time.time()  # about when the click was: each runs its own process
 import vtabs  # noqa: E402  (ssh target discovery and options, cache dir)
 
 URL = re.compile(
@@ -390,19 +391,20 @@ def takes_mouse(pane, x, y):
 
 def repeated(pane, url):
     """Whether this link was just opened: a double-click is two single clicks
-    and a double-click, each its own process."""
+    and a double-click, each its own process. Compares when they started, in
+    any order: an ssh query can hold the first one back for seconds."""
     vtabs.cache_dir().mkdir(parents=True, exist_ok=True)
     with open(vtabs.cache_dir() / "clicked", "a+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         f.seek(0)
         when, _, last = f.read().partition(" ")
         # Hashed: a clicked URL can hold a login code.
-        now, this = time.time(), hashlib.sha1(f"{pane} {url}".encode()).hexdigest()
-        if last == this and 0 <= now - float(when) < REPEAT:
+        this = hashlib.sha1(f"{pane} {url}".encode()).hexdigest()
+        if last == this and abs(STARTED - float(when)) < REPEAT:
             return True
         f.seek(0)
         f.truncate()
-        f.write(f"{now} {this}")
+        f.write(f"{STARTED} {this}")
     return False
 
 

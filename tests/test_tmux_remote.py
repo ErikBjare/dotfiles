@@ -219,6 +219,21 @@ class OpenTests(unittest.TestCase):
         self.assertEqual(self.app_click([claude], title="Codex"), ["https://x.org/a"])
         self.assertEqual(self.app_click([]), ["https://x.org/a"])
 
+    def test_a_double_click_counts_from_the_clicks_not_from_slow_answers(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(remote.vtabs, "cache_dir", return_value=Path(tmp)):  # fmt: skip
+
+            def repeated(started, pane="%1", url="https://x.org/a"):
+                with patch.object(remote, "STARTED", started):
+                    return remote.repeated(pane, url)
+
+            self.assertFalse(repeated(100.4))  # the double-click asks nothing: first
+            self.assertTrue(repeated(100.0))  # the first click, held back by ssh
+            self.assertTrue(repeated(100.2))
+            self.assertFalse(repeated(100.5, url="https://x.org/b"))
+            self.assertFalse(repeated(103.0, url="https://x.org/a"))  # clicked again
+            self.assertFalse(repeated(103.1, pane="%2"))
+
     def test_a_remote_client_gets_a_remote_localhost_unforwarded(self):
         opened, fwd, calls = self.run_open(
             "localhost:5173/app", ("box", ("--", "box")), client_remote=True
