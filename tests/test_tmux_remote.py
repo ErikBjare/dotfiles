@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -173,12 +174,65 @@ class OpenTests(unittest.TestCase):
 
         with patch.object(remote, "tmux", side_effect=fake_tmux), \
                 patch.object(remote, "open_url") as opened, \
+                patch.object(remote, "repeated", return_value=False), \
                 patch.object(remote, "copy_word") as copied:  # fmt: skip
             remote.click("%1", "5", "0", "file:///tmp/x.py")
             self.assertFalse(opened.called)
             self.assertTrue(copied.called)
             remote.click("%1", "5", "0", "https://example.com/")
             opened.assert_called_once_with("%1", "https://example.com/")
+
+    def app_click(self, rows, x=10, y=5, title="[main] Codex (~)", link="https://x.org/a"):
+        """What app_click opens, given the remote tmux's list-panes rows."""
+        opened = []
+
+        def fake_tmux(*args):
+            return subprocess.CompletedProcess(args, 0, "80" if "#{pane_width}" in args else title, "")
+
+        answer = subprocess.CompletedProcess([], 0 if rows else 1, "\n".join(rows), "")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(remote.vtabs, "cache_dir", return_value=Path(tmp)),
+            patch.object(remote, "tmux", side_effect=fake_tmux),
+            patch.object(remote, "pane_remote", return_value=("box", ("--", "box"))),
+            patch.object(remote.subprocess, "run", return_value=answer) as run,
+            patch.object(remote, "open_url", side_effect=lambda pane, url: opened.append(url)),
+        ):
+            remote.app_click("%1", str(x), str(y), link)
+            remote.app_click("%1", str(x), str(y), link)  # the second of a double-click
+            if opened:
+                remote.click("%1", str(x), str(y), link)  # and the double-click itself
+        self.query = run.call_args[0][0][-1] if run.called else None
+        return opened
+
+    def test_a_click_on_a_link_opens_once_where_the_remote_program_takes_the_mouse(self):
+        codex, claude = "0 80 1 50 1 on bottom", "82 160 1 50 0 on bottom"
+        self.assertEqual(self.app_click([codex, claude]), ["https://x.org/a"])
+        self.assertIn("-t =main: ", self.query.replace("'", ""))
+        self.assertEqual(self.app_click([codex, claude], x=100), [])  # Claude Code: a double-click
+        self.assertEqual(self.app_click([codex, claude], y=51), [])  # the status line
+        top = ["0 80 0 9 0 on top", "0 80 11 50 1 on top"]
+        self.assertEqual(self.app_click(top, y=10), [])  # row 9 under a status line on top
+        self.assertEqual(self.app_click(top, y=12), ["https://x.org/a"])
+        self.assertEqual(self.app_click([codex], link="file:///etc/passwd"), [])
+        # No remote tmux, or no answer from it: the pane's own mouse flag decided.
+        self.assertEqual(self.app_click([claude], title="Codex"), ["https://x.org/a"])
+        self.assertEqual(self.app_click([]), ["https://x.org/a"])
+
+    def test_a_double_click_counts_from_the_clicks_not_from_slow_answers(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(remote.vtabs, "cache_dir", return_value=Path(tmp)):  # fmt: skip
+
+            def repeated(started, pane="%1", url="https://x.org/a"):
+                with patch.object(remote, "STARTED", started):
+                    return remote.repeated(pane, url)
+
+            self.assertFalse(repeated(100.4))  # the double-click asks nothing: first
+            self.assertTrue(repeated(100.0))  # the first click, held back by ssh
+            self.assertTrue(repeated(100.2))
+            self.assertFalse(repeated(100.5, url="https://x.org/b"))
+            self.assertFalse(repeated(103.0, url="https://x.org/a"))  # clicked again
+            self.assertFalse(repeated(103.1, pane="%2"))
 
     def test_a_remote_client_gets_a_remote_localhost_unforwarded(self):
         opened, fwd, calls = self.run_open(
