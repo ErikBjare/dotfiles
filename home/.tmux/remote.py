@@ -363,7 +363,8 @@ def takes_mouse(pane, x, y):
     if not session or not remote:
         return True
     fmt = (
-        "#{pane_left} #{pane_right} #{pane_top} #{pane_bottom} #{mouse_any_flag}"
+        "#{pane_left} #{pane_right} #{pane_top} #{pane_bottom}"
+        " #{?pane_in_mode,0,#{mouse_any_flag}}"  # in copy mode a click is tmux's
         " #{status} #{status-position}"
     )
     shown = "#{||:#{pane_active},#{!=:#{window_zoomed_flag},1}}"  # not behind a zoomed pane
