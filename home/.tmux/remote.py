@@ -4,6 +4,10 @@
     remote.py SOCKET [-c CLIENT] COMMAND ...   (CLIENT: who asked, for messages
                                                and whether it is remote)
     remote.py SOCKET click PANE X Y      open the URL at a pane position
+    remote.py SOCKET app-click PANE X Y URL
+                                         open a link clicked once in an ssh
+                                         pane, if the program there takes the
+                                         mouse (Codex)
     remote.py SOCKET urls PANE           pick a URL from the pane (fzf), open it
     remote.py SOCKET open PANE URL       open URL as seen from PANE
     remote.py SOCKET paste-image PANE    clipboard image -> file where PANE runs,
@@ -19,6 +23,7 @@ gets the URL copied to its clipboard instead: a browser here is not theirs
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -42,6 +47,7 @@ URL = re.compile(
 TRAILING = ".,;:!?)]}'\""  # sentence punctuation after a URL is not part of it
 LOOPBACK = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"}
 FORWARD_WAIT = 8  # seconds for a new ssh forward to listen
+REPEAT = 2  # seconds in which a second click on the same link is a double-click
 
 
 def tmux(*args):
@@ -302,13 +308,13 @@ def open_url(pane, url):
         if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
             message(f"not opening {url[:60]}: only http(s) links")
             return
-        try:
-            remote = pane_remote(pane)
-        except Unsupported as e:
-            if urllib.parse.urlsplit(url).hostname in LOOPBACK:
+        remote = None
+        if urllib.parse.urlsplit(url).hostname in LOOPBACK:
+            try:
+                remote = pane_remote(pane)  # slow (ps), and only matters here
+            except Unsupported as e:
                 message(str(e))  # its localhost is not ours
                 return
-            remote = None
         url, target = local_url(url, remote)
     except ValueError as e:  # e.g. localhost:${PORT}, a broken [::1
         message(f"not a usable URL: {url[:60]} ({e})")
@@ -342,6 +348,72 @@ def open_url(pane, url):
     message(f"opened {url}{note}")
 
 
+def takes_mouse(pane, x, y):
+    """Whether the remote program at (x, y) of an ssh pane takes the mouse.
+    The pane's own flag can't tell: a remote tmux takes the mouse for all its
+    panes. Only a clear no counts: without a remote tmux in the title, or an
+    answer from it, the flag stands."""
+    title = tmux("display-message", "-p", "-t", pane, "#{pane_title}").stdout.strip()
+    session = vtabs.remote_session(title)
+    try:
+        remote = pane_remote(pane)
+    except Unsupported:
+        remote = None
+    if not session or not remote:
+        return True
+    fmt = (
+        "#{pane_left} #{pane_right} #{pane_top} #{pane_bottom} #{mouse_any_flag}"
+        " #{status} #{status-position}"
+    )
+    shown = "#{||:#{pane_active},#{!=:#{window_zoomed_flag},1}}"  # not behind a zoomed pane
+    query = (
+        f"tmux list-panes -t {shlex.quote(f'={session}:')}"
+        f" -f {shlex.quote(shown)} -F {shlex.quote(fmt)}"
+    )
+    try:
+        out = subprocess.run(
+            vtabs.ssh_command(remote[1], query), stdin=subprocess.DEVNULL,
+            # No pipe: a ControlMaster started here would hold it open.
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
+        ).stdout  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    rows = [line.split() for line in out.splitlines()]
+    rows = [r for r in rows if len(r) == 7]
+    for left, right, top, bottom, mouse, status, position in rows:
+        # A status line on top (one row, or "2" to "5") pushes the panes down.
+        above = 0 if position != "top" or status == "off" else 1 if status == "on" else int(status)
+        if int(left) <= x <= int(right) and int(top) <= y - above <= int(bottom):
+            return mouse == "1"
+    return not rows  # on a border or the status line: not a program's link
+
+
+def repeated(pane, url):
+    """Whether this link was just opened: a double-click is two single clicks
+    and a double-click, each its own process."""
+    vtabs.cache_dir().mkdir(parents=True, exist_ok=True)
+    with open(vtabs.cache_dir() / "clicked", "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        when, _, last = f.read().partition(" ")
+        # Hashed: a clicked URL can hold a login code.
+        now, this = time.time(), hashlib.sha1(f"{pane} {url}".encode()).hexdigest()
+        if last == this and 0 <= now - float(when) < REPEAT:
+            return True
+        f.seek(0)
+        f.truncate()
+        f.write(f"{now} {this}")
+    return False
+
+
+def app_click(pane, x, y, link):
+    """A single click on a hyperlink in an ssh pane. Codex opens links on a
+    click itself, which over ssh starts a browser on the remote host: open it
+    here. Programs that leave the mouse to tmux keep the plain click."""
+    if re.match(r"https?://", link) and takes_mouse(pane, int(x), int(y)) and not repeated(pane, link):
+        open_url(pane, link)
+
+
 def click(pane, x, y, link=""):
     """A double-click at (x, y): open the hyperlink there (OSC 8, e.g. from
     Claude Code), else the URL in the text, else copy the word as a
@@ -352,7 +424,8 @@ def click(pane, x, y, link=""):
         link = ""  # e.g. Claude Code's file:// paths: a double-click copies them
     url = link or url_at(pane_lines(pane), int(y), int(x), width)
     if url:
-        open_url(pane, url)
+        if not repeated(pane, url):  # app_click may have opened it
+            open_url(pane, url)
     else:
         copy_word(pane, int(x), int(y))
 
@@ -491,7 +564,10 @@ def main(argv):
     if rest[:1] == ["-c"] and len(rest) > 2:
         CLIENT, rest = rest[1], rest[2:]
     command, args = rest[0], rest[1:]
-    commands = {"click": click, "urls": urls, "open": open_url, "paste-image": paste_image}
+    commands = {
+        "click": click, "app-click": app_click, "urls": urls, "open": open_url,
+        "paste-image": paste_image,
+    }  # fmt: skip
     if command not in commands:
         raise SystemExit(__doc__)
     commands[command](*args)
