@@ -2271,51 +2271,76 @@ class RecentOrderTests(unittest.TestCase):
     def apply(self, *panes, after=0, **kw):
         return self.order.apply(list(panes), kw.pop("remotes", {}), self.NOW + after, **kw)
 
-    def test_newest_change_first_across_sessions_and_agentless_windows_last(self):
+    def tiers(self, panes):
+        return {p["window_id"][1:]: p["tier"] for p in panes}
+
+    def test_your_turn_then_working_then_the_rest_newest_first(self):
         got = self.apply(
             self.window(1), self.window(2, "done", 5000), self.window(3, "done", 60),
-            self.window(4, "idle", 90000), self.window(5),
+            self.window(4, "idle", 90000), self.window(5), self.window(6, "working", 7200),
+            self.window(7, "waiting", 300), self.window(8, "error", 40),
+            self.window(9, "waiting", 200, **{"@agent-ask": str(self.NOW - 200)}),
             self.window(1, "blocked", 30, session="fun"), self.window(2, "done", 2000, session="fun"),
         )  # fmt: skip
-        self.assertEqual(self.ids(got), ["fun1", "main3", "fun2", "main2", "main4", "main1", "main5"])
-        self.assertEqual([p["tier"] for p in got], ["active"] * 2 + ["earlier"] * 5)
+        self.assertEqual(
+            self.ids(got),
+            ["fun1", "main8", "main3", "main9", "main7", "main6", "fun2", "main2", "main4", "main1", "main5"],
+        )
+        self.assertEqual([p["tier"] for p in got], ["active"] * 4 + ["working"] * 2 + ["earlier"] * 5)
 
-    def test_a_long_turn_counts_as_active(self):
-        got = self.apply(self.window(1, "done", 1000), self.window(2, "working", 7200))
-        self.assertEqual(self.ids(got), ["main2", "main1"])
+    def test_windows_keep_their_places_within_a_part(self):
+        first = self.apply(
+            self.window(1, "done", 300), self.window(2, "done", 200), self.window(3, "done", 100),
+            self.window(4, "working", 900), self.window(5, "waiting", 500),
+        )  # fmt: skip
+        self.assertEqual(self.ids(first), ["main3", "main2", "main1", "main5", "main4"])
+        # 1 answers a second short prompt, a monitor wakes 4 and it waits again.
+        again = self.apply(
+            self.window(1, "done", 1), self.window(2, "done", 200), self.window(3, "done", 100),
+            self.window(4, "waiting", 2), self.window(5, "working", 4),
+        )  # fmt: skip
+        self.assertEqual(self.ids(again), self.ids(first))
 
-    def test_active_windows_keep_their_places(self):
-        first = self.apply(self.window(1, "done", 300), self.window(2, "done", 200), self.window(3, "done", 100))
-        self.assertEqual(self.ids(first), ["main3", "main2", "main1"])
-        # 1 gets a prompt, 2 finishes: neither moves.
-        again = self.apply(self.window(1, "working", 0), self.window(2, "done", 1), self.window(3, "done", 100))
-        self.assertEqual(self.ids(again), ["main3", "main2", "main1"])
+    def test_a_short_turn_stays_active_and_a_long_one_moves_to_working(self):
+        two = self.window(2, "done", 10)
+        self.apply(self.window(1, "done", 60), two)
+        prompted = self.window(1, "working", 0)
+        for after, tier in ((1, "active"), (vtabs.SETTLE - 1, "active"), (vtabs.SETTLE, "working")):
+            self.assertEqual(self.tiers(self.apply(prompted, two, after=after))["main1"], tier)
+        # Turns and waits in a row count as one stretch.
+        later = self.window(1, "waiting", -vtabs.SETTLE - 5)
+        self.assertEqual(self.tiers(self.apply(later, two, after=vtabs.SETTLE + 10))["main1"], "working")
+        # Done: your turn again, on top.
+        done = self.window(1, "done", -200)
+        self.assertEqual(self.ids(self.apply(done, two, after=201)), ["main1", "main2"])
 
-    def test_back_after_a_quiet_time_goes_to_the_top(self):
-        self.apply(self.window(1, "done", 800), self.window(2, "done", 100))
-        quiet = self.apply(self.window(1, "done", 800), self.window(2, "done", 100), after=200)
-        self.assertEqual([p["tier"] for p in quiet], ["active", "earlier"])
-        back = self.apply(self.window(1, "working", -300), self.window(2, "done", 100), after=300)
-        self.assertEqual(self.ids(back), ["main1", "main2"])
+    def test_a_quiet_window_that_starts_working_goes_to_working(self):
+        self.apply(self.window(1, "done", 5000), self.window(2, "working", 400))
+        got = self.apply(self.window(1, "working", 0), self.window(2, "working", 400))
+        self.assertEqual(self.tiers(got), {"main1": "working", "main2": "working"})
+        self.assertEqual(self.ids(got), ["main1", "main2"])
+
+    def test_active_ends_after_a_quiet_time(self):
+        panes = [self.window(1, "done", 800), self.window(2, "done", 100)]
+        self.assertEqual(self.tiers(self.apply(*panes)), {"main1": "active", "main2": "active"})
+        self.assertEqual(self.tiers(self.apply(*panes, after=200)), {"main1": "earlier", "main2": "active"})
 
     def test_held_order_moves_nothing_and_puts_new_windows_last(self):
         self.apply(self.window(1, "done", 5000), self.window(2, "done", 100))
-        held = self.apply(
-            self.window(1, "working", 0), self.window(2, "done", 100), self.window(3, "working", 0), hold=True
-        )
-        self.assertEqual(self.ids(held), ["main2", "main1", "main3"])
-        freed = self.apply(self.window(1, "working", 0), self.window(2, "done", 100), self.window(3, "done", 1))
-        self.assertEqual(self.ids(freed), ["main1", "main3", "main2"])
+        moved = [self.window(1, "done", 0), self.window(2, "done", 100), self.window(3, "done", 1)]
+        self.assertEqual(self.ids(self.apply(*moved, hold=True)), ["main2", "main1", "main3"])
+        self.assertEqual(self.ids(self.apply(*moved)), ["main1", "main3", "main2"])
 
-    def test_an_ssh_window_is_as_recent_as_the_remote_session_it_shows(self):
-        far = dict(pane(session_name="work", state="done", since=str(self.NOW - 10)), remote="work")
-        other = dict(pane(session_name="else", state="working", since=str(self.NOW)), remote="else")
+    def test_an_ssh_window_is_placed_by_the_remote_session_it_shows(self):
+        far = dict(pane(session_name="work", state="done", since=str(self.NOW - 10)), remote="box")
+        other = dict(pane(session_name="else", state="working", since=str(self.NOW)), remote="box")
         ssh = self.window(2)
         info = {"host": "box", "session": "work", "panes": [other, far]}
-        self.assertEqual(vtabs.last_change([ssh], info), (self.NOW - 10, False))
-        self.assertEqual(vtabs.last_change([ssh], dict(info, lost=True)), (0, False))
+        self.assertEqual(vtabs.agents_in([ssh], info), [far])
+        self.assertEqual(vtabs.agents_in([ssh], dict(info, lost=True)), [])
         got = self.apply(self.window(1, "done", 60), ssh, remotes={vtabs.key(ssh): info})
         self.assertEqual(self.ids(got), ["main2", "main1"])
+        self.assertEqual(got[0]["lead"], "")  # no pane of this server
 
     def test_session_tags(self):
         self.assertEqual(vtabs.session_tags(["main"]), {"main": ""})
@@ -2332,15 +2357,22 @@ class RecentOrderTests(unittest.TestCase):
     def test_a_window_shows_the_agent_that_put_it_there(self):
         old = self.window(1, "error", 200000)
         new = dict(self.window(1, "done", 60), pane_id="%new", pane_title="✳ Fresh")
+        seen = dict(new, **{"@agent-seen": new["@agent-state-since"]})
         busy = dict(self.window(1, "working", 5000), pane_id="%busy", pane_title="✳ Busy")
-        for agents, label, age, behind in (
-            ([old, new], "Fresh", "1m", "error"), ([old, new, busy], "Busy", "1h", "error"), ([busy, new], "Busy", "1h", "done"),
-            ([busy, dict(new, **{"@agent-seen": new["@agent-state-since"]})], "Busy", "1h", ""), ([new], "Fresh", "1m", None),
+        stale = dict(self.window(1, "done", 200000), pane_id="%stale", pane_title="✳ Stale")
+        for agents, tier, label, age, behind in (
+            ([old, new], "active", "Fresh", "1m", "error"),
+            ([old, new, busy], "active", "Fresh", "1m", "error"),
+            ([busy, seen], "active", "Fresh", "1m", ""),
+            ([busy, stale], "working", "Busy", "1h", "done"),
+            ([old, stale], "earlier", "main 1", "2d", "done"),
+            ([new], "active", "Fresh", "1m", None),
         ):
             self.order.reset()
             panes = self.apply(*[dict(p) for p in agents])
             info = vtabs.row_info(panes)
-            self.assertEqual((info["label"], info["extra"], info.get("behind")), (label, len(agents) - 1, behind))
+            self.assertEqual((panes[0]["tier"], info["label"], info.get("behind")), (tier, label, behind))
+            self.assertEqual(info["extra"], len(agents) - 1)
             row = self.build(panes, self.window(9))[1][0]
             self.assertRegex("".join(t for t, _ in row), rf"{label}.* {age} ")
             if len(agents) > 1:
@@ -2351,7 +2383,7 @@ class RecentOrderTests(unittest.TestCase):
 
     def test_rows_are_one_list_with_session_tags_and_no_strip(self):
         panes = self.apply(
-            self.window(1, "done", 5000), self.window(2, "done", 60), self.window(7, "asks", 30, session="fun")
+            self.window(1, "done", 5000), self.window(2, "done", 60), self.window(7, "done", 30, session="fun")
         )
         rows = self.build(panes, panes[1])
         lines = text(rows)

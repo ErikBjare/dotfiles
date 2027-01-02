@@ -86,12 +86,17 @@ in. With nothing that fresh, the strip takes no rows.
 
 Recent order: `s` in the focused sidebar switches between the tree and one flat
 list, most recently changed first (@vtabs-sort recent; remembered like the
-width). It is lazy, so rows don't jump about (RecentOrder): an agent that works
-or changed state within ACTIVE_FOR keeps its place under "active", one that
-comes back after a quiet time goes to the top, and the rest follow under
-"earlier", newest first. Nothing moves while you walk the list with the keys.
-A window with several agents shows the latest one; its "+N" takes the colour of
-a question, error or unseen finish among the others.
+width), in three parts (RecentOrder):
+  active   your turn: an agent finished, asked, was blocked or failed within
+           ACTIVE_FOR
+  working  does not need you: mid-turn, or only its background work still runs
+  earlier  the rest
+It is lazy, so rows don't jump about: a window keeps its place for as long as it
+stays in its part, and comes in at the top. A turn shorter than SETTLE leaves it
+under "active", so the session you are talking to stands still. Nothing moves
+while you walk the list with the keys.
+A window with several agents shows the one that put it there; its "+N" takes the
+colour of a question, error or unseen finish among the others.
 Rows are numbered by session and window ("m24": main, window 24). A list that
 is too long is cut at the end, never at the top.
 
@@ -983,18 +988,16 @@ def _window_info(panes):
 
 def row_info(wpanes):
     """window_info() as the sidebar's row shows it. In the flat list
-    (RecentOrder) a window stands where its latest agent put it, so that agent
-    is the one shown; "behind" is the most urgent state among the others in
-    the +N that want you."""
+    (RecentOrder) that is the agent which put the window there; "behind" is the
+    most urgent state among the others in the +N that want you."""
     info = window_info(wpanes)
-    if not info or "tier" not in wpanes[0]:
+    lead = next((p for p in wpanes if p["pane_id"] == p.get("lead") and state_of(p)), None)
+    if not info or not lead or not info["extra"]:
         return info
-    agents = [p for p in wpanes if not p["sidebar"] and state_of(p)]
-    if len(agents) < 2:
-        return info
-    latest = max(agents, key=lambda p: (state_of(p) == "working", p["@agent-state-since"]))
-    behind = rollup(state_of(p) for p in agents if p is not latest and state_of(p) in ATTENTION)
-    return {**window_info([latest]), "extra": info["extra"], "behind": behind}
+    behind = rollup(
+        state_of(p) for p in wpanes if p is not lead and not p["sidebar"] and state_of(p) in ATTENTION
+    )
+    return {**window_info([lead]), "extra": info["extra"], "behind": behind}
 
 
 # Harnesses whose statusline can write @agent-refs (statusline.py: Claude
@@ -1267,67 +1270,91 @@ def recent_strip(sessions, remotes, me, cols, now, budget):
     return out
 
 
-ACTIVE_FOR = 900  # seconds after its last change that an agent still counts as active
+ACTIVE_FOR = 900  # seconds after its turn ended that an agent still counts as active
+SETTLE = 120  # seconds an active agent is busy before it moves to "working"
 HOLD_ORDER = 30  # seconds after a key press in the sidebar during which no row moves
+BUSY = {"working", "waiting"}  # waiting: the turn is over, its background work runs
 
 
-def last_change(wpanes, remote=None):
-    """(epoch of the newest agent state change, whether an agent is working)
-    for one window, the remote session an ssh pane in it shows included.
-    A change is a turn that started, ended or was blocked; 0 without agents."""
+def changed_at(pane):
+    since = pane.get("@agent-state-since", "")
+    return int(since) if since.isdigit() else 0
+
+
+def agents_in(wpanes, remote=None):
+    """The panes with an agent state in one window, those of the remote
+    session an ssh pane in it shows included."""
     found = [p for p in wpanes if not p["sidebar"]]
     if remote and not remote.get("lost"):
         found += [
             p for p in remote["panes"] or []
             if p["session_name"] == remote["session"] and not p["sidebar"]
         ]  # fmt: skip
-    found = [p for p in found if state_of(p)]
-    times = [int(p["@agent-state-since"]) for p in found if p.get("@agent-state-since", "").isdigit()]
-    return max(times, default=0), any(state_of(p) == "working" for p in found)
+    return [p for p in found if state_of(p)]
 
 
 class RecentOrder:
     """Window order of the flat list (@vtabs-sort recent), kept by the hub.
 
     Sorting by the last change alone would move a row on every prompt and
-    every finished turn. So a window is placed once, when it becomes active,
-    and keeps that place until it has been quiet for ACTIVE_FOR."""
+    every finished turn. So a window is placed once, when it enters a part of
+    the list ("tier"), and keeps that place until it leaves it."""
 
     def __init__(self):
-        self.joined = {}  # window -> when it became active
-        self.places = {}  # window -> (position, "active" or "earlier")
+        self.reset()
 
     def reset(self):
-        self.joined, self.places = {}, {}
+        self.joined = {}  # window -> (tier, when it came into it)
+        self.busy = {}  # window -> since when it has been busy, turns and waits together
+        self.places = {}  # window -> (position, tier, pane id of the agent that put it there)
 
     def apply(self, panes, remotes, now, hold=False):
-        """`panes` in display order, each marked with its window's "tier".
-        `hold`: leave every window where it is; new ones go last."""
+        """`panes` in display order, each marked with its window's "tier" and
+        "lead". `hold`: leave every window where it is; new ones go last."""
         groups = windows(panes, per_session=True)
         if not hold or not self.places:
             self.place(groups, remotes, now)
         last = len(self.places)
-        found = {wid: self.places.get(wid, (last + i, "earlier")) for i, wid in enumerate(groups)}
+        found = {wid: self.places.get(wid, (last + i, "earlier", "")) for i, wid in enumerate(groups)}
         for wid, wpanes in groups.items():
             for p in wpanes:
-                p["tier"] = found[wid][1]
+                _, p["tier"], p["lead"] = found[wid]
         return sorted(panes, key=lambda p: found[key(p)][0])
 
+    def tier(self, wid, agents, now):
+        """(tier, the agent that decides it, since when) for one window."""
+        busy = [p for p in agents if state_of(p) in BUSY]
+        if busy:
+            self.busy.setdefault(wid, max(map(changed_at, busy)) or now)
+        else:
+            self.busy.pop(wid, None)
+        ended = [p for p in agents if state_of(p) not in BUSY and now - changed_at(p) < ACTIVE_FOR]
+        if ended:
+            lead = max(ended, key=changed_at)
+            return "active", lead, changed_at(lead)
+        if busy:
+            began = self.busy[wid]
+            short = self.joined.get(wid, ("",))[0] == "active" and now - began < SETTLE
+            return "active" if short else "working", max(busy, key=changed_at), began
+        lead = max(agents, key=changed_at, default=None)
+        return "earlier", lead, changed_at(lead) if lead else 0
+
     def place(self, groups, remotes, now):
-        active, earlier, joined = [], [], {}
+        joined, leads = {}, {}
         for wid, wpanes in groups.items():
-            since, working = last_change(wpanes, remotes.get(wid))
-            if working or now - since < ACTIVE_FOR:
-                joined[wid] = self.joined.get(wid, since or now)
-                active.append(wid)
-            else:
-                earlier.append((since, wid))
+            tier, lead, since = self.tier(wid, agents_in(wpanes, remotes.get(wid)), now)
+            before = self.joined.get(wid)
+            stays = before and before[0] == tier != "earlier"
+            joined[wid] = before if stays else (tier, since)
+            leads[wid] = lead["pane_id"] if lead and not lead.get("remote") else ""
         self.joined = joined
-        # Both sorts are stable: ties, and windows without an agent, keep tmux's order.
-        active.sort(key=joined.get, reverse=True)
-        earlier.sort(key=lambda e: e[0], reverse=True)
-        order = [(wid, "active") for wid in active] + [(wid, "earlier") for _, wid in earlier]
-        self.places = {wid: (i, tier) for i, (wid, tier) in enumerate(order)}
+        self.busy = {wid: at for wid, at in self.busy.items() if wid in groups}
+        # Stable: ties, and windows without an agent, keep tmux's order.
+        order = sorted(joined, key=lambda w: (TIERS.index(joined[w][0]), -joined[w][1]))
+        self.places = {wid: (i, joined[wid][0], leads[wid]) for i, wid in enumerate(order)}
+
+
+TIERS = ("active", "working", "earlier")
 
 
 def session_tags(names):
