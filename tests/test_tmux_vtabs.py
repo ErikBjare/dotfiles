@@ -2364,6 +2364,18 @@ class RecentOrderTests(unittest.TestCase):
         self.assertEqual([r[1] for r in rows if r[1]], [vtabs.key(p) for p in panes])
         self.assertEqual([bool(r[2]) for r in rows], [False, False, True, False, False])
 
+    def test_wide_session_names_keep_the_state_mark(self):
+        panes = self.apply(
+            self.window(1, "blocked", 60), self.window(2, "done", 60, session="日本語"),
+            self.window(3, "done", 60, session="日本"),
+        )  # fmt: skip
+        rows = [segs for segs, target, _ in self.build(panes, panes[0]) if target]
+        self.assertEqual(len(rows), 3)
+        for segs in rows:
+            self.assertEqual(vtabs.cells("".join(t for t, _ in segs)), 39)  # as in the tree
+            self.assertIn(segs[-1][0], "!+")
+        self.assertEqual(len({vtabs.cells(segs[1][0]) for segs in rows}), 1)
+
     def test_a_long_list_keeps_its_top(self):
         panes = self.apply(*[self.window(n, "done", n) for n in range(1, 31)])
         for at, last in ((0, " …"), (7, " …"), (8, " 9 ✳"), (29, "30 ✳")):

@@ -1120,7 +1120,7 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
         tags = session_tags(first["session_name"] for first, _ in listed)
         wins = [(first["tier"], dict(win, index=tags[first["session_name"]] + win["index"]))
                 for first, win in listed]  # fmt: skip
-        idx_w = max((len(win["index"]) for _, win in wins), default=1)
+        idx_w = max((cells(win["index"]) for _, win in wins), default=1)
         out, tier = [], None
         for at, win in wins:
             if at != tier:
@@ -1878,7 +1878,7 @@ def window_rows(win, selected, idx_w, cols, now=0):
     fresh = win["state"] in ATTENTION  # blocked/error/unseen done
     segs = [
         ("▌" if selected else " ", "38;5;67" if selected == "parent" else "38;5;39" if selected else ""),
-        (win["index"].rjust(idx_w), idx_sgr),
+        (" " * (idx_w - cells(win["index"])) + win["index"], idx_sgr),
         *([(" " + mark[0], f"38;5;{mark[1]}")] if mark else []),
         (" " + label, text_sgr),
         (extra, f"38;5;{BADGES[win['behind']][1] if win.get('behind') else 242}"),
