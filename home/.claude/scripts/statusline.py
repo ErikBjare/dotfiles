@@ -17,18 +17,20 @@ with state, queue length and turn/step/tool counts, used instead of a transcript
 Eye time = not-AFK time with this session's pane focused, from ActivityWatch. Claude Code
 sets the pane title to "<spinner> <session_name>", which tmux passes into the terminal
 window title as "[#S] <title> (<path>)" (see ~/.tmux/master.conf), so we match on that.
-The AW query takes ~0.4s over a multi-day session, so it is refreshed in a detached
-background process at most every EYE_TTL seconds and renders read the cached value.
+AW is asked in a detached background process, by one session for all of them (eye_days), and
+renders read the cached value.
 """
 
 import fcntl
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from datetime import date, datetime, timedelta
@@ -245,13 +247,18 @@ def aw_title_regex(name: str) -> str:
 
 
 def aw_day_start() -> float:
-    """AW's startOfDay setting as hours after midnight (default 4), so "today" matches AW's day."""
+    """AW's startOfDay setting as hours after midnight (4 when it isn't set), so "today" matches AW's day.
+    Raises when AW doesn't answer: a guess would be stored with the finished days."""
     try:
         v = json.load(urllib.request.urlopen(f"{AW_URL}/api/0/settings/startOfDay", timeout=5))
         h, m = (int(x) for x in str(v).split(":")[:2])
-        return h + m / 60
-    except Exception:
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
         return 4.0
+    except ValueError:
+        return 4.0
+    return h + m / 60
 
 
 def aw_day(t: float, day_start_h: float) -> date:
@@ -303,35 +310,100 @@ def ask_aw(ask):
         return answer
 
 
-def eye_time_query(session_name: str, start: float, out_path: str) -> None:
-    """Query AW for focused, not-AFK time on this session's window, per AW day, and write it to out_path.
-    Without an answer the file stays as it is, so the last known time stays on screen."""
-    ask_aw(lambda: _eye_time_query(session_name, start, out_path))
+def eye_days(start: float, now: float) -> dict | None:
+    """{AW day: {window title: seconds}} from the day of `start` to now: focused, not-AFK time. None if unknown.
+
+    One file for all sessions. A finished day isn't asked for again, today at most every EYE_TTL seconds, so many
+    sessions cost aw-server as much as one.
+    """
+    path = os.path.join(CACHE_DIR, "aw-eye-days.json")
+
+    def load() -> dict:
+        try:
+            with open(path) as f:
+                known = json.load(f)
+            return known if "day_start" in known else {}
+        except Exception:
+            return {}
+
+    def periods(known: dict) -> list:
+        h, m = divmod(round(known["day_start"] * 60), 60)
+        first = datetime.combine(aw_day(start, known["day_start"]), dtime(h, m)).timestamp()
+        return day_periods(first, now, known["day_start"])
+
+    def missing(known: dict) -> list:
+        out = []
+        for day, a, b in periods(known):
+            had = known["days"].get(day)
+            at = had["at"] if had and had["from"] == a else 0  # the day's start may have been changed
+            # finished: once more an hour after its end, for events that arrived late
+            if (at < b or at < b + 3600 <= now) if b < now else now - at >= EYE_TTL:
+                out.append((day, a, b))
+        return out
+
+    def save(known: dict) -> None:
+        keep = {*sorted(known["days"])[-60:], *(day for day, _, _ in periods(known))}
+        known["days"] = {day: had for day, had in known["days"].items() if day in keep}
+        tmp = f"{path}.{os.getpid()}"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:  # it holds window titles
+            json.dump(known, f)
+        os.replace(tmp, path)
+
+    def refresh() -> dict:
+        known = load()  # another session may have just done it
+        if known and not missing(known):
+            return known
+        known = {"day_start": aw_day_start(), "days": known.get("days", {})}
+        ask = missing(known)[::-1]
+        for i in range(0, len(ask), 5):  # a few days at a time, kept at once: a long session takes more than one request
+            part = ask[i : i + 5]
+            for (day, a, _), titles in zip(part, _titles_per_period([(a, b) for _, a, b in part])):
+                known["days"][day] = {"at": now, "from": a, "titles": titles}
+            save(known)
+        return known
+
+    known = load()
+    if not known or missing(known):
+        known = ask_aw(refresh) or load()
+    if not known or any(known["days"].get(day, {}).get("from") != a for day, a, _ in periods(known)):
+        return None
+    return {day: known["days"][day]["titles"] for day, _, _ in periods(known)}
 
 
-def _eye_time_query(session_name: str, start: float, out_path: str) -> None:
+def _titles_per_period(periods: list[tuple[float, float]]) -> list[dict]:
     host = socket.gethostname()
-    now = time.time()
-    day_start_h = aw_day_start()
-    periods = day_periods(start, now + 60, day_start_h)
     query = [
         f'w = flood(query_bucket("aw-watcher-window_{host}"));',
         f'a = filter_keyvals(flood(query_bucket("aw-watcher-afk_{host}")), "status", ["not-afk"]);',
-        f'w = filter_keyvals_regex(w, "title", {json.dumps(aw_title_regex(session_name))});',
+        # only tmux titles, "[session] name (path)": no browser tab or document belongs in the cache file
+        # (the dot is the "[", which aw-server-rust can't read as "[[]"; it is checked below)
+        'w = filter_keyvals_regex(w, "title", "^.[^]]+[]] .*[(]([~/].*)?[)]$");',
         "w = filter_period_intersect(w, a);",
-        "RETURN = sum_durations(w);",
+        'RETURN = merge_events_by_keys(w, ["title"]);',
     ]
 
     def iso(t: float) -> str:
         return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(t))
 
-    body = json.dumps({"timeperiods": [f"{iso(a)}/{iso(b)}" for _, a, b in periods], "query": query}).encode()
+    body = json.dumps({"timeperiods": [f"{iso(a)}/{iso(b)}" for a, b in periods], "query": query}).encode()
     req = urllib.request.Request(f"{AW_URL}/api/0/query/", body, {"Content-Type": "application/json"})
-    per_day = json.load(urllib.request.urlopen(req, timeout=60))
-    days = [[day, secs] for (day, _, _), secs in zip(periods, per_day)]
-    secs = sum(per_day)
+    answer = json.load(urllib.request.urlopen(req, timeout=60))
+    return [
+        {e["data"]["title"]: e["duration"] for e in events if e["data"]["title"].startswith("[")} for events in answer
+    ]
+
+
+def eye_time_query(session_name: str, start: float, out_path: str) -> None:
+    """Write the session's time per AW day to out_path: the time of its window title, from the day it began.
+    Without an answer the file stays as it is, so the last known time stays on screen."""
+    now = time.time()
+    per_day = eye_days(start, now)
+    if per_day is None:
+        return
+    title = re.compile(aw_title_regex(session_name))
+    days = [[day, sum(s for t, s in titles.items() if title.search(t))] for day, titles in per_day.items()]
     with open(out_path, "w") as f:
-        json.dump({"name": session_name, "secs": secs, "days": days, "today": aw_day(now, day_start_h).isoformat(),
+        json.dump({"name": session_name, "secs": sum(s for _, s in days), "days": days, "today": days[-1][0],
                    "at": now}, f)
 
 

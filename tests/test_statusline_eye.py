@@ -120,6 +120,107 @@ class AskAwTest(unittest.TestCase):
             statusline.eye_time_query("x", time.time() - 60, str(out))
         self.assertEqual(out.read_text(), '{"name": "x", "secs": 60}')
 
+    def test_sessions_share_one_question_and_finished_days_are_asked_once(self):
+        now = local(2027, 1, 2, 12, 0)
+        asked = []
+
+        def titles(periods):
+            asked.append(len(periods))
+            return [{"[main] ✳ one (~)": 60.0, "[main] ✳ two (~/x)": 30.0, "[main] one and more (~)": 5.0} for _ in periods]
+
+        out = Path(self.dir, "x.eye.json")
+        for patch in (
+            mock.patch.object(statusline, "_titles_per_period", titles),
+            mock.patch.object(statusline, "aw_day_start", return_value=4.0),
+            mock.patch.object(statusline.time, "time", side_effect=lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        statusline.eye_time_query("one", now - 2 * 86400, str(out))
+        got = statusline.json.loads(out.read_text())
+        self.assertEqual(got["days"], [["2026-12-31", 60], ["2027-01-01", 60], ["2027-01-02", 60]])
+        self.assertEqual((got["secs"], got["today"]), (180, "2027-01-02"))
+        statusline.eye_time_query("two", now - 2 * 86400, str(out))
+        self.assertEqual(statusline.json.loads(out.read_text())["secs"], 90)
+        self.assertEqual(asked, [3])
+        now += 61
+        statusline.eye_time_query("two", now - 2 * 86400, str(out))
+        self.assertEqual(asked, [3, 1])
+        # a day that starts at another hour is asked for again
+        now += 61
+        statusline.aw_day_start.return_value = 5.0
+        statusline.eye_time_query("two", now - 2 * 86400, str(out))
+        self.assertEqual(asked, [3, 1, 3])
+        cache = Path(statusline.CACHE_DIR, "aw-eye-days.json")
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+
+    def test_a_finished_day_is_asked_once_more_an_hour_after_its_end(self):
+        now = local(2027, 1, 2, 4, 1)
+        asked = []
+
+        def titles(periods):
+            asked.append(len(periods))
+            return [{} for _ in periods]
+
+        for patch in (
+            mock.patch.object(statusline, "_titles_per_period", titles),
+            mock.patch.object(statusline, "aw_day_start", return_value=4.0),
+            mock.patch.object(statusline.time, "time", side_effect=lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for minutes in (0, 2, 60, 2, 120):  # 4:01, 4:03, 5:03, 5:05, 7:05
+            now += minutes * 60
+            statusline.eye_time_query("one", local(2027, 1, 1, 12, 0), str(Path(self.dir, "z.eye.json")))
+        self.assertEqual(asked, [2, 1, 2, 1, 1])
+
+    def test_an_unset_day_start_is_four_but_a_fault_is_no_answer(self):
+        def answer(code):
+            return statusline.urllib.error.HTTPError("", code, "", {}, None)
+
+        with mock.patch.object(statusline.urllib.request, "urlopen", side_effect=answer(404)):
+            self.assertEqual(statusline.aw_day_start(), 4.0)
+        with mock.patch.object(statusline.urllib.request, "urlopen", side_effect=answer(503)):
+            self.assertRaises(OSError, statusline.aw_day_start)
+
+    def test_a_long_session_gets_its_days_in_parts_that_are_kept(self):
+        now = local(2027, 1, 20, 12, 0)
+        asked = []
+
+        def titles(periods):
+            asked.append(len(periods))
+            if len(asked) == 2:
+                raise TimeoutError
+            return [{"[main] one (~)": 60.0} for _ in periods]
+
+        for patch in (
+            mock.patch.object(statusline, "_titles_per_period", titles),
+            mock.patch.object(statusline, "aw_day_start", return_value=4.0),
+            mock.patch.object(statusline, "AW_REST", 0),
+            mock.patch.object(statusline.time, "time", side_effect=lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        out = Path(self.dir, "long.eye.json")
+        statusline.eye_time_query("one", now - 11 * 86400, str(out))
+        self.assertEqual((asked, out.exists()), ([5, 5], False))
+        statusline.eye_time_query("one", now - 11 * 86400, str(out))
+        self.assertEqual(asked, [5, 5, 5, 2])
+        self.assertEqual(statusline.json.loads(out.read_text())["secs"], 12 * 60)
+
+    def test_nothing_is_stored_while_the_start_of_the_day_is_unknown(self):
+        for patch in (
+            mock.patch.object(statusline, "_titles_per_period", lambda periods: self.fail("asked anyway")),
+            mock.patch.object(statusline, "aw_day_start", side_effect=OSError),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        out = Path(self.dir, "y.eye.json")
+        statusline.eye_time_query("one", statusline.time.time() - 86400, str(out))
+        self.assertFalse(out.exists())
+        self.assertFalse(Path(statusline.CACHE_DIR, "aw-eye-days.json").exists())
+
+
 
 if __name__ == "__main__":
     unittest.main()
