@@ -2248,6 +2248,242 @@ class RecentStripTests(unittest.TestCase):
         self.assertEqual(calls[-1][:3], ("switch-client", "-t", "$0:@2"))
 
 
+class RecentOrderTests(unittest.TestCase):
+    """The flat list, most recently active first (@vtabs-sort recent)."""
+
+    def setUp(self):
+        self.NOW = int(time.time())
+        patch.object(vtabs, "_opt_cache", {}).start()
+        self.addCleanup(patch.stopall)
+        self.order = vtabs.RecentOrder()
+
+    def window(self, n, state="", ago=None, session="main", **kw):
+        return pane(
+            session_id=f"${session}", session_name=session, window_id=f"@{session}{n}", window_index=str(n),
+            window_active="0", pane_id=f"%{session}{n}", pane_title=f"✳ {session} {n}",
+            pane_current_command="claude" if state else "fish", state=state,
+            since="" if ago is None else str(self.NOW - ago), **kw,
+        )  # fmt: skip
+
+    def ids(self, panes):
+        return [p["window_id"][1:] for p in panes]
+
+    def apply(self, *panes, after=0, **kw):
+        return self.order.apply(list(panes), kw.pop("remotes", {}), self.NOW + after, **kw)
+
+    def tiers(self, panes):
+        return {p["window_id"][1:]: p["tier"] for p in panes}
+
+    def test_your_turn_then_working_then_the_rest_newest_first(self):
+        got = self.apply(
+            self.window(1), self.window(2, "done", 5000), self.window(3, "done", 60),
+            self.window(4, "idle", 90000), self.window(5), self.window(6, "working", 7200),
+            self.window(7, "waiting", 300), self.window(8, "error", 40),
+            self.window(9, "waiting", 200, **{"@agent-ask": str(self.NOW - 200)}),
+            self.window(1, "blocked", 30, session="fun"), self.window(2, "done", 2000, session="fun"),
+        )  # fmt: skip
+        self.assertEqual(
+            self.ids(got),
+            ["fun1", "main8", "main3", "main9", "main7", "main6", "fun2", "main2", "main4", "main1", "main5"],
+        )
+        self.assertEqual([p["tier"] for p in got], ["active"] * 4 + ["working"] * 2 + ["earlier"] * 5)
+
+    def test_windows_keep_their_places_within_a_part(self):
+        first = self.apply(
+            self.window(1, "done", 300), self.window(2, "done", 200), self.window(3, "done", 100),
+            self.window(4, "working", 900), self.window(5, "waiting", 500),
+        )  # fmt: skip
+        self.assertEqual(self.ids(first), ["main3", "main2", "main1", "main5", "main4"])
+        # 1 answers a second short prompt, a monitor wakes 4 and it waits again.
+        again = self.apply(
+            self.window(1, "done", 1), self.window(2, "done", 200), self.window(3, "done", 100),
+            self.window(4, "waiting", 2), self.window(5, "working", 4),
+        )  # fmt: skip
+        self.assertEqual(self.ids(again), self.ids(first))
+
+    def test_a_short_turn_stays_active_and_a_long_one_moves_to_working(self):
+        two = self.window(2, "done", 10)
+        self.apply(self.window(1, "done", 60), two)
+        prompted = self.window(1, "working", 0)
+        for after, tier in ((1, "active"), (vtabs.SETTLE - 1, "active"), (vtabs.SETTLE, "working")):
+            self.assertEqual(self.tiers(self.apply(prompted, two, after=after))["main1"], tier)
+        # Turns and waits in a row count as one stretch.
+        later = self.window(1, "waiting", -vtabs.SETTLE - 5)
+        self.assertEqual(self.tiers(self.apply(later, two, after=vtabs.SETTLE + 10))["main1"], "working")
+        # Done: your turn again, on top.
+        done = self.window(1, "done", -200)
+        self.assertEqual(self.ids(self.apply(done, two, after=201)), ["main1", "main2"])
+
+    def test_a_quiet_window_that_starts_working_goes_to_working(self):
+        self.apply(self.window(1, "done", 5000), self.window(2, "working", 400))
+        got = self.apply(self.window(1, "working", 0), self.window(2, "working", 400))
+        self.assertEqual(self.tiers(got), {"main1": "working", "main2": "working"})
+        self.assertEqual(self.ids(got), ["main1", "main2"])
+
+    def test_active_ends_after_a_quiet_time(self):
+        panes = [self.window(1, "done", 800), self.window(2, "done", 100)]
+        self.assertEqual(self.tiers(self.apply(*panes)), {"main1": "active", "main2": "active"})
+        self.assertEqual(self.tiers(self.apply(*panes, after=200)), {"main1": "earlier", "main2": "active"})
+
+    def test_held_order_moves_nothing_and_puts_new_windows_last(self):
+        self.apply(self.window(1, "done", 5000), self.window(2, "done", 100))
+        moved = [self.window(1, "done", 0), self.window(2, "done", 100), self.window(3, "done", 1)]
+        self.assertEqual(self.ids(self.apply(*moved, hold=True)), ["main2", "main1", "main3"])
+        self.assertEqual(self.ids(self.apply(*moved)), ["main1", "main3", "main2"])
+
+    def test_an_ssh_window_is_placed_by_the_remote_session_it_shows(self):
+        far = dict(pane(session_name="work", state="done", since=str(self.NOW - 10)), remote="box")
+        other = dict(pane(session_name="else", state="working", since=str(self.NOW)), remote="box")
+        ssh = self.window(2)
+        info = {"host": "box", "session": "work", "panes": [other, far]}
+        self.assertEqual(vtabs.agents_in([ssh], info), [far])
+        self.assertEqual(vtabs.agents_in([ssh], dict(info, lost=True)), [])
+        got = self.apply(self.window(1, "done", 60), ssh, remotes={vtabs.key(ssh): info})
+        self.assertEqual(self.ids(got), ["main2", "main1"])
+        self.assertEqual(got[0]["lead"], "")  # no pane of this server
+
+    def test_session_tags(self):
+        self.assertEqual(vtabs.session_tags(["main"]), {"main": ""})
+        self.assertEqual(vtabs.session_tags(["main", "goldfish", "main"]), {"main": "m", "goldfish": "g"})
+        self.assertEqual(
+            vtabs.session_tags(["a", "aw", "fun", "fleet"]), {"a": "a", "aw": "aw", "fun": "fu", "fleet": "fl"}
+        )
+        self.assertEqual(vtabs.session_tags(["w1", "w2"]), {"w1": "w1:", "w2": "w2:"})
+
+    def build(self, panes, me, rows=30, **kw):
+        side = dict(me, pane_id="%side", sidebar=True)
+        return vtabs.build([*panes, side], side, 40, rows, now=self.NOW, **kw)
+
+    def test_a_window_shows_the_agent_that_put_it_there(self):
+        old = self.window(1, "error", 200000)
+        new = dict(self.window(1, "done", 60), pane_id="%new", pane_title="✳ Fresh")
+        seen = dict(new, **{"@agent-seen": new["@agent-state-since"]})
+        busy = dict(self.window(1, "working", 5000), pane_id="%busy", pane_title="✳ Busy")
+        stale = dict(self.window(1, "done", 200000), pane_id="%stale", pane_title="✳ Stale")
+        for agents, tier, label, age, behind in (
+            ([old, new], "active", "Fresh", "1m", "error"),
+            ([old, new, busy], "active", "Fresh", "1m", "error"),
+            ([busy, seen], "active", "Fresh", "1m", ""),
+            ([busy, stale], "working", "Busy", "1h", "done"),
+            ([old, stale], "earlier", "main 1", "2d", "done"),
+            ([new], "active", "Fresh", "1m", None),
+        ):
+            self.order.reset()
+            panes = self.apply(*[dict(p) for p in agents])
+            info = vtabs.row_info(panes)
+            self.assertEqual((panes[0]["tier"], info["label"], info.get("behind")), (tier, label, behind))
+            self.assertEqual(info["extra"], len(agents) - 1)
+            row = self.build(panes, self.window(9))[1][0]
+            self.assertRegex("".join(t for t, _ in row), rf"{label}.* {age} ")
+            if len(agents) > 1:
+                colour = vtabs.BADGES[behind][1] if behind else 242
+                self.assertIn((f" +{len(agents) - 1}", f"38;5;{colour}"), row)
+        # The tree still shows the most urgent one.
+        self.assertEqual(vtabs.row_info([old, new])["state"], "error")
+
+    def test_rows_are_one_list_with_session_tags_and_no_strip(self):
+        panes = self.apply(
+            self.window(1, "done", 5000), self.window(2, "done", 60), self.window(7, "done", 30, session="fun")
+        )
+        rows = self.build(panes, panes[1])
+        lines = text(rows)
+        self.assertTrue(lines[0].startswith(" active ─"))
+        self.assertIn("f7 ✳ fun 7", lines[1])
+        self.assertIn("m2 ✳ main 2", lines[2])
+        self.assertTrue(lines[3].startswith(" earlier ─"))
+        self.assertIn("m1 ✳ main 1", lines[4])
+        self.assertEqual(len(lines), 5)  # no session headers, no strip
+        self.assertEqual([r[1] for r in rows if r[1]], [vtabs.key(p) for p in panes])
+        self.assertEqual([bool(r[2]) for r in rows], [False, False, True, False, False])
+
+    def test_wide_session_names_keep_the_state_mark(self):
+        panes = self.apply(
+            self.window(1, "blocked", 60), self.window(2, "done", 60, session="日本語"),
+            self.window(3, "done", 60, session="日本"),
+        )  # fmt: skip
+        rows = [segs for segs, target, _ in self.build(panes, panes[0]) if target]
+        self.assertEqual(len(rows), 3)
+        for segs in rows:
+            self.assertEqual(vtabs.cells("".join(t for t, _ in segs)), 39)  # as in the tree
+            self.assertIn(segs[-1][0], "!+")
+        self.assertEqual(len({vtabs.cells(segs[1][0]) for segs in rows}), 1)
+
+    def test_a_long_list_keeps_its_top(self):
+        panes = self.apply(*[self.window(n, "done", n) for n in range(1, 31)])
+        for at, last in ((0, " …"), (7, " …"), (8, " 9 ✳"), (29, "30 ✳")):
+            lines = text(self.build(panes, panes[at], rows=10))
+            self.assertEqual(len(lines), 10)
+            self.assertIn(" 1 ✳ main 1", lines[1])
+            self.assertIn(last, lines[-1])
+        for rows in (1, 2, 3):
+            shown = self.build(panes, panes[20], rows=rows)
+            self.assertLessEqual(len(shown), rows)
+            self.assertTrue(any(r[2] for r in shown))
+
+    def test_a_long_list_keeps_the_remote_window_you_are_in(self):
+        def remote(n, **kw):
+            base = pane(session_name="work", window_id=f"@r{n}", window_index=str(n), pane_id=f"%r{n}",
+                        window_active="0", pane_title=f"far {n}", **kw)  # fmt: skip
+            return dict(base, remote="box")
+
+        for before in range(4, 14):
+            for shown in (1, 3):
+                ssh = self.window(50)
+                ssh.update(pane_title="[work:1] x", pane_current_command="ssh", window_active="1")
+                far = [dict(remote(n), window_active="1" if n == shown else "0") for n in range(1, 4)]
+                remotes = {vtabs.key(ssh): {"host": "box", "session": "work", "panes": far, "conn": ("--", "box")}}
+                others = [self.window(n, "done", 2000 + n) for n in range(1, before + 1)]
+                self.order.reset()
+                panes = self.apply(*others, ssh, *[self.window(n) for n in range(60, 65)], remotes=remotes)
+                for rows in (1, 2, 3, 4, 10):
+                    out = self.build(panes, ssh, rows=rows, remotes=remotes)
+                    lines = text(out)
+                    where = (before, shown, rows, lines)
+                    self.assertLessEqual(len(out), rows, where)
+                    self.assertEqual([f"far {shown}" in text([r])[0] for r in out if r[2] is True], [True], where)
+                    self.assertEqual(len(lines), len(set(lines)), where)  # no row twice
+                    if rows == 10:
+                        self.assertEqual(sum(r[2] == "parent" for r in out), 1, where)
+                        self.assertIn(" 1 ✳ main 1", lines[1])
+
+    def test_arrow_keys_follow_the_list(self):
+        panes = self.apply(self.window(1, "done", 500), self.window(2, "done", 10), self.window(3, "done", 5000))
+        self.assertEqual([w.rsplit("@")[-1] for w in vtabs.window_order(panes)], ["main2", "main1", "main3"])
+
+    def test_s_switches_and_remembers(self):
+        bar = vtabs.Sidebar("%side")
+        me = self.window(1, "done", 10)
+        bar.me = dict(me, pane_id="%side", sidebar=True)
+        bar.panes, bar.last_rows = [bar.me, me], []
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_STATE_HOME": tmp}), \
+                patch.object(vtabs, "tmux") as run:
+            for mode in ("recent", "tree"):
+                bar.keys(b"s")
+                run.assert_called_with("set-option", "-g", "@vtabs-sort", mode)
+                self.assertEqual(vtabs.sort_mode(), mode)
+                self.assertEqual(vtabs.sort_file().read_text(), mode + "\n")
+            # A new server takes it up, unless its config already chose.
+            vtabs.sort_file().write_text("recent\n")
+            run.reset_mock()
+            with patch.object(vtabs, "option", return_value="tree"):
+                vtabs.restore_sort()
+            run.assert_not_called()
+            with patch.object(vtabs, "option", return_value=""):
+                vtabs.restore_sort()
+            run.assert_called_once_with("set-option", "-g", "@vtabs-sort", "recent")
+
+    def test_signature_changes_with_order_and_tier(self):
+        def sig(panes):
+            return vtabs.shown_signature(panes, {}, [], {}, self.NOW)
+
+        a, b = self.window(1, "done", 50), self.window(2, "done", 55)
+        tree = sig([dict(a), dict(b)])
+        listed = [dict(a, tier="active"), dict(b, tier="active")]
+        self.assertNotEqual(tree, sig(listed))
+        self.assertNotEqual(sig(listed), sig(listed[::-1]))
+        self.assertNotEqual(sig(listed), sig([listed[0], dict(b, tier="earlier")]))
+
+
 class InputTests(unittest.TestCase):
     def setUp(self):
         self.bar = vtabs.Sidebar("%0")
@@ -2895,6 +3131,30 @@ class ServerTests(ServerCase):
         binding = self.tmux("list-keys", "-T", "root", "MouseDragEnd1Border")
         self.assertIn("adopt #{window_id} #{mouse_x}", binding)
 
+    def test_s_shows_the_recent_order_in_every_sidebar(self):
+        self.vtabs("toggle")
+        self.wait_for(lambda: len(self.panes("main:2")) == 2)
+        now = int(time.time())
+        for index, ago in (("1", 5000), ("2", 20)):
+            real = next(p[0] for p in self.panes(f"main:{index}") if p[1] == "main")
+            self.tmux("set", "-p", "-t", real, "@agent-state-since", str(now - ago))
+            self.tmux("set", "-p", "-t", real, "@agent-state", "idle")
+
+        def shown(target):
+            return self.tmux("capture-pane", "-p", "-t", self.sidebar(target)).splitlines()
+
+        self.wait_for(lambda: shown("main:1") and "main" in shown("main:1")[0])
+        self.tmux("send-keys", "-t", self.sidebar(), "s")
+        for target in ("main:1", "main:2"):
+            self.wait_for(lambda t=target: [line.split()[0] for line in shown(t) if line.strip()][:1] == ["active"])
+            rows = [line for line in shown(target) if line.strip()]
+            self.assertRegex(rows[1], r"^.2 ")
+            self.assertRegex(rows[2], r"^ earlier ")
+            self.assertRegex(rows[3], r"^.1 ")
+        self.assertEqual(Path(self.tmp, "tmux", "vtabs-sort").read_text(), "recent\n")
+        self.tmux("send-keys", "-t", self.sidebar(), "s")
+        self.wait_for(lambda: "main" in shown("main:1")[0])
+
     def test_adopt_ignores_other_borders(self):
         self.vtabs("toggle")
         wid = self.tmux("display", "-p", "-t", "main:1", "#{window_id}")
@@ -3343,7 +3603,7 @@ class StabilityAndPerfTests(unittest.TestCase):
 
     def test_batched_options_use_one_tmux_call(self):
         calls = []
-        values = vtabs.SEP.join(("my-widget", "15", "900", "120", "work main", "72", "12345", "on", ""))
+        values = vtabs.SEP.join(("my-widget", "15", "900", "120", "work main", "recent", "72", "12345", "on", ""))
 
         def fake(*args, check=False):
             calls.append(args)
@@ -3361,6 +3621,7 @@ class StabilityAndPerfTests(unittest.TestCase):
             self.assertEqual(vtabs.cached_option("@vtabs-recent"), "120")
             self.assertEqual(vtabs.recent_fresh(), 120)
             self.assertEqual(vtabs.cached_option("@vtabs-session-order"), "work main")
+            self.assertEqual(vtabs.sort_mode(), "recent")
             self.assertEqual(vtabs.cached_option("@cc-7d"), "72")
             self.assertEqual(vtabs.cached_option("@cc-7d-reset"), "12345")
             self.assertEqual(vtabs.cached_option("@vtabs-enabled"), "on")

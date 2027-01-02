@@ -84,6 +84,23 @@ means done/seen, asked you something, blocked or errored: what a ding was
 about. Working, waiting and idle windows are not news, nor the window you are
 in. With nothing that fresh, the strip takes no rows.
 
+Recent order: `s` in the focused sidebar switches between the tree and one flat
+list, most recently changed first (@vtabs-sort recent; remembered like the
+width), in three parts (RecentOrder):
+  active   your turn: an agent finished, asked, was blocked, failed or was
+           just opened within ACTIVE_FOR
+  working  does not need you: mid-turn, or only its background work still runs
+  earlier  the rest
+It is lazy, so rows don't jump about: a window is sorted in once, by when its
+turn ended ("active") or its work began ("working"), and keeps that place for as
+long as it stays in that part. A turn shorter than SETTLE leaves it
+under "active", so the session you are talking to stands still. Nothing moves
+while you walk the list with the keys.
+A window with several agents shows the one that put it there; its "+N" takes the
+colour of a question, error or unseen finish among the others.
+Rows are numbered by session and window ("m24": main, window 24). A list that
+is too long is cut at the end, never at the top.
+
 Bottom widget: the output of @vtabs-widget (a command; default vtabs-widget.py
 next to this file, "none" disables) fills otherwise empty rows. It gets the
 sidebar's state as JSON on stdin and prints lines (SGR colours allowed), like
@@ -247,6 +264,7 @@ BATCHED_OPTIONS = (
     "@vtabs-waiting-max",
     "@vtabs-recent",
     "@vtabs-session-order",
+    "@vtabs-sort",
     "@cc-7d",
     "@cc-7d-reset",
     "@vtabs-enabled",
@@ -319,6 +337,40 @@ def save_width(cols):
         path.write_text(f"{cols}\n")
     except OSError:
         pass
+
+
+def sort_mode():
+    """"recent" or "tree" (the default), from the hub's batched option read:
+    never a tmux call of its own."""
+    return "recent" if _opt_cache.get("@vtabs-sort") == "recent" else "tree"
+
+
+def sort_file():
+    return width_file().with_name("vtabs-sort")
+
+
+def set_sort(mode):
+    """Switch every sidebar to `mode` now, and remember it for the next server."""
+    tmux("set-option", "-g", "@vtabs-sort", mode)
+    _opt_cache["@vtabs-sort"] = mode
+    try:
+        path = sort_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{mode}\n")
+    except OSError:
+        pass
+
+
+def restore_sort():
+    """On a new server: the order last chosen, unless tmux.conf sets one."""
+    if option("@vtabs-sort"):
+        return
+    try:
+        mode = sort_file().read_text().strip()
+    except OSError:
+        return
+    if mode == "recent":
+        tmux("set-option", "-g", "@vtabs-sort", mode)
 
 
 def snapshot(overlay=True):
@@ -935,6 +987,20 @@ def _window_info(panes):
     }
 
 
+def row_info(wpanes):
+    """window_info() as the sidebar's row shows it. In the flat list
+    (RecentOrder) that is the agent which put the window there; "behind" is the
+    most urgent state among the others in the +N that want you."""
+    info = window_info(wpanes)
+    lead = next((p for p in wpanes if p["pane_id"] == p.get("lead") and state_of(p)), None)
+    if not info or not lead or not info["extra"]:
+        return info
+    behind = rollup(
+        state_of(p) for p in wpanes if p is not lead and not p["sidebar"] and state_of(p) in ATTENTION
+    )
+    return {**window_info([lead]), "extra": info["extra"], "behind": behind}
+
+
 # Harnesses whose statusline can write @agent-refs (statusline.py: Claude
 # Code; agy once its /statusline runs statusline.py). Their SessionStart hook
 # (tmux-agent-status.sh idle) drops a value a previous session left; under
@@ -997,8 +1063,10 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
     # row for the keyboard hint.
     focused = focused and rows > 1
     sessions = {}
+    listed = []  # every window in the order given, for the flat list
+    recent = bool(panes) and "tier" in panes[0]  # RecentOrder marked them
     for wid, wpanes in windows(panes, per_session=True).items():
-        info = window_info(wpanes)
+        info = row_info(wpanes)
         if info:
             first = wpanes[0]
             info.update(
@@ -1029,6 +1097,41 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
                 else:
                     info.update(remote="live", **remote_state(remote))
             sessions.setdefault(first["session_id"], (first, []))[1].append(info)
+            listed.append((first, info))
+
+    def window_block(win, idx_w):
+        """A window's row and everything nested under it."""
+        sel = win["id"] == key(me)
+        remote = remotes.get(win["id"])
+        # Inside an ssh window, the remote window shown is the
+        # selection; its local parent gets a softer highlight.
+        # Beside a local agent, whichever pane has focus is the
+        # selection, and the other gets the softer highlight.
+        inner = sel and remote and remote_active(remote)
+        here = sel and win.get("mixed") and not ssh_focused(panes, remote)
+        out = list(window_rows(win, "parent" if inner and not here else sel, idx_w, cols, now))
+        out.extend(proc_rows(win, idx_w))
+        if remote:
+            if win.get("mixed") and remote["panes"] and not remote.get("lost"):
+                shade = "parent" if inner and not here else False
+                out.append(host_row(remote, idx_w, cols, win["id"], shade))
+            shade = ("parent" if inner else False) if here else sel
+            out.extend(remote_rows(remote, shade, idx_w, cols, now, win["id"]))
+        return out
+
+    def flat():
+        """One list across sessions, in the order given, under its tiers."""
+        tags = session_tags(first["session_name"] for first, _ in listed)
+        wins = [(first["tier"], dict(win, index=tags[first["session_name"]] + win["index"]))
+                for first, win in listed]  # fmt: skip
+        idx_w = max((cells(win["index"]) for _, win in wins), default=1)
+        out, tier = [], None
+        for at, win in wins:
+            if at != tier:
+                tier = at
+                out.append(([(f" {at} " + "─" * max(cols - len(at) - 3, 0), "38;5;240")], None, False))
+            out.extend(window_block(win, idx_w))
+        return out + elsewhere_rows(False)
 
     def layout(collapse):
         out = []
@@ -1046,24 +1149,13 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
             if not folded:
                 idx_w = max(len(w["index"]) for w in wins)
                 for win in wins:
-                    sel = win["id"] == key(me)
-                    remote = remotes.get(win["id"])
-                    # Inside an ssh window, the remote window shown is the
-                    # selection; its local parent gets a softer highlight.
-                    # Beside a local agent, whichever pane has focus is the
-                    # selection, and the other gets the softer highlight.
-                    inner = sel and remote and remote_active(remote)
-                    here = sel and win.get("mixed") and not ssh_focused(panes, remote)
-                    out.extend(window_rows(win, "parent" if inner and not here else sel, idx_w, cols, now))
-                    out.extend(proc_rows(win, idx_w))
-                    if remote:
-                        if win.get("mixed") and remote["panes"] and not remote.get("lost"):
-                            shade = "parent" if inner and not here else False
-                            out.append(host_row(remote, idx_w, cols, win["id"], shade))
-                        shade = ("parent" if inner else False) if here else sel
-                        out.extend(remote_rows(remote, shade, idx_w, cols, now, win["id"]))
+                    out.extend(window_block(win, idx_w))
+        return out + elsewhere_rows(collapse)
+
+    def elsewhere_rows(collapse):
         # Remote sessions seen on a host but shown by no ssh window here: one
         # group per host, after the local sessions (not clickable).
+        out = []
         for host, found in elsewhere.items():
             out.append(([], None, False))
             head = [("▸ " if collapse else "▾ ", "38;5;245"), (f"⇄ {host}", REMOTE_SGR["live"])]
@@ -1080,13 +1172,27 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
     elsewhere = remote_elsewhere(remotes)
 
     budget = rows - 1 if focused else rows
-    strip = recent_strip(sessions, remotes, me, cols, now, budget)
+    # The flat list starts with what the strip would repeat.
+    strip = [] if recent else recent_strip(sessions, remotes, me, cols, now, budget)
     budget -= len(strip)
-    out = layout(False)
-    if len(out) > budget:
+    out = flat() if recent else layout(False)
+    if len(out) > budget and not recent:
         out = layout(True)
-    if len(out) > budget:  # scroll so the selected window stays in view
-        selected = next((i for i, row in enumerate(out) if row[2]), 0)
+    selected = next((i for i, row in enumerate(out) if row[2]), 0)
+    if len(out) > budget and recent:
+        # Cut at the end: the top is the point of this list. A selection
+        # further down takes the last row; for a remote window, the row of its
+        # ssh window ("parent") comes along.
+        more = ([(" …", "38;5;242")], None, False)
+        at = next((i for i, row in enumerate(out) if row[2] is True), selected)
+        if budget < 3:
+            out = [out[at]]
+        elif at < budget - 1:
+            out = out[: budget - 1] + [more]
+        else:
+            keep = [out[selected], out[at]] if selected != at and selected >= budget - 3 > 0 else [out[at]]
+            out = out[: budget - 1 - len(keep)] + [more] + keep
+    elif len(out) > budget:  # scroll so the selected window stays in view
         total = len(out)
         start = max(0, min(selected - budget // 2, total - budget))
         out = out[start : start + budget]
@@ -1106,7 +1212,7 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
         out += [([], None, False)] * (budget - len(out))
         out += strip
     if focused:
-        hint = " ↑↓ switch  1-9  g latest  ⏎ back  P procs"
+        hint = f" ↑↓ switch  s {'tree' if recent else 'recent'}  g latest  1-9  ⏎ back  P procs"
         out.append(([(hint[:cols], "38;5;245")], None, False))
     return out
 
@@ -1166,6 +1272,110 @@ def recent_strip(sessions, remotes, me, cols, now, budget):
         win = dict(win, index="", bell=False, extra=0)
         out.extend(window_rows(win, False, 0, cols, now))
     return out
+
+
+ACTIVE_FOR = 900  # seconds after its turn ended that an agent still counts as active
+SETTLE = 120  # seconds an active agent is busy before it moves to "working"
+HOLD_ORDER = 30  # seconds after a key press in the sidebar during which no row moves
+BUSY = {"working", "waiting"}  # waiting: the turn is over, its background work runs
+
+
+def changed_at(pane):
+    since = pane.get("@agent-state-since", "")
+    return int(since) if since.isdigit() else 0
+
+
+def agents_in(wpanes, remote=None):
+    """The panes with an agent state in one window, those of the remote
+    session an ssh pane in it shows included."""
+    found = [p for p in wpanes if not p["sidebar"]]
+    if remote and not remote.get("lost"):
+        found += [
+            p for p in remote["panes"] or []
+            if p["session_name"] == remote["session"] and not p["sidebar"]
+        ]  # fmt: skip
+    return [p for p in found if state_of(p)]
+
+
+class RecentOrder:
+    """Window order of the flat list (@vtabs-sort recent), kept by the hub.
+
+    Sorting by the last change alone would move a row on every prompt and
+    every finished turn. So a window is placed once, when it enters a part of
+    the list ("tier"), and keeps that place until it leaves it."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.joined = {}  # window -> (tier, when it came into it)
+        self.busy = {}  # window -> since when it has been busy, turns and waits together
+        self.places = {}  # window -> (position, tier, pane id of the agent that put it there)
+
+    def apply(self, panes, remotes, now, hold=False):
+        """`panes` in display order, each marked with its window's "tier" and
+        "lead". `hold`: leave every window where it is; new ones go last."""
+        groups = windows(panes, per_session=True)
+        if not hold or not self.places:
+            self.place(groups, remotes, now)
+        last = len(self.places)
+        found = {wid: self.places.get(wid, (last + i, "earlier", "")) for i, wid in enumerate(groups)}
+        for wid, wpanes in groups.items():
+            for p in wpanes:
+                _, p["tier"], p["lead"] = found[wid]
+        return sorted(panes, key=lambda p: found[key(p)][0])
+
+    def tier(self, wid, agents, now):
+        """(tier, the agent that decides it, since when) for one window."""
+        busy = [p for p in agents if state_of(p) in BUSY]
+        if busy:
+            self.busy.setdefault(wid, max(map(changed_at, busy)) or now)
+        else:
+            self.busy.pop(wid, None)
+        ended = [p for p in agents if state_of(p) not in BUSY and now - changed_at(p) < ACTIVE_FOR]
+        if ended:
+            lead = max(ended, key=changed_at)
+            return "active", lead, changed_at(lead)
+        if busy:
+            began = self.busy[wid]
+            short = self.joined.get(wid, ("",))[0] == "active" and now - began < SETTLE
+            return "active" if short else "working", max(busy, key=changed_at), began
+        lead = max(agents, key=changed_at, default=None)
+        return "earlier", lead, changed_at(lead) if lead else 0
+
+    def place(self, groups, remotes, now):
+        joined, leads = {}, {}
+        for wid, wpanes in groups.items():
+            tier, lead, since = self.tier(wid, agents_in(wpanes, remotes.get(wid)), now)
+            before = self.joined.get(wid)
+            stays = before and before[0] == tier != "earlier"
+            joined[wid] = before if stays else (tier, since)
+            leads[wid] = lead["pane_id"] if lead and not lead.get("remote") else ""
+        self.joined = joined
+        self.busy = {wid: at for wid, at in self.busy.items() if wid in groups}
+        # Stable: ties, and windows without an agent, keep tmux's order.
+        order = sorted(joined, key=lambda w: (TIERS.index(joined[w][0]), -joined[w][1]))
+        self.places = {wid: (i, joined[wid][0], leads[wid]) for i, wid in enumerate(order)}
+
+
+TIERS = ("active", "working", "earlier")
+
+
+def session_tags(names):
+    """{session name: shortest start of it that no other session shares}, put
+    before the window number in the flat list; nothing if there is only one."""
+    names = set(names)
+    if len(names) < 2:
+        return dict.fromkeys(names, "")
+    tags = {}
+    for name in names:
+        others = names - {name}
+        tag = next((
+            name[:n] for n in range(1, len(name))
+            if not any(o.startswith(name[:n]) for o in others)
+        ), name)  # fmt: skip
+        tags[name] = tag + (":" if tag[-1:].isdigit() else "")
+    return tags
 
 
 def own_record(panes, pane_id):
@@ -1699,10 +1909,10 @@ def window_rows(win, selected, idx_w, cols, now=0):
     fresh = win["state"] in ATTENTION  # blocked/error/unseen done
     segs = [
         ("▌" if selected else " ", "38;5;67" if selected == "parent" else "38;5;39" if selected else ""),
-        (win["index"].rjust(idx_w), idx_sgr),
+        (" " * (idx_w - cells(win["index"])) + win["index"], idx_sgr),
         *([(" " + mark[0], f"38;5;{mark[1]}")] if mark else []),
         (" " + label, text_sgr),
-        (extra, "38;5;242"),
+        (extra, f"38;5;{BADGES[win['behind']][1] if win.get('behind') else 242}"),
         *([(ref, "38;5;109")] if ref else []),
         (" " * max(text_w - cells(label) - cells(extra) - cells(ref), 0) + " ", ""),
     ]
@@ -1804,7 +2014,7 @@ class Sidebar:
     def agent_beside_ssh(self, wid):
         """The pane a mixed window's own row names: its remote rows lead to the
         ssh pane, so this row has to lead back. None for other windows."""
-        info = window_info(self.window(wid)) if wid in self.remotes else None
+        info = row_info(self.window(wid)) if wid in self.remotes else None
         return info["pane"] if info and info["state"] else None
 
     def back(self):
@@ -1926,6 +2136,8 @@ class Sidebar:
                         self.go(target, stay=False)
                     self.pending = b""
                     break
+                elif k == b"s":  # tree <-> recent, for every sidebar
+                    set_sort("tree" if sort_mode() == "recent" else "recent")
                 elif k.isdigit():
                     index = "10" if k == b"0" else k.decode()
                     for wid, wp in windows(self.panes, per_session=True).items():
@@ -3423,14 +3635,14 @@ def shown_signature(panes, remotes, widget, procs, now):
     fresh = recent_fresh()
     wins = []
     for wid, wpanes in windows(panes, per_session=True).items():
-        info = window_info(wpanes)
+        info = row_info(wpanes)
         if info:
             first = wpanes[0]
             wins.append((
                 wid, first["session_name"], first["window_index"], first["window_bell_flag"],
                 info["label"], info["state"], info["extra"], info["harness"], info["shell"], info["ref"],
                 age(info["since"], now) if info["state"] else "",
-                recent_key(info["state"], info["since"], now, fresh),
+                recent_key(info["state"], info["since"], now, fresh), first.get("tier", ""), info.get("behind", ""),
             ))  # fmt: skip
     remote = {}
     for wid, info in sorted(remotes.items()):
@@ -4103,6 +4315,12 @@ def hub():
     any_visible = True
     poll_now = True
     next_poll = 0.0
+    recent = RecentOrder()
+    last_key = -HOLD_ORDER  # monotonic time of the last input in a sidebar
+    try:
+        restore_sort()
+    except Exception:
+        note_error()
 
     def start_waiter():
         nonlocal waiter, waiter_retry_at
@@ -4132,6 +4350,14 @@ def hub():
         nonlocal panes
         try:
             panes = snapshot()
+            if sort_mode() == "recent":
+                walking = time.monotonic() - last_key < HOLD_ORDER and any(
+                    p["sidebar"] and p["pane_active"] == "1" and p["window_active"] == "1"
+                    and p["session_attached"] != "0" for p in panes
+                )  # fmt: skip
+                panes = recent.apply(panes, remotes_view, int(time.time()), hold=walking)
+            else:
+                recent.reset()
             return True
         except subprocess.TimeoutExpired:
             note_error()
@@ -4182,9 +4408,10 @@ def hub():
 
     def handle_input(c, data):
         global _TMUX_PANE_CTX
-        nonlocal poll_now
+        nonlocal poll_now, last_key
         if c.bar is None:
             return
+        last_key = time.monotonic()
         prev_ctx = _TMUX_PANE_CTX
         _TMUX_PANE_CTX = c.pane_id
         try:
