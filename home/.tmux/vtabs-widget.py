@@ -41,6 +41,7 @@ from pathlib import Path
 
 AW_URL = os.environ.get("AW_URL", "http://localhost:5600")
 AW_TTL = 60
+AW_REST = 900  # after a question without an answer: aw-server goes on working on it
 DAY_STARTS = 4  # hour; matches aw-webui's default "start of day"
 COLOURS = {"working": 229, "waiting": 110}
 DIM, LABEL = 242, 246
@@ -129,7 +130,7 @@ def aw(now):
         cached = json.loads(path.read_text())
     except (OSError, ValueError):
         cached = {}
-    if now - cached.get("at", 0) > AW_TTL:
+    if now - cached.get("at", 0) > (AW_REST if cached.get("error") else AW_TTL):
         try:
             cached = {"at": now, **aw_query()}
         except Exception:
