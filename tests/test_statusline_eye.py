@@ -82,8 +82,12 @@ class EyeDaysTest(unittest.TestCase):
 
 class AskAwTest(unittest.TestCase):
     def setUp(self):
-        self.dir = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(mock.patch.object(statusline, "CACHE_DIR", self.dir))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        patch = mock.patch.object(statusline, "CACHE_DIR", self.dir)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.asked = 0
 
     def answer(self):
