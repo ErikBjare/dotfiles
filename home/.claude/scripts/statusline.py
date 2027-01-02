@@ -246,13 +246,14 @@ def aw_title_regex(name: str) -> str:
 
 
 def aw_day_start() -> float:
-    """AW's startOfDay setting as hours after midnight (default 4), so "today" matches AW's day."""
+    """AW's startOfDay setting as hours after midnight (4 when it isn't set), so "today" matches AW's day.
+    Raises when AW doesn't answer: a guess would be stored with the finished days."""
+    v = json.load(urllib.request.urlopen(f"{AW_URL}/api/0/settings/startOfDay", timeout=5))
     try:
-        v = json.load(urllib.request.urlopen(f"{AW_URL}/api/0/settings/startOfDay", timeout=5))
         h, m = (int(x) for x in str(v).split(":")[:2])
-        return h + m / 60
-    except Exception:
+    except ValueError:
         return 4.0
+    return h + m / 60
 
 
 def aw_day(t: float, day_start_h: float) -> date:
@@ -315,43 +316,47 @@ def eye_days(start: float, now: float) -> dict | None:
     def load() -> dict:
         try:
             with open(path) as f:
-                return json.load(f)
+                known = json.load(f)
+            return known if "day_start" in known else {}
         except Exception:
             return {}
 
-    day_start_h = aw_day_start()
-    h, m = divmod(round(day_start_h * 60), 60)
-    first = datetime.combine(aw_day(start, day_start_h), dtime(h, m)).timestamp()
-    periods = day_periods(first, now, day_start_h)
+    def periods(known: dict) -> list:
+        h, m = divmod(round(known["day_start"] * 60), 60)
+        first = datetime.combine(aw_day(start, known["day_start"]), dtime(h, m)).timestamp()
+        return day_periods(first, now, known["day_start"])
 
     def missing(known: dict) -> list:
         out = []
-        for day, a, b in periods:
-            at = known.get(day, {}).get("at", 0)
-            finished = day != periods[-1][0]
-            if at < b if finished else now - at >= EYE_TTL:
+        for day, a, b in periods(known):
+            had = known["days"].get(day)
+            at = had["at"] if had and had["from"] == a else 0  # the day's start may have been changed
+            if at < b if b < now else now - at >= EYE_TTL:
                 out.append((day, a, b))
         return out
 
     def refresh() -> dict:
         known = load()  # another session may have just done it
+        if known and not missing(known):
+            return known
+        known = {"day_start": aw_day_start(), "days": known.get("days", {})}
         ask = missing(known)
-        if ask:
-            for (day, _, _), titles in zip(ask, _titles_per_period([(a, b) for _, a, b in ask])):
-                known[day] = {"at": now, "titles": titles}
-            keep = {*sorted(known)[-60:], *(day for day, _, _ in periods)}
-            tmp = f"{path}.{os.getpid()}"
-            with open(tmp, "w") as f:
-                json.dump({day: titles for day, titles in known.items() if day in keep}, f)
-            os.replace(tmp, path)
+        for (day, a, _), titles in zip(ask, _titles_per_period([(a, b) for _, a, b in ask])):
+            known["days"][day] = {"at": now, "from": a, "titles": titles}
+        keep = {*sorted(known["days"])[-60:], *(day for day, _, _ in periods(known))}
+        known["days"] = {day: had for day, had in known["days"].items() if day in keep}
+        tmp = f"{path}.{os.getpid()}"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:  # it holds window titles
+            json.dump(known, f)
+        os.replace(tmp, path)
         return known
 
     known = load()
-    if missing(known):
+    if not known or missing(known):
         known = ask_aw(refresh) or known
-    if any(day not in known for day, _, _ in periods):
+    if not known or any(known["days"].get(day, {}).get("from") != a for day, a, _ in periods(known)):
         return None
-    return {day: known[day]["titles"] for day, _, _ in periods}
+    return {day: known["days"][day]["titles"] for day, _, _ in periods(known)}
 
 
 def _titles_per_period(periods: list[tuple[float, float]]) -> list[dict]:
@@ -359,7 +364,8 @@ def _titles_per_period(periods: list[tuple[float, float]]) -> list[dict]:
     query = [
         f'w = flood(query_bucket("aw-watcher-window_{host}"));',
         f'a = filter_keyvals(flood(query_bucket("aw-watcher-afk_{host}")), "status", ["not-afk"]);',
-        'w = filter_keyvals_regex(w, "title", " [(]");',  # only tmux titles, see aw_title_regex
+        # only tmux titles, "[session] name (path)": no browser tab or document belongs in the cache file
+        'w = filter_keyvals_regex(w, "title", "^[[][^]]+[]] .*[(]([~/].*)?[)]$");',
         "w = filter_period_intersect(w, a);",
         'RETURN = merge_events_by_keys(w, ["title"]);',
     ]

@@ -146,6 +146,25 @@ class AskAwTest(unittest.TestCase):
         now += 61
         statusline.eye_time_query("two", now - 2 * 86400, str(out))
         self.assertEqual(asked, [3, 1])
+        # a day that starts at another hour is asked for again
+        now += 61
+        statusline.aw_day_start.return_value = 5.0
+        statusline.eye_time_query("two", now - 2 * 86400, str(out))
+        self.assertEqual(asked, [3, 1, 3])
+        cache = Path(statusline.CACHE_DIR, "aw-eye-days.json")
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+
+    def test_nothing_is_stored_while_the_start_of_the_day_is_unknown(self):
+        for patch in (
+            mock.patch.object(statusline, "_titles_per_period", lambda periods: self.fail("asked anyway")),
+            mock.patch.object(statusline, "aw_day_start", side_effect=OSError),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        out = Path(self.dir, "y.eye.json")
+        statusline.eye_time_query("one", statusline.time.time() - 86400, str(out))
+        self.assertFalse(out.exists())
+        self.assertFalse(Path(statusline.CACHE_DIR, "aw-eye-days.json").exists())
 
 
 
