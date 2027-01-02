@@ -1179,15 +1179,18 @@ def build(panes, me, cols, rows, focused=False, now=None, remotes=None, widget=N
         out = layout(True)
     selected = next((i for i, row in enumerate(out) if row[2]), 0)
     if len(out) > budget and recent:
-        # Cut at the end: the top is the point of this list. A selected window
-        # further down takes the last row.
+        # Cut at the end: the top is the point of this list. A selection
+        # further down takes the last row; for a remote window, the row of its
+        # ssh window ("parent") comes along.
         more = ([(" …", "38;5;242")], None, False)
+        at = next((i for i, row in enumerate(out) if row[2] is True), selected)
         if budget < 3:
-            out = [out[selected]]
-        elif selected < budget - 1:
+            out = [out[at]]
+        elif at < budget - 1:
             out = out[: budget - 1] + [more]
         else:
-            out = out[: budget - 2] + [more, out[selected]]
+            keep = [out[selected], out[at]] if selected != at and selected >= budget - 3 > 0 else [out[at]]
+            out = out[: budget - 1 - len(keep)] + [more] + keep
     elif len(out) > budget:  # scroll so the selected window stays in view
         total = len(out)
         start = max(0, min(selected - budget // 2, total - budget))

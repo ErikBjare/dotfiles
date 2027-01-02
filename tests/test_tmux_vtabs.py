@@ -2420,6 +2420,32 @@ class RecentOrderTests(unittest.TestCase):
             self.assertLessEqual(len(shown), rows)
             self.assertTrue(any(r[2] for r in shown))
 
+    def test_a_long_list_keeps_the_remote_window_you_are_in(self):
+        def remote(n, **kw):
+            base = pane(session_name="work", window_id=f"@r{n}", window_index=str(n), pane_id=f"%r{n}",
+                        window_active="0", pane_title=f"far {n}", **kw)  # fmt: skip
+            return dict(base, remote="box")
+
+        for before in range(4, 14):
+            for shown in (1, 3):
+                ssh = self.window(50)
+                ssh.update(pane_title="[work:1] x", pane_current_command="ssh", window_active="1")
+                far = [dict(remote(n), window_active="1" if n == shown else "0") for n in range(1, 4)]
+                remotes = {vtabs.key(ssh): {"host": "box", "session": "work", "panes": far, "conn": ("--", "box")}}
+                others = [self.window(n, "done", 2000 + n) for n in range(1, before + 1)]
+                self.order.reset()
+                panes = self.apply(*others, ssh, *[self.window(n) for n in range(60, 65)], remotes=remotes)
+                for rows in (1, 2, 3, 4, 10):
+                    out = self.build(panes, ssh, rows=rows, remotes=remotes)
+                    lines = text(out)
+                    where = (before, shown, rows, lines)
+                    self.assertLessEqual(len(out), rows, where)
+                    self.assertEqual([f"far {shown}" in text([r])[0] for r in out if r[2] is True], [True], where)
+                    self.assertEqual(len(lines), len(set(lines)), where)  # no row twice
+                    if rows == 10:
+                        self.assertEqual(sum(r[2] == "parent" for r in out), 1, where)
+                        self.assertIn(" 1 ✳ main 1", lines[1])
+
     def test_arrow_keys_follow_the_list(self):
         panes = self.apply(self.window(1, "done", 500), self.window(2, "done", 10), self.window(3, "done", 5000))
         self.assertEqual([w.rsplit("@")[-1] for w in vtabs.window_order(panes)], ["main2", "main1", "main3"])
