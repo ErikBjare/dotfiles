@@ -341,25 +341,30 @@ def eye_days(start: float, now: float) -> dict | None:
                 out.append((day, a, b))
         return out
 
-    def refresh() -> dict:
-        known = load()  # another session may have just done it
-        if known and not missing(known):
-            return known
-        known = {"day_start": aw_day_start(), "days": known.get("days", {})}
-        ask = missing(known)
-        for (day, a, _), titles in zip(ask, _titles_per_period([(a, b) for _, a, b in ask])):
-            known["days"][day] = {"at": now, "from": a, "titles": titles}
+    def save(known: dict) -> None:
         keep = {*sorted(known["days"])[-60:], *(day for day, _, _ in periods(known))}
         known["days"] = {day: had for day, had in known["days"].items() if day in keep}
         tmp = f"{path}.{os.getpid()}"
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:  # it holds window titles
             json.dump(known, f)
         os.replace(tmp, path)
+
+    def refresh() -> dict:
+        known = load()  # another session may have just done it
+        if known and not missing(known):
+            return known
+        known = {"day_start": aw_day_start(), "days": known.get("days", {})}
+        ask = missing(known)[::-1]
+        for i in range(0, len(ask), 5):  # a few days at a time, kept at once: a long session takes more than one request
+            part = ask[i : i + 5]
+            for (day, a, _), titles in zip(part, _titles_per_period([(a, b) for _, a, b in part])):
+                known["days"][day] = {"at": now, "from": a, "titles": titles}
+            save(known)
         return known
 
     known = load()
     if not known or missing(known):
-        known = ask_aw(refresh) or known
+        known = ask_aw(refresh) or load()
     if not known or any(known["days"].get(day, {}).get("from") != a for day, a, _ in periods(known)):
         return None
     return {day: known["days"][day]["titles"] for day, _, _ in periods(known)}
@@ -371,7 +376,8 @@ def _titles_per_period(periods: list[tuple[float, float]]) -> list[dict]:
         f'w = flood(query_bucket("aw-watcher-window_{host}"));',
         f'a = filter_keyvals(flood(query_bucket("aw-watcher-afk_{host}")), "status", ["not-afk"]);',
         # only tmux titles, "[session] name (path)": no browser tab or document belongs in the cache file
-        'w = filter_keyvals_regex(w, "title", "^[[][^]]+[]] .*[(]([~/].*)?[)]$");',
+        # (the dot is the "[", which aw-server-rust can't read as "[[]"; it is checked below)
+        'w = filter_keyvals_regex(w, "title", "^.[^]]+[]] .*[(]([~/].*)?[)]$");',
         "w = filter_period_intersect(w, a);",
         'RETURN = merge_events_by_keys(w, ["title"]);',
     ]
@@ -382,7 +388,9 @@ def _titles_per_period(periods: list[tuple[float, float]]) -> list[dict]:
     body = json.dumps({"timeperiods": [f"{iso(a)}/{iso(b)}" for a, b in periods], "query": query}).encode()
     req = urllib.request.Request(f"{AW_URL}/api/0/query/", body, {"Content-Type": "application/json"})
     answer = json.load(urllib.request.urlopen(req, timeout=60))
-    return [{e["data"]["title"]: e["duration"] for e in events} for events in answer]
+    return [
+        {e["data"]["title"]: e["duration"] for e in events if e["data"]["title"].startswith("[")} for events in answer
+    ]
 
 
 def eye_time_query(session_name: str, start: float, out_path: str) -> None:

@@ -183,6 +183,31 @@ class AskAwTest(unittest.TestCase):
         with mock.patch.object(statusline.urllib.request, "urlopen", side_effect=answer(503)):
             self.assertRaises(OSError, statusline.aw_day_start)
 
+    def test_a_long_session_gets_its_days_in_parts_that_are_kept(self):
+        now = local(2027, 1, 20, 12, 0)
+        asked = []
+
+        def titles(periods):
+            asked.append(len(periods))
+            if len(asked) == 2:
+                raise TimeoutError
+            return [{"[main] one (~)": 60.0} for _ in periods]
+
+        for patch in (
+            mock.patch.object(statusline, "_titles_per_period", titles),
+            mock.patch.object(statusline, "aw_day_start", return_value=4.0),
+            mock.patch.object(statusline, "AW_REST", 0),
+            mock.patch.object(statusline.time, "time", side_effect=lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        out = Path(self.dir, "long.eye.json")
+        statusline.eye_time_query("one", now - 11 * 86400, str(out))
+        self.assertEqual((asked, out.exists()), ([5, 5], False))
+        statusline.eye_time_query("one", now - 11 * 86400, str(out))
+        self.assertEqual(asked, [5, 5, 5, 2])
+        self.assertEqual(statusline.json.loads(out.read_text())["secs"], 12 * 60)
+
     def test_nothing_is_stored_while_the_start_of_the_day_is_unknown(self):
         for patch in (
             mock.patch.object(statusline, "_titles_per_period", lambda periods: self.fail("asked anyway")),
