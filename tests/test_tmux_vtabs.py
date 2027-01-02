@@ -2334,7 +2334,8 @@ class RecentOrderTests(unittest.TestCase):
         new = dict(self.window(1, "done", 60), pane_id="%new", pane_title="✳ Fresh")
         busy = dict(self.window(1, "working", 5000), pane_id="%busy", pane_title="✳ Busy")
         for agents, label, age, behind in (
-            ([old, new], "Fresh", "1m", "error"), ([old, new, busy], "Busy", "1h", "error"), ([new, old][:1], "Fresh", "1m", None)
+            ([old, new], "Fresh", "1m", "error"), ([old, new, busy], "Busy", "1h", "error"), ([busy, new], "Busy", "1h", "done"),
+            ([busy, dict(new, **{"@agent-seen": new["@agent-state-since"]})], "Busy", "1h", ""), ([new], "Fresh", "1m", None),
         ):
             self.order.reset()
             panes = self.apply(*[dict(p) for p in agents])
@@ -2342,8 +2343,9 @@ class RecentOrderTests(unittest.TestCase):
             self.assertEqual((info["label"], info["extra"], info.get("behind")), (label, len(agents) - 1, behind))
             row = self.build(panes, self.window(9))[1][0]
             self.assertRegex("".join(t for t, _ in row), rf"{label}.* {age} ")
-            if behind:
-                self.assertIn((f" +{len(agents) - 1}", f"38;5;{vtabs.BADGES[behind][1]}"), row)
+            if len(agents) > 1:
+                colour = vtabs.BADGES[behind][1] if behind else 242
+                self.assertIn((f" +{len(agents) - 1}", f"38;5;{colour}"), row)
         # The tree still shows the most urgent one.
         self.assertEqual(vtabs.row_info([old, new])["state"], "error")
 

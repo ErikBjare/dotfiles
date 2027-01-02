@@ -984,7 +984,8 @@ def _window_info(panes):
 def row_info(wpanes):
     """window_info() as the sidebar's row shows it. In the flat list
     (RecentOrder) a window stands where its latest agent put it, so that agent
-    is the one shown; "behind" is the state of a more urgent one in the +N."""
+    is the one shown; "behind" is the most urgent state among the others in
+    the +N that want you."""
     info = window_info(wpanes)
     if not info or "tier" not in wpanes[0]:
         return info
@@ -992,9 +993,8 @@ def row_info(wpanes):
     if len(agents) < 2:
         return info
     latest = max(agents, key=lambda p: (state_of(p) == "working", p["@agent-state-since"]))
-    if latest["pane_id"] == info["pane"]:
-        return info
-    return {**window_info([latest]), "extra": info["extra"], "behind": info["state"]}
+    behind = rollup(state_of(p) for p in agents if p is not latest and state_of(p) in ATTENTION)
+    return {**window_info([latest]), "extra": info["extra"], "behind": behind}
 
 
 # Harnesses whose statusline can write @agent-refs (statusline.py: Claude
@@ -1881,7 +1881,7 @@ def window_rows(win, selected, idx_w, cols, now=0):
         (win["index"].rjust(idx_w), idx_sgr),
         *([(" " + mark[0], f"38;5;{mark[1]}")] if mark else []),
         (" " + label, text_sgr),
-        (extra, f"38;5;{BADGES[win['behind']][1] if win.get('behind') in ATTENTION else 242}"),
+        (extra, f"38;5;{BADGES[win['behind']][1] if win.get('behind') else 242}"),
         *([(ref, "38;5;109")] if ref else []),
         (" " * max(text_w - cells(label) - cells(extra) - cells(ref), 0) + " ", ""),
     ]
