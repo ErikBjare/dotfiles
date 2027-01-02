@@ -339,10 +339,10 @@ def eye_days(start: float, now: float) -> dict | None:
         if ask:
             for (day, _, _), titles in zip(ask, _titles_per_period([(a, b) for _, a, b in ask])):
                 known[day] = {"at": now, "titles": titles}
-            keep = sorted(known)[-60:]
+            keep = {*sorted(known)[-60:], *(day for day, _, _ in periods)}
             tmp = f"{path}.{os.getpid()}"
             with open(tmp, "w") as f:
-                json.dump({day: known[day] for day in keep}, f)
+                json.dump({day: titles for day, titles in known.items() if day in keep}, f)
             os.replace(tmp, path)
         return known
 
