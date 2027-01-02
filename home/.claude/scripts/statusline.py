@@ -21,6 +21,7 @@ The AW query takes ~0.4s over a multi-day session, so it is refreshed in a detac
 background process at most every EYE_TTL seconds and renders read the cached value.
 """
 
+import fcntl
 import hashlib
 import json
 import os
@@ -36,6 +37,7 @@ from datetime import time as dtime
 CACHE_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "claude-statusline")
 AW_URL = os.environ.get("AW_URL", "http://localhost:5600")
 EYE_TTL = 60
+AW_REST = 900  # seconds without questions after one that ActivityWatch did not answer
 
 
 def c(code: int, s: str, bold: bool = False) -> str:
@@ -272,8 +274,42 @@ def day_periods(start: float, end: float, day_start_h: float) -> list[tuple[str,
     return out
 
 
+def ask_aw(ask):
+    """ask(), or None when another session is asking or one got no answer in the last AW_REST seconds.
+
+    aw-server works on one query at a time and, up to v0.14.6, finishes it after the client has gone. 24 sessions that each
+    gave up after 10 s and asked again a minute later left 316 queries running and 9.8 GB in use (2027-01-02).
+    """
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    resting = os.path.join(CACHE_DIR, "aw-no-answer")
+    with open(os.path.join(CACHE_DIR, "aw.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None
+        try:
+            if time.time() - os.path.getmtime(resting) < AW_REST:
+                return None
+        except OSError:
+            pass
+        try:
+            answer = ask()
+        except Exception:
+            with open(resting, "w"):
+                pass
+            return None
+        if os.path.exists(resting):
+            os.remove(resting)
+        return answer
+
+
 def eye_time_query(session_name: str, start: float, out_path: str) -> None:
-    """Query AW for focused, not-AFK time on this session's window, per AW day, and write it to out_path."""
+    """Query AW for focused, not-AFK time on this session's window, per AW day, and write it to out_path.
+    Without an answer the file stays as it is, so the last known time stays on screen."""
+    ask_aw(lambda: _eye_time_query(session_name, start, out_path))
+
+
+def _eye_time_query(session_name: str, start: float, out_path: str) -> None:
     host = socket.gethostname()
     now = time.time()
     day_start_h = aw_day_start()
@@ -291,12 +327,9 @@ def eye_time_query(session_name: str, start: float, out_path: str) -> None:
 
     body = json.dumps({"timeperiods": [f"{iso(a)}/{iso(b)}" for _, a, b in periods], "query": query}).encode()
     req = urllib.request.Request(f"{AW_URL}/api/0/query/", body, {"Content-Type": "application/json"})
-    try:
-        per_day = json.load(urllib.request.urlopen(req, timeout=10))
-        days = [[day, secs] for (day, _, _), secs in zip(periods, per_day)]
-        secs = sum(per_day)
-    except Exception:
-        days, secs = [], None
+    per_day = json.load(urllib.request.urlopen(req, timeout=60))
+    days = [[day, secs] for (day, _, _), secs in zip(periods, per_day)]
+    secs = sum(per_day)
     with open(out_path, "w") as f:
         json.dump({"name": session_name, "secs": secs, "days": days, "today": aw_day(now, day_start_h).isoformat(),
                    "at": now}, f)
@@ -336,7 +369,8 @@ def eye_time(session_id: str, session_name: str, duration_ms: float) -> tuple[fl
         # touch first so concurrent renders don't spawn duplicate refreshes
         os.makedirs(CACHE_DIR, exist_ok=True)
         with open(path, "w") as f:
-            json.dump({**cached, "name": session_name, "at": time.time()}, f)
+            kept = cached if cached.get("name") == session_name else {}
+            json.dump({**kept, "name": session_name, "at": time.time()}, f)
         start = time.time() - duration_ms / 1000 - 60
         subprocess.Popen(
             [sys.executable, __file__, "--eye", session_name, str(start), path],

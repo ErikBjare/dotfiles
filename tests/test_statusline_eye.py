@@ -2,9 +2,11 @@
 
 import importlib.util
 import os
+import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "home/.claude/scripts/statusline.py"
 spec = importlib.util.spec_from_file_location("statusline", SCRIPT)
@@ -76,6 +78,43 @@ class EyeDaysTest(unittest.TestCase):
         self.assertEqual(
             statusline.eye_days_suffix(days, "2026-12-08"), " (…, 2m Thu, 1h00m yesterday, 15m today)"
         )
+
+
+class AskAwTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(statusline, "CACHE_DIR", self.dir))
+        self.asked = 0
+
+    def answer(self):
+        self.asked += 1
+        return "answer"
+
+    def no_answer(self):
+        self.asked += 1
+        raise TimeoutError
+
+    def test_after_no_answer_nobody_asks_for_a_while(self):
+        self.assertIsNone(statusline.ask_aw(self.no_answer))
+        self.assertIsNone(statusline.ask_aw(self.answer))
+        self.assertEqual(self.asked, 1)
+        resting = os.path.join(self.dir, "aw-no-answer")
+        old = time.time() - statusline.AW_REST - 1
+        os.utime(resting, (old, old))
+        self.assertEqual(statusline.ask_aw(self.answer), "answer")
+        self.assertEqual(statusline.ask_aw(self.answer), "answer")
+        self.assertEqual(self.asked, 3)
+
+    def test_one_question_at_a_time(self):
+        self.assertIsNone(statusline.ask_aw(lambda: statusline.ask_aw(self.answer)))
+        self.assertEqual(self.asked, 0)
+
+    def test_without_an_answer_the_last_known_time_stays(self):
+        out = Path(self.dir, "x.eye.json")
+        out.write_text('{"name": "x", "secs": 60}')
+        with mock.patch.object(statusline.urllib.request, "urlopen", side_effect=TimeoutError):
+            statusline.eye_time_query("x", time.time() - 60, str(out))
+        self.assertEqual(out.read_text(), '{"name": "x", "secs": 60}')
 
 
 if __name__ == "__main__":
