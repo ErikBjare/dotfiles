@@ -120,6 +120,34 @@ class AskAwTest(unittest.TestCase):
             statusline.eye_time_query("x", time.time() - 60, str(out))
         self.assertEqual(out.read_text(), '{"name": "x", "secs": 60}')
 
+    def test_sessions_share_one_question_and_finished_days_are_asked_once(self):
+        now = local(2027, 1, 2, 12, 0)
+        asked = []
+
+        def titles(periods):
+            asked.append(len(periods))
+            return [{"[main] ✳ one (~)": 60.0, "[main] ✳ two (~/x)": 30.0, "[main] one and more (~)": 5.0} for _ in periods]
+
+        out = Path(self.dir, "x.eye.json")
+        for patch in (
+            mock.patch.object(statusline, "_titles_per_period", titles),
+            mock.patch.object(statusline, "aw_day_start", return_value=4.0),
+            mock.patch.object(statusline.time, "time", side_effect=lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        statusline.eye_time_query("one", now - 2 * 86400, str(out))
+        got = statusline.json.loads(out.read_text())
+        self.assertEqual(got["days"], [["2026-12-31", 60], ["2027-01-01", 60], ["2027-01-02", 60]])
+        self.assertEqual((got["secs"], got["today"]), (180, "2027-01-02"))
+        statusline.eye_time_query("two", now - 2 * 86400, str(out))
+        self.assertEqual(statusline.json.loads(out.read_text())["secs"], 90)
+        self.assertEqual(asked, [3])
+        now += 61
+        statusline.eye_time_query("two", now - 2 * 86400, str(out))
+        self.assertEqual(asked, [3, 1])
+
+
 
 if __name__ == "__main__":
     unittest.main()
