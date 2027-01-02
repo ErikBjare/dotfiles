@@ -87,12 +87,13 @@ in. With nothing that fresh, the strip takes no rows.
 Recent order: `s` in the focused sidebar switches between the tree and one flat
 list, most recently changed first (@vtabs-sort recent; remembered like the
 width), in three parts (RecentOrder):
-  active   your turn: an agent finished, asked, was blocked or failed within
-           ACTIVE_FOR
+  active   your turn: an agent finished, asked, was blocked, failed or was
+           just opened within ACTIVE_FOR
   working  does not need you: mid-turn, or only its background work still runs
   earlier  the rest
-It is lazy, so rows don't jump about: a window keeps its place for as long as it
-stays in its part, and comes in at the top. A turn shorter than SETTLE leaves it
+It is lazy, so rows don't jump about: a window is sorted in once, by when its
+turn ended ("active") or its work began ("working"), and keeps that place for as
+long as it stays in that part. A turn shorter than SETTLE leaves it
 under "active", so the session you are talking to stands still. Nothing moves
 while you walk the list with the keys.
 A window with several agents shows the one that put it there; its "+N" takes the
