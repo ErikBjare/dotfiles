@@ -30,6 +30,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from datetime import date, datetime, timedelta
@@ -248,9 +249,13 @@ def aw_title_regex(name: str) -> str:
 def aw_day_start() -> float:
     """AW's startOfDay setting as hours after midnight (4 when it isn't set), so "today" matches AW's day.
     Raises when AW doesn't answer: a guess would be stored with the finished days."""
-    v = json.load(urllib.request.urlopen(f"{AW_URL}/api/0/settings/startOfDay", timeout=5))
     try:
+        v = json.load(urllib.request.urlopen(f"{AW_URL}/api/0/settings/startOfDay", timeout=5))
         h, m = (int(x) for x in str(v).split(":")[:2])
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        return 4.0
     except ValueError:
         return 4.0
     return h + m / 60
@@ -308,7 +313,7 @@ def ask_aw(ask):
 def eye_days(start: float, now: float) -> dict | None:
     """{AW day: {window title: seconds}} from the day of `start` to now: focused, not-AFK time. None if unknown.
 
-    One file for all sessions. A finished day is asked for once, today at most every EYE_TTL seconds, so many
+    One file for all sessions. A finished day isn't asked for again, today at most every EYE_TTL seconds, so many
     sessions cost aw-server as much as one.
     """
     path = os.path.join(CACHE_DIR, "aw-eye-days.json")
@@ -331,7 +336,8 @@ def eye_days(start: float, now: float) -> dict | None:
         for day, a, b in periods(known):
             had = known["days"].get(day)
             at = had["at"] if had and had["from"] == a else 0  # the day's start may have been changed
-            if at < b if b < now else now - at >= EYE_TTL:
+            # finished: once more an hour after its end, for events that arrived late
+            if (at < b or at < b + 3600 <= now) if b < now else now - at >= EYE_TTL:
                 out.append((day, a, b))
         return out
 

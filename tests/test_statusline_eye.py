@@ -154,6 +154,35 @@ class AskAwTest(unittest.TestCase):
         cache = Path(statusline.CACHE_DIR, "aw-eye-days.json")
         self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
 
+    def test_a_finished_day_is_asked_once_more_an_hour_after_its_end(self):
+        now = local(2027, 1, 2, 4, 1)
+        asked = []
+
+        def titles(periods):
+            asked.append(len(periods))
+            return [{} for _ in periods]
+
+        for patch in (
+            mock.patch.object(statusline, "_titles_per_period", titles),
+            mock.patch.object(statusline, "aw_day_start", return_value=4.0),
+            mock.patch.object(statusline.time, "time", side_effect=lambda: now),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for minutes in (0, 2, 60, 2, 120):  # 4:01, 4:03, 5:03, 5:05, 7:05
+            now += minutes * 60
+            statusline.eye_time_query("one", local(2027, 1, 1, 12, 0), str(Path(self.dir, "z.eye.json")))
+        self.assertEqual(asked, [2, 1, 2, 1, 1])
+
+    def test_an_unset_day_start_is_four_but_a_fault_is_no_answer(self):
+        def answer(code):
+            return statusline.urllib.error.HTTPError("", code, "", {}, None)
+
+        with mock.patch.object(statusline.urllib.request, "urlopen", side_effect=answer(404)):
+            self.assertEqual(statusline.aw_day_start(), 4.0)
+        with mock.patch.object(statusline.urllib.request, "urlopen", side_effect=answer(503)):
+            self.assertRaises(OSError, statusline.aw_day_start)
+
     def test_nothing_is_stored_while_the_start_of_the_day_is_unknown(self):
         for patch in (
             mock.patch.object(statusline, "_titles_per_period", lambda periods: self.fail("asked anyway")),
